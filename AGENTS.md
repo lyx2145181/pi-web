@@ -1,5 +1,9 @@
 # Pi Web - Development Notes
 
+## Personal production runtime and isolated development
+
+The user `pi-web.service` owns port 30141 and runs in production mode (`npm run start:lan`) from existing build artifacts. Inspect `systemctl --user show pi-web.service -p WorkingDirectory` and that checkout's `.next/BUILD_ID` to identify the live checkout and build; a chat's cwd, Git branch or worktree selection does not switch the deployment. Never start a dev server, rebuild or replace dependencies in the live checkout while the service runs. Development and validation require a separate checkout, independent dependencies and `.next`, a private test HOME/agent directory, verified free loopback ports and bounded resource use; the upstream Quick Start and dev troubleshooting below must use that separate checkout and its own port, never the shared 30141. Preserve the original Pi configuration, credentials, sessions and browser environment; version changes do not authorize their migration. Shared-service changes and deployment require an explicit user request and an idle-session guard. Attached independent background processes must be checked before stopping the service: refuse the cutover unless their shutdown is also explicitly approved, and never restart them automatically. Commit and push only when explicitly requested.
+
 ## Quick Start
 
 ```bash

@@ -20,6 +20,7 @@ function setup() {
   const writes = [];
   const activeWrites = [];
   const requests = [];
+  let readSeq = 0;
   const context = createContext({
     sessionHookMountedRef: { current: true }, sessionIdRef: { current: "a" },
     promptRunIdRef: { current: 1 }, contextUsageRequestIdRef: { current: 0 }, contextUsageAppliedIdRef: { current: 0 },
@@ -27,6 +28,10 @@ function setup() {
     setContextUsage: (value) => writes.push(value),
     setLiveTotalActiveMs: (value) => activeWrites.push({ sessionId: value.sessionId, value: value.value }), agentStatusUrl,
     fetch: (url) => { const request = Promise.withResolvers(); requests.push({ ...request, url }); return request.promise; },
+    // The live model/level ordering these callbacks share (see models.md): the
+    // tests here are about usage, so the reads only have to be numbered.
+    beginLiveStateRead: () => ++readSeq,
+    applyLiveState: () => {},
     syncLiveModel() {}, setIsCompacting() {}, setAutoCompactionEnabled() {}, setQueuedMessages() {},
     normalizeQueuedMessages: (value) => value, finishPromptWithoutStream: () => { throw new Error("busy run settled"); },
   });

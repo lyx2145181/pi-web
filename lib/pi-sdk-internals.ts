@@ -313,7 +313,7 @@ function resolvedSdkPackageDir(cwd: string): string {
 }
 
 // The CLI's /llama command needs its TUI. Load just its provider for the web.
-export const llamaCppExtension: InlineExtension = {
+export const llamaCppExtension = {
   name: "llama.cpp",
   builtin: true,
   async factory(pi) {
@@ -321,7 +321,7 @@ export const llamaCppExtension: InlineExtension = {
     const { createLlamaProvider } = await importFile(path) as { createLlamaProvider(): { provider: Provider } };
     pi.registerProvider(createLlamaProvider().provider);
   },
-};
+} satisfies InlineExtension;
 
 async function importSdkModules(packageDir: string): Promise<LoadedModules | string> {
   const paths = Object.fromEntries(

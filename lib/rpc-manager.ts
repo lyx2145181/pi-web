@@ -1,5 +1,5 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { createAgentSessionFromServices, createAgentSessionServices, getAgentDir, initTheme, SessionManager, SettingsManager, Theme, type ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { createAgentSessionFromServices, createAgentSessionServices, getAgentDir, initTheme, SessionManager, SettingsManager, Theme, type AgentSession, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager as TuiKeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import { randomUUID } from "crypto";
 import { existsSync, statSync, writeFileSync } from "fs";
@@ -25,6 +25,8 @@ import { expandSessionReferences, resolveSessionReferenceForSend } from "./sessi
 import { computeLiveSessionTotalActiveMs } from "./session-timing";
 import { realPathOrResolved } from "./paths";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
+import { createSubagentSessionServices, subagentHostToolAdmission } from "./subagent-resources";
+import { reconcileSubagentActiveTools, subagentToolExclusions } from "./subagent-tool-policy";
 import { notifySessionComplete } from "./web-push";
 import { hasActiveSessionLivenessProvider } from "./session-liveness";
 import type { SlashCommandInfo } from "@earendil-works/pi-coding-agent";
@@ -46,14 +48,12 @@ import {
 } from "./subagent-extension";
 import {
   listSubagentProfiles,
-  hasSubagentResourceSnapshot,
   readSubagentRun,
   readSubagentSessionResources,
   settleOrphanedSubagentStatus,
-  configuredPackageRoots,
-  subagentExtensionLoaderOptions,
-  subagentToolOptions,
   SUBAGENT_CONTROL_TOOL_NAMES,
+  SUBAGENT_META_TYPE,
+  type SubagentSessionResources,
 } from "./subagents";
 import {
   hasSideMetadata,
@@ -61,17 +61,16 @@ import {
   sideToolNames,
 } from "./side-session";
 import { SIDE_SESSION_NAME, sideChatNameFrom } from "./session-family";
-import { createSubagentController, getLiveSubagentStatus, hasUnsettledSubagentRun } from "./subagent-runtime";
+import { clearQueueForRecall, createSubagentController, requestSubagentRunAbort, getLiveSubagentStatus, hasUnsettledSubagentRun, SUBAGENT_CLOSED_BEFORE_RUN } from "./subagent-runtime";
 import { isBuiltInSubagentsEnabled } from "./subagent-settings";
 import { resolveShellTools } from "./powershell-settings";
 import { CHAT_ONLY_RESOURCE_LOADER_OPTIONS, contextFilesSystemPrompt } from "./chat-only";
 import { createExactSystemPromptExtension } from "./exact-system-prompt";
-import { createPiWebBuiltinExtensions, createSubagentCodemodeExtension, createSubagentMcpExtensions } from "./builtin-extensions";
+import { createPiWebBuiltinExtensions } from "./builtin-extensions";
 import type { McpHost } from "./mcp-host";
 import type { DebugMcpHost, DebugSessionLifecycle, DebugWrapperSnapshot } from "./debug-types";
 import { mcpPromptPreparation, type McpCommandCandidate } from "./mcp-command";
-import { createReadOnlyMcpPolicyExtension, createSubagentMcpPolicyExtension } from "./mcp-read-only-policy";
-import { createSubagentSkillsBinding } from "./subagent-skills";
+import { createReadOnlyMcpPolicyExtension } from "./mcp-read-only-policy";
 import { isNestedToolExecutionEvent, liveToolExecutionEvent, parallelToolCallIds } from "./agent-event-wire";
 import { collectStartupIssues, extensionErrorMessage, limitStartupNotices, type StartupIssue } from "./startup-issues";
 import { collectLiveAssistantNotices, readNoticeSettings, shownNotices, withSessionPrices } from "./transcript-notices-server";
@@ -173,15 +172,17 @@ type ExtensionCommandContextActionsLike = {
 };
 
 // `debugSnapshot` is optional: a host built before a hot reload lacks it.
-type WrapperMcpHost = Pick<McpHost, "prepareForPrompt" | "dispose"> & Partial<Pick<McpHost, "debugSnapshot">>;
+type WrapperMcpHost = Pick<McpHost, "prepareForPrompt" | "dispose"> & Partial<Pick<McpHost, "debugSnapshot" | "admitsTool">>;
 
 type AgentSessionWrapperOptions = {
   exactSystemPrompt?: () => string;
   chatOnly?: boolean;
   onAgentRunComplete?: AgentRunCompleteListener;
   suppressCompletionNotifications?: boolean;
+  /** Validated frozen creation resources, never the current role. */
+  subagentResources?: SubagentSessionResources | null;
   /** A subagent's wrapper: a run ended and nothing is left to do. */
-  onDirectTurnSettled?: (aborted: boolean) => void;
+  onDirectTurnSettled?: (aborted: boolean, fromIndex: number) => void;
   /** Connects the session's MCP servers before a prompt starts a run, and lets go of them when it closes (lib/mcp-host.ts). */
   mcpHost?: WrapperMcpHost;
   /** Chat only: the extension-provided model the session wanted, named when a prompt finds no model. */
@@ -399,6 +400,8 @@ export class AgentSessionWrapper {
   private readonly manualCompactionWork = new Set<Promise<void>>();
   private readonly compactWithoutContinuation: AgentSessionLike["compact"] | undefined;
   private promptAdmissionTail: Promise<void> = Promise.resolve();
+  private promptAdmissionGeneration = 0;
+  private promptStopGeneration = 0;
   private extensionsBound = false;
   private extensionBindingPromise: Promise<void> | null = null;
   private extensionBindingError: unknown = null;
@@ -407,8 +410,10 @@ export class AgentSessionWrapper {
   private readonly exactSystemPrompt?: () => string;
   private readonly chatOnly: boolean;
   private readonly onAgentRunComplete?: AgentRunCompleteListener;
-  private readonly onDirectTurnSettled?: (aborted: boolean) => void;
+  private readonly onDirectTurnSettled?: (aborted: boolean, fromIndex: number) => void;
+  private directTurnStart = 0;
   private readonly suppressCompletionNotifications: boolean;
+  private readonly subagentResources?: SubagentSessionResources;
   private readonly mcpHost?: WrapperMcpHost;
   private readonly chatOnlyExtensionModel?: { provider: string; id: string };
   private readonly sideChat: boolean;
@@ -465,6 +470,7 @@ export class AgentSessionWrapper {
     this.onAgentRunComplete = options.onAgentRunComplete;
     this.onDirectTurnSettled = options.onDirectTurnSettled;
     this.suppressCompletionNotifications = options.suppressCompletionNotifications ?? false;
+    this.subagentResources = options.subagentResources ? structuredClone(options.subagentResources) : undefined;
     this.mcpHost = options.mcpHost;
     this.chatOnlyExtensionModel = options.chatOnlyExtensionModel;
     this.sideChat = options.sideChat === true;
@@ -499,6 +505,7 @@ export class AgentSessionWrapper {
     const finish = () => {
       this.manualCompactionWork.delete(promise);
       resolve();
+      if (this.manualCompactionWork.size === 0) this.resetIdleTimer();
       this.notifyAgentRunCompleteIfIdle();
       this.checkExtensionShutdown();
     };
@@ -717,6 +724,7 @@ export class AgentSessionWrapper {
       this.lastEventType = typeof event.type === "string" ? event.type : null;
       this.lastEventAt = Date.now();
       if (event.type === "agent_start") {
+        this.directTurnStart = this.inner.sessionManager.getEntries?.().length ?? 0;
         this.agentRunNeedsCompletion = true;
         this.lastRunAborted = false;
       }
@@ -843,7 +851,7 @@ export class AgentSessionWrapper {
     if (!this.agentRunNeedsCompletion || this.isRunning()) return;
     this.agentRunNeedsCompletion = false;
     try {
-      this.onDirectTurnSettled?.(this.lastRunAborted);
+      this.onDirectTurnSettled?.(this.lastRunAborted, this.directTurnStart);
     } catch (error) {
       console.error("[pi-web] could not settle the subagent turn:", error instanceof Error ? error.message : error);
     }
@@ -935,6 +943,8 @@ export class AgentSessionWrapper {
   }
 
   private async deliverParkedPrompt(entry: ParkedPrompt): Promise<void> {
+    // Parked inputs already have a recallable queue identity; use the membership check below
+    // rather than rejecting a background delivery on the public-input generation boundary.
     const releaseAdmission = await this.acquirePromptAdmission();
     entry.delivering = false;
     const index = this.parkedDuringCompaction.indexOf(entry);
@@ -944,6 +954,7 @@ export class AgentSessionWrapper {
       return;
     }
     this.parkedDuringCompaction.splice(index, 1);
+    const stopGeneration = this.promptStopGeneration;
     this.emitQueueUpdate();
     let released = false;
     const release = () => {
@@ -959,6 +970,7 @@ export class AgentSessionWrapper {
         source: "rpc",
         streamingBehavior: entry.streamingBehavior ?? "steer",
         preflightResult: (result) => {
+          this.guardPromptPreflight(result, stopGeneration);
           disposition = result;
           if (result === "started") this.recordModelOnBranch();
           release();
@@ -1100,6 +1112,8 @@ export class AgentSessionWrapper {
       // Not on a closing wrapper: what it would write lands in a session being shut down,
       // perhaps after a replacement took the file.
       if (this._alive && !this.closing) await this.afterSessionStart?.();
+      // bindExtensions also awaits resources_discover, which runs AFTER session_start.
+      this.reconcileSubagentToolPolicy();
       this.extensionsBound = true;
       console.log(`[pi-web] session_start dispatched to extensions for session ${this.inner.sessionId}`);
     })().catch((err) => {
@@ -1111,6 +1125,98 @@ export class AgentSessionWrapper {
     });
 
     return this.extensionBindingPromise;
+  }
+
+  /** Complete delegated run, not the send() preflight acknowledgement. One bind only. */
+  async promptDelegated(message: string, signal?: AbortSignal): Promise<void> {
+    const admissionGeneration = this.promptAdmissionGeneration;
+    const stopGeneration = this.promptStopGeneration;
+    await this.waitUntilReady();
+    // The current run's Stop controller, captured only after `renewExtensionUiStop()` below;
+    // a previous run's signal must never cancel this one.
+    let uiAbort: AbortController | undefined;
+    const check = () => {
+      // A wrapper closed after the caller checked it (a trust rebuild, disposal) must fail as
+      // closed, not as cancelled: the run itself never started on this session.
+      if (!this.isAlive()) throw new Error(SUBAGENT_CLOSED_BEFORE_RUN);
+      if (signal?.aborted || uiAbort?.signal.aborted) throw new Error("Subagent cancelled before prompting");
+    };
+    check();
+    const releaseAdmission = await this.acquirePromptAdmission(admissionGeneration);
+    try {
+      check();
+      if (this.isRunning()) throw new Error("Subagent is already running");
+      this.renewExtensionUiStop();
+      uiAbort = this.extensionUiAbortController;
+      const cancel = () => {
+        this.mcpPromptWait?.controller.abort();
+        if (this.inner.isStreaming) void this.inner.abort();
+      };
+      signal?.addEventListener("abort", cancel, { once: true });
+      try {
+        // The increment is inside the finally-protected span: every exit below, a readiness or
+        // pre-prompt Stop included, resets it to zero.
+        this.pendingPromptCount += 1;
+        check();
+        await this.prepareMcpPrompt(message);
+        check();
+        this.reconcileSubagentToolPolicy();
+        // Only agent_start creates completion debt; a handled command starts no run.
+        this.lastRunAborted = false;
+        await this.inner.prompt(message, {
+          source: "rpc",
+          // Let the child's live chat steer/queue after SDK acceptance, not after the whole
+          // delegated run ends. The delegated caller still awaits full completion here.
+          preflightResult: (disposition) => {
+            this.guardPromptPreflight(disposition, stopGeneration);
+            if (disposition === "started") this.recordModelOnBranch();
+            releaseAdmission();
+          },
+        });
+        const continuation = this.waitForCompactionContinuation();
+        if (continuation) await continuation;
+      } finally {
+        signal?.removeEventListener("abort", cancel);
+        this.pendingPromptCount = Math.max(0, this.pendingPromptCount - 1);
+        this.resetIdleTimer();
+        this.notifyAgentRunCompleteIfIdle();
+        this.checkExtensionShutdown();
+      }
+    } finally { releaseAdmission(); }
+  }
+
+  async abortDelegated(): Promise<void> { await this.send({ type: "abort" }); }
+
+  private async prepareMcpPrompt(message: string): Promise<void> {
+    if (this.subagentResources?.version === 3 && this.subagentResources.loadMcp
+      && typeof this.mcpHost?.prepareForPrompt !== "function") throw new Error("Subagent MCP requires a prepared session host");
+    const preparation = this.mcpHost && !this.inner.isStreaming
+      ? mcpPromptPreparation(message, this.extensionCommandCandidates()) : "none";
+    if (!this.mcpHost || preparation === "none") return;
+    const controller = new AbortController();
+    const waited = this.mcpHost.prepareForPrompt(controller.signal, { wait: preparation === "wait" })
+      .catch((error: unknown) => {
+        if (this.subagentResources?.version === 3) throw error;
+        console.error("[pi-web] MCP servers could not be prepared:", error instanceof Error ? error.message : error);
+      }).then(() => {
+        if (controller.signal.aborted) throw new DOMException(MCP_WAIT_STOPPED_MESSAGE, "AbortError");
+      });
+    const wait = { controller, done: waited.then(() => undefined, () => undefined) };
+    this.mcpPromptWait = wait;
+    try { await waited; }
+    finally { if (this.mcpPromptWait === wait) this.mcpPromptWait = null; }
+  }
+
+  private reconcileSubagentToolPolicy(): void {
+    const resources = this.subagentResources;
+    if (resources?.version !== 2 && resources?.version !== 3) return; // Normal sessions and v1 retain their existing loadout rules.
+    const sdk = this.inner as unknown as Pick<AgentSession, "getAllTools" | "getActiveToolNames" | "setActiveToolsByName" | "resourceLoader">;
+    reconcileSubagentActiveTools({
+      getActiveTools: () => sdk.getActiveToolNames(),
+      getAllTools: () => sdk.getAllTools(),
+      setActiveTools: (names) => sdk.setActiveToolsByName(names),
+    }, resources.builtinTools, resources.toolPolicy, () => sdk.resourceLoader.getExtensions().extensions,
+      resources.version === 3 ? subagentHostToolAdmission(resources, this.mcpHost?.admitsTool ? { admitsTool: this.mcpHost.admitsTool.bind(this.mcpHost) } : undefined) : undefined);
   }
 
   /** Defer out of the extension callback, including session_start, before awaiting binding. */
@@ -1151,7 +1257,7 @@ export class AgentSessionWrapper {
   }
 
   /**
-   * get_state waits for the binding, so a fresh session reports the model and prompt its
+   * State and tool reads wait for the binding, so a fresh session reports the model and prompt its
    * session_start handlers left, but not past a blocking dialog one of them waits on: the dialog
    * reaches the page only through the event stream, which a fresh composer opens once
    * /api/agent/new has answered with this state (#1678). It then reports the state as it is.
@@ -1281,13 +1387,27 @@ export class AgentSessionWrapper {
     }
   }
 
-  private async acquirePromptAdmission(): Promise<() => void> {
+  private guardPromptPreflight(disposition: "handled" | "queued" | "started", stopGeneration: number): void {
+    if (disposition === "handled" || stopGeneration === this.promptStopGeneration) return;
+    // SDK input handlers can outlive Stop before a run/abort signal exists. At preflight a
+    // started run can finally be aborted; do not throw here, which would strand SDK startup.
+    if (disposition === "queued") this.inner.clearQueue();
+    void this.inner.abort().catch((error) => {
+      console.error("[pi-web] failed to stop a recalled prompt:", error instanceof Error ? error.message : error);
+    });
+  }
+
+  private async acquirePromptAdmission(generation?: number): Promise<() => void> {
     const previous = this.promptAdmissionTail;
     let release!: () => void;
     this.promptAdmissionTail = new Promise<void>((resolve) => {
       release = resolve;
     });
     await previous;
+    if (generation !== undefined && generation !== this.promptAdmissionGeneration) {
+      release();
+      throw new Error("Message recalled before admission; it was not sent.");
+    }
     return release;
   }
 
@@ -1298,7 +1418,7 @@ export class AgentSessionWrapper {
    */
   private releaseForcedShutdownOnceStopped(): void {
     const stoppedWorkRunning = this.pendingPromptCount > 0 || this.inner.isStreaming || this.inner.isCompacting
-      || (this.forceShutdownCoversShell && this.shellRunning);
+      || this.manualCompactionWork.size > 0 || (this.forceShutdownCoversShell && this.shellRunning);
     if (this._alive && stoppedWorkRunning) return;
     this.forceShutdownOnIdle = false;
     this.forceShutdownCoversShell = false;
@@ -1420,6 +1540,7 @@ export class AgentSessionWrapper {
     return this.shellRunning
       || this.inner.isStreaming
       || this.inner.isCompacting
+      || this.manualCompactionWork.size > 0
       || this.pendingPromptCount > 0;
   }
 
@@ -1436,6 +1557,12 @@ export class AgentSessionWrapper {
 
   async send(command: Record<string, unknown>): Promise<unknown> {
     const type = command.type as string;
+    // Stop/Recall also invalidate inputs waiting for readiness/admission, not just the SDK's
+    // already accepted queue. Their callers receive a refusal and keep the unsent draft.
+    if (type === "abort" || type === "clear_queue") this.promptAdmissionGeneration += 1;
+    if (type === "abort") this.promptStopGeneration += 1;
+    const admissionGeneration = this.promptAdmissionGeneration;
+    const stopGeneration = this.promptStopGeneration;
     // A status read (the chat's reconciliation, every few seconds while it runs) would hide the
     // last command that did something; it never resets the idle timer either.
     if (type !== "get_state") {
@@ -1466,7 +1593,7 @@ export class AgentSessionWrapper {
       // Status reconciliation must not postpone forced cleanup after Stop.
       if (type !== "get_state") this.resetIdleTimer();
       if (this.shouldWaitForExtensions(type)) await this.waitForExtensionsBound();
-      else if (type === "get_state") await this.waitForStateRead();
+      else if (type === "get_state" || type === "get_tools") await this.waitForStateRead();
       if (this.sessionReplacement && !allowedDuringReplacement) {
         throw new Error("Session is being copied to a new session");
       }
@@ -1485,12 +1612,16 @@ export class AgentSessionWrapper {
         throw cwdMissingError(this.cwd);
       }
 
+      if ((type === "prompt" || type === "steer" || type === "follow_up")
+        && admissionGeneration !== this.promptAdmissionGeneration) {
+        throw new Error("Message recalled before admission; it was not sent.");
+      }
       switch (type) {
       case "prompt": {
         // Serialize only admission. Once the preceding prompt has either
         // passed or failed preflight, the SDK can atomically decide whether
         // this submission starts a run or joins its streaming queue.
-        const releaseAdmission = await this.acquirePromptAdmission();
+        const releaseAdmission = await this.acquirePromptAdmission(admissionGeneration);
         try {
           // The composer's # session references (`[title](#session:uuid)`) expand
           // here, once: the model, a parked prompt and the transcript all see the
@@ -1517,6 +1648,9 @@ export class AgentSessionWrapper {
               maxChars,
             ),
           );
+          if (admissionGeneration !== this.promptAdmissionGeneration) {
+            throw new Error("Message recalled before admission; it was not sent.");
+          }
           // A steer or follow-up joins the run beside a `!` command, as pi's TUI
           // queues it; only a prompt that would start a run waits for the command.
           if (this.shellRunning && !(command.streamingBehavior && this.inner.isStreaming)) {
@@ -1572,28 +1706,8 @@ export class AgentSessionWrapper {
           // extension command before anything else and starts no run for it: another
           // extension's command skips this, and the built-in `/mcp`, which acts on the
           // registered servers, registers them without waiting (`mcpPromptPreparation()`).
-          const mcpPreparation = this.mcpHost && !this.inner.isStreaming
-            ? mcpPromptPreparation(typeof command.message === "string" ? command.message : "", this.extensionCommandCandidates())
-            : "none";
-          if (this.mcpHost && mcpPreparation !== "none") {
-            const controller = new AbortController();
-            const waited = this.mcpHost.prepareForPrompt(controller.signal, { wait: mcpPreparation === "wait" })
-              .catch((error: unknown) => {
-                console.error("[pi-web] MCP servers could not be prepared:", error instanceof Error ? error.message : error);
-              })
-              .then(() => {
-                if (!controller.signal.aborted) return;
-                finishPrompt();
-                throw new Error(MCP_WAIT_STOPPED_MESSAGE);
-              });
-            const wait = { controller, done: waited.then(() => undefined, () => undefined) };
-            this.mcpPromptWait = wait;
-            try {
-              await waited;
-            } finally {
-              if (this.mcpPromptWait === wait) this.mcpPromptWait = null;
-            }
-          }
+          try { await this.prepareMcpPrompt(promptMessage); }
+          catch (error) { finishPrompt(); throw error; }
           // A new prompt, not one queued into a run: what an earlier run's Stop said is over.
           // Not at acceptance: pi accepts a command that awaits a run of its own after that
           // run settled, and the run's Stop must still keep its push and chime away.
@@ -1609,6 +1723,7 @@ export class AgentSessionWrapper {
               // Every disposition (handled, queued, started) is an acceptance; a
               // rejected prompt never calls this and rejects `prompt` instead.
               preflightResult: (disposition) => {
+                this.guardPromptPreflight(disposition, stopGeneration);
                 if (disposition === "started") this.recordModelOnBranch();
                 acceptPreflight();
               },
@@ -1674,6 +1789,9 @@ export class AgentSessionWrapper {
 
       case "abort": {
         this.forceShutdownOnIdle = true;
+        // A Stop cancels the subagent runtime's current stored run (its queued slot or its
+        // per-run controller) before the SDK path; an idle Stop touches no later run.
+        requestSubagentRunAbort(this.sessionId);
         // Arm the forced cleanup now: the reset above ran before this flag,
         // and the final reset only runs once the SDK run has unwound.
         this.resetIdleTimer();
@@ -1704,6 +1822,7 @@ export class AgentSessionWrapper {
       }
 
       case "get_state": {
+        this.reconcileSubagentToolPolicy();
         const model = this.inner.model;
         const contextUsage = this.inner.getContextUsage();
         return {
@@ -1736,6 +1855,7 @@ export class AgentSessionWrapper {
           // per-run changes again once the run ends.
           systemPrompt: this.exactSystemPrompt?.() ?? (this.inner.agent.state?.systemPrompt || this.inner.systemPrompt || ""),
           thinkingLevel: this.inner.agent.state?.thinkingLevel ?? "off",
+          activeToolNames: this.inner.getActiveToolNames(),
           extensionStatuses: this.getExtensionStatuses(),
           extensionWidgets: this.getExtensionWidgets(),
         };
@@ -1962,7 +2082,7 @@ export class AgentSessionWrapper {
         // Full clear only: pi has no single-item dequeue, and clear+requeue
         // races against the agent loop pulling messages mid-flight. Prompts
         // parked during compaction come back too, as the TUI's clearAllQueues().
-        const cleared = this.inner.clearQueue();
+        const cleared = clearQueueForRecall(this.inner);
         if (this.parkedDuringCompaction.length === 0) return cleared;
         const recalled = this.recallParkedPrompts();
         return {
@@ -1985,6 +2105,7 @@ export class AgentSessionWrapper {
       }
 
       case "get_tools": {
+        this.reconcileSubagentToolPolicy();
         // A hidden tool is withdrawn: pi ignores it when setting the active tools.
         const all: ToolInfo[] = this.inner.getAllTools().filter((t) => t.exposure !== "hidden");
         const active = new Set<string>(this.inner.getActiveToolNames());
@@ -2058,6 +2179,7 @@ export class AgentSessionWrapper {
         if (typeof this.inner.bindExtensions !== "function") {
           this.inner.extensionRunner.setUIContext?.(this.createExtensionUiContext(), "rpc");
         }
+        this.reconcileSubagentToolPolicy();
         invalidateModelsCache();
         // /reload is how an edited extension is picked up; the provider lists' runtime follows.
         invalidateModelRuntimeWithExtensions();
@@ -2897,6 +3019,7 @@ export class AgentSessionWrapper {
             this.inner.extensionRunner.setUIContext?.(this.createExtensionUiContext(), "rpc");
           },
         });
+        this.reconcileSubagentToolPolicy();
         this.reportReloadIssues();
         // As the `reload` command: the provider lists' runtime follows.
         invalidateModelRuntimeWithExtensions();
@@ -3083,15 +3206,16 @@ const SUBAGENT_CONTROLLER = createSubagentController({
   registerSession: (inner, options) => {
     const wrapper = new AgentSessionWrapper(inner, {
       ...(options?.exactSystemPrompt !== undefined
-        ? { exactSystemPrompt: options.exactSystemPrompt }
+        ? { exactSystemPrompt: () => options.exactSystemPrompt! }
         : {}),
       chatOnly: options?.chatOnly,
+      mcpHost: options?.mcpHost,
+      subagentResources: readSubagentSessionResources(inner.sessionManager.getEntries() as unknown as SessionEntry[]),
       suppressCompletionNotifications: true,
-      onDirectTurnSettled: (aborted) => SUBAGENT_CONTROLLER.settleDirectTurn(inner.sessionId, aborted),
-      ...(options?.mcpHost ? { mcpHost: options.mcpHost } : {}),
+      onDirectTurnSettled: (aborted, fromIndex) => SUBAGENT_CONTROLLER.settleDirectTurn(inner.sessionId, aborted, fromIndex),
     });
     registerRpcWrapper(wrapper);
-    return wrapper;
+    return wrapper.waitUntilReady();
   },
   reopenSession: async (sessionId, sessionFile) =>
     (await startRpcSession(sessionId, sessionFile, undefined)).session,
@@ -3668,12 +3792,11 @@ export async function startRpcSession(
   }
   const sessionCwd = sessionManager.getCwd();
   const sessionEntries = sessionManager.getEntries() as unknown as SessionEntry[];
-  const hasPersistedSubagentSnapshot = sessionFile && hasSubagentResourceSnapshot(sessionEntries);
   const subagentResources = sessionFile
     ? readSubagentSessionResources(sessionEntries)
     : null;
-  if (hasPersistedSubagentSnapshot && !subagentResources) {
-    throw new Error("Invalid subagent resource snapshot");
+  if (sessionFile && !subagentResources && sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === SUBAGENT_META_TYPE)) {
+    throw new Error("Cannot restore subagent: missing or invalid resource snapshot");
   }
   const persistedToolNames = subagentResources
     ? undefined
@@ -3683,7 +3806,7 @@ export async function startRpcSession(
     appendSessionToolSelection(sessionManager, requestedToolNames);
   }
   const subagentLoadsResources = Boolean(
-    subagentResources?.loadExtensions || subagentResources?.loadSkills || subagentResources?.codemode || subagentResources?.mcp,
+    subagentResources?.loadExtensions || subagentResources?.loadSkills || (subagentResources?.version === 3 && (subagentResources.codeMode || subagentResources.loadMcp)),
   );
   const chatOnly = pinnedToolNames?.length === 0 && !subagentLoadsResources;
   // A side chat (ADR 0007) starts as a normal session, or as Chat only, with fewer tools.
@@ -3703,8 +3826,7 @@ export async function startRpcSession(
 
     // Determine which tools to pass based on requested toolNames.
     // Since v0.68.0, session creation expects string[] tool names instead of Tool[] instances.
-    // A subagent's tools come from its snapshot (subagentToolOptions() below).
-    let toolsOption: string[] | undefined;
+    let toolsOption: string[] | undefined = subagentResources?.toolPolicy ? undefined : subagentResources?.tools;
     if (!subagentResources && selectedToolNames !== undefined) {
       // toolNames === [] -> "all off" (an empty allow-list disables every tool).
       // Otherwise DO NOT pass a builtin-only allow-list: passing CODING_TOOL_NAMES
@@ -3747,44 +3869,17 @@ export async function startRpcSession(
     const builtins = subagentResources || chatOnly || sideChatTools
       ? undefined
       : await createPiWebBuiltinExtensions({ agentDir });
-    const subagentCodemode = subagentResources?.codemode
-      ? await createSubagentCodemodeExtension({
-          agentDir,
-          cwd: sessionCwd,
-          projectTrusted: () => settingsManager.isProjectTrusted(),
-        })
-      : undefined;
-    const subagentMcp = subagentResources?.mcp
-      ? await createSubagentMcpExtensions({
-          agentDir,
-          cwd: sessionCwd,
-          projectTrusted: () => settingsManager.isProjectTrusted(),
-          codemode: subagentResources.codemode === true,
-        })
-      : undefined;
-    const skillsBinding = subagentResources ? createSubagentSkillsBinding({
-      loadSkills: subagentResources.loadSkills,
-      skills: subagentResources.skills,
-      exactSystemPrompt: subagentResources.exactSystemPrompt
-        ?? (chatOnly ? subagentResources.appendSystemPrompt[0] ?? "" : undefined),
-    }) : undefined;
-    const subagentExtensionFactories = [
-      llamaCppExtension,
-      ...(subagentCodemode ? [subagentCodemode] : []),
-      ...(subagentMcp && subagentResources
-        ? [...subagentMcp.extensions, createSubagentMcpPolicyExtension(() => subagentResources)]
-        : []),
-      ...(skillsBinding?.loaderOptions.extensionFactories ?? []),
-    ];
-    const services = await createAgentSessionServices({
+    const createServices = subagentResources
+      ? (options: Parameters<typeof createSubagentSessionServices>[0]) => createSubagentSessionServices(options, subagentResources)
+      : createAgentSessionServices;
+    const services = await createServices({
       cwd: sessionCwd,
       agentDir,
       settingsManager,
       resourceLoaderOptions: subagentResources
         ? {
-            ...subagentExtensionLoaderOptions(subagentResources, configuredPackageRoots(sessionCwd, agentDir, settingsManager)),
-            ...skillsBinding!.loaderOptions,
-            extensionFactories: subagentExtensionFactories,
+            noExtensions: !subagentResources.loadExtensions,
+            noSkills: !subagentResources.loadSkills,
             noPromptTemplates: true,
             noThemes: true,
             noContextFiles: true,
@@ -3795,6 +3890,7 @@ export async function startRpcSession(
                 }
               : {}),
             appendSystemPrompt: subagentResources.appendSystemPrompt,
+            ...(chatOnly || subagentResources.exactSystemPrompt !== undefined ? { extensionFactories: [exactSystemPromptExtension] } : {}),
           }
         : chatOnly
           ? { ...CHAT_ONLY_RESOURCE_LOADER_OPTIONS, extensionFactories: [exactSystemPromptExtension] }
@@ -3820,10 +3916,6 @@ export async function startRpcSession(
           },
       ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),
     });
-    if (subagentResources?.codemode
-      && !services.resourceLoader.getExtensions().extensions.some((extension) => extension.tools.has("codemode"))) {
-      throw new Error("Code mode is unavailable: builtin:codemode was not registered");
-    }
     const enabledModels = services.settingsManager.getEnabledModels();
     const scope = await resolveVisibleModels(services.modelRuntime, enabledModels);
     // A provider an extension registers only at session_start (lib/deferred-provider-models.ts)
@@ -3851,13 +3943,31 @@ export async function startRpcSession(
     const branch = sessionManager.getBranch();
     // System messages carry the prompt and tool loadout, not a conversation.
     const hasExistingMessages = branch.some((entry) => entry.type === "message" && entry.message.role !== "system");
-    const savedModel = hasExistingMessages
+    // Child setup already records its selected model, even before its first conversation.
+    const savedModel = hasExistingMessages || subagentResources
       ? getLatestModelChange(branch as unknown as SessionEntry[])
       : null;
     const restoredModel = savedModel
       ? services.modelRuntime.getModel(savedModel.provider, savedModel.modelId)
       : undefined;
-    const initial = hasExistingMessages ? null : selectInitialModelScope(scope, {
+    // A snapshot with no recorded model is corrupt: fail closed before the SDK appends a default
+    // `model_change`, which would silently rewrite the child onto the runtime's default model.
+    if (subagentResources && !savedModel) {
+      throw new Error("Cannot restore subagent: no recorded model");
+    }
+    // A child must restore its recorded model from this runtime before the SDK ever touches the
+    // session file. For a new / setup-only child session the SDK appends a default `model_change`
+    // during construction, so waiting for a post-bind switch would rewrite the record first. A
+    // remembered deferred catalog entry is therefore not enough; an unavailable model (including
+    // a session_start-only provider) fails closed here without touching the file.
+    if (subagentResources && savedModel
+      && (!restoredModel || !services.modelRuntime.hasConfiguredAuth(restoredModel.provider))) {
+      throw new Error(`Cannot restore subagent model ${savedModel.provider}/${savedModel.modelId}: model or authentication is unavailable`);
+    }
+    const deferredSavedModel = savedModel && !restoredModel
+      ? findDeferredModel(services.modelRuntime, savedModel.provider, savedModel.modelId)
+      : undefined;
+    const initial = hasExistingMessages || (subagentResources && savedModel) ? null : selectInitialModelScope(scope, {
         ...(effectiveInitialModel ? { requestedModel: effectiveInitialModel } : {}),
         ...(defaultModel ? { defaultModel } : {}),
         ...(thinkingLevel ? { thinkingLevel } : {}),
@@ -3866,6 +3976,11 @@ export async function startRpcSession(
     const startupModel = restoredModel && services.modelRuntime.hasConfiguredAuth(restoredModel.provider)
       ? restoredModel
       : initial?.model;
+    // Pi only replays historical thinking when conversation messages exist. A frozen
+    // setup-only child must not adopt today's defaults during cold restoration.
+    const startupThinkingLevel = (subagentResources
+      ? branch.findLast((entry) => entry.type === "thinking_level_change")?.thinkingLevel as ThinkingLevel | undefined
+      : undefined) ?? initial?.thinkingLevel;
     // A registered default the session starts on is in scope with deferred models counted too
     // (globs and exact entries only gain matches), unless the scope fell back to every model.
     const startsOnDefault = Boolean(initial?.model && defaultModel
@@ -3874,15 +3989,13 @@ export async function startRpcSession(
     // pi's pick with deferred providers counted in, as /api/models shows it (#1240): a deferred
     // model asked for gets its enabledModels pin; with no usable model asked for, the browser shows
     // that pick and sends none, so a deferred pick is switched to as well.
-    const deferredStartup = !hasExistingMessages && !chatOnly && (deferredInitialModel || (!effectiveInitialModel && !startsOnDefault))
+    const deferredStartup = !subagentResources && !hasExistingMessages && !chatOnly && (deferredInitialModel || (!effectiveInitialModel && !startsOnDefault))
       ? await findDeferredStartupModel(services.modelRuntime, enabledModels, deferredInitialModel
         ? { requestedModel: { provider: deferredInitialModel.provider, modelId: deferredInitialModel.id } }
         : defaultModel ? { defaultModel } : {})
       : undefined;
-    const deferredModel = hasExistingMessages
-      ? savedModel && !restoredModel
-        ? findDeferredModel(services.modelRuntime, savedModel.provider, savedModel.modelId)
-        : undefined
+    const deferredModel = subagentResources ? undefined : hasExistingMessages
+      ? deferredSavedModel
       : deferredInitialModel ?? deferredStartup?.model;
     // set_model applies the model's modelThinkingLevels entry, else defaultThinkingLevel, else keeps
     // the current level: the stand-in model's (clamped, or its own pin). Apply what pi's
@@ -3911,12 +4024,17 @@ export async function startRpcSession(
       services,
       sessionManager,
       ...(startupModel ? { model: startupModel } : {}),
-      ...(initial?.thinkingLevel ? { thinkingLevel: initial.thinkingLevel } : {}),
+      ...(startupThinkingLevel ? { thinkingLevel: startupThinkingLevel } : {}),
       ...(scope.scopedModels.length > 0 ? { scopedModels: [...scope.scopedModels] } : {}),
-      ...(subagentResources
-        ? subagentToolOptions(subagentResources)
-        : toolsOption !== undefined ? { tools: toolsOption } : {}),
+      ...(toolsOption !== undefined ? { tools: toolsOption } : {}),
+      ...(subagentResources?.toolPolicy
+        ? { noTools: "builtin", excludeTools: subagentToolExclusions(subagentResources.builtinTools) }
+        : subagentResources ? { excludeTools: [...SUBAGENT_CONTROL_TOOL_NAMES] } : {}),
     });
+
+    if (subagentResources?.toolPolicy) {
+      inner.setActiveToolsByName([...new Set([...subagentResources.builtinTools, ...inner.getActiveToolNames()])]);
+    }
 
     // A pinned selection replaces only the coding tools of the SDK's initial loadout, which
     // already holds the extension tools pi activates on registration and whatever
@@ -3929,14 +4047,14 @@ export async function startRpcSession(
       );
     }
 
-    skillsBinding?.setActiveToolsGetter(() => inner.getActiveToolNames());
-    const exactSystemPrompt = subagentResources
-      ? skillsBinding!.getExactSystemPrompt
+    const exactSystemPrompt = subagentResources?.exactSystemPrompt !== undefined
+      ? () => subagentResources.exactSystemPrompt!
       : chatOnly
-        ? () => contextFilesSystemPrompt(inner.resourceLoader.getAgentsFiles().agentsFiles)
+        ? subagentResources
+          ? () => subagentResources.appendSystemPrompt[0] ?? ""
+          : () => contextFilesSystemPrompt(inner.resourceLoader.getAgentsFiles().agentsFiles)
         : undefined;
     exactSystemPromptRef.current = exactSystemPrompt;
-    const mcpHost = builtins?.mcpHost ?? subagentMcp?.mcpHost;
     const startupIssues = collectStartupIssues({
       diagnostics: services.diagnostics,
       extensions: services.resourceLoader.getExtensions(),
@@ -3981,10 +4099,11 @@ export async function startRpcSession(
         });
       },
       suppressCompletionNotifications: Boolean(subagentResources) || isSideChat,
+      subagentResources,
+      ...(subagentResources && "mcpHost" in services && services.mcpHost ? { mcpHost: services.mcpHost as McpHost } : builtins?.mcpHost ? { mcpHost: builtins.mcpHost } : {}),
       ...(subagentResources
-        ? { onDirectTurnSettled: (aborted: boolean) => SUBAGENT_CONTROLLER.settleDirectTurn(inner.sessionId, aborted) }
+        ? { onDirectTurnSettled: (aborted: boolean, fromIndex: number) => SUBAGENT_CONTROLLER.settleDirectTurn(inner.sessionId, aborted, fromIndex) }
         : {}),
-      ...(mcpHost ? { mcpHost } : {}),
       ...(chatOnlyExtensionModel ? { chatOnlyExtensionModel } : {}),
       sideChat: isSideChat,
       // A subagent's or side chat's tab would say again what its parent's page said.

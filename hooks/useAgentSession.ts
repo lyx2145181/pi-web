@@ -308,6 +308,9 @@ function setPendingHistoryEdit(sessionId: string, entryId: string | null): void 
 const PROMPT_SETTLE_INITIAL_DELAY_MS = 800;
 const PROMPT_SETTLE_POLL_MS = 600;
 const PROMPT_SETTLE_MAX_MS = 20_000;
+// One live-state read (model/thinking after a switch) is a refresh, never a wait:
+// an unanswered one is dropped and the next event reads again.
+const LIVE_STATE_READ_TIMEOUT_MS = 5_000;
 const EVENT_STREAM_IDLE_GRACE_MS = 30_000;
 const AGENT_STATE_RECONCILE_MS = 15_000;
 const BASH_STATE_RECONCILE_MS = 1_000;
@@ -611,6 +614,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const thinkingLevelPinsRef = useRef<Record<string, string>>({});
   const defaultThinkingLevelRef = useRef<ConcreteThinkingLevel | null>(null);
   const promptRunIdRef = useRef(0);
+  // Ordering of live model/thinking reads: the number of the last one issued and
+  // the newest one applied (`applyLiveState` / `claimLiveStateWrite`).
+  const liveStateReadSeqRef = useRef(0);
+  const liveStateAppliedSeqRef = useRef(0);
   const optimisticUserMessageKeyRef = useRef<string | null>(null);
   // The optimistic bubble itself, set with its key.
   const optimisticUserMessageRef = useRef<AgentMessage | null>(null);
@@ -676,6 +683,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         sid,
       ),
       onEvent: (event) => handleAgentEventRef.current?.(event as AgentEvent),
+      onStartupError: (sessionId, error) => handleAgentEventRef.current?.({
+        type: "startup_error", sessionId, errorMessage: error.message,
+      }),
       shouldMaintain: wantsEventStream,
       readinessTimeoutMs: EVENT_STREAM_READY_TIMEOUT_MS,
       reconnectDelayMs: EVENT_STREAM_RECONNECT_DELAY_MS,
@@ -732,6 +742,31 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (state?.thinkingLevel !== undefined) {
       setLiveThinkingLevel(asConcreteThinkingLevel(state.thinkingLevel));
     }
+  }, []);
+
+  // One ordering rule for the displayed model and level: a state read applies
+  // them only while it is newer than every read already applied and no direct
+  // write happened after it was issued. A slow reconcile poll that started
+  // before a switch must not put the old model back over the switch's own read,
+  // and a read that straddles a `set_model`/`set_thinking_level` must not undo
+  // it. The rest of a response (queue, compaction, run state) is not versioned
+  // and always applies: those fields have no older/newer meaning.
+  const beginLiveStateRead = useCallback(() => ++liveStateReadSeqRef.current, []);
+  const applyLiveState = useCallback((seq: number, state?: AgentStateResponse) => {
+    if (seq <= liveStateAppliedSeqRef.current) return false;
+    liveStateAppliedSeqRef.current = seq;
+    syncLiveModel(state);
+    return true;
+  }, [syncLiveModel]);
+  /** The level alone, under the same rule: a history read carries no model to offer. */
+  const applyLiveThinking = useCallback((seq: number, level: ConcreteThinkingLevel | null) => {
+    if (seq <= liveStateAppliedSeqRef.current) return;
+    liveStateAppliedSeqRef.current = seq;
+    setLiveThinkingLevel(level);
+  }, []);
+  /** A direct write outranks every read issued so far; a later read applies again. */
+  const claimLiveStateWrite = useCallback(() => {
+    liveStateAppliedSeqRef.current = liveStateReadSeqRef.current;
   }, []);
 
   const resolveComposerDraftKey = useCallback((key: string | undefined) => {
@@ -849,6 +884,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const flight = (async (): Promise<unknown> => {
     let messagesLoaded = false;
     const readSeq = ++sessionReadSeqRef.current;
+    const liveSeq = beginLiveStateRead();
     // pi writes a `!` result held during a run before the run settles: a read
     // started once the run is over has it, and the card that showed it goes.
     const afterRun = !agentRunningRef.current;
@@ -963,7 +999,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         eventConnectionRef.current?.maintain(sid);
       }
       if (!includeState && d.context.thinkingLevel && d.context.thinkingLevel !== "off") {
-        setLiveThinkingLevel(asConcreteThinkingLevel(d.context.thinkingLevel));
+        // A read that left before the user's last level change must not put the
+        // file's older level back; it carries no model, so only thinking applies.
+        applyLiveThinking(liveSeq, asConcreteThinkingLevel(d.context.thinkingLevel));
       }
 
       messagesLoaded = true;
@@ -980,7 +1018,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (sessionIdRef.current !== sid) return null;
 
         const liveState = agentState.state;
-        syncLiveModel(liveState);
+        applyLiveState(liveSeq, liveState);
         if (liveState) {
           applyLiveUsage(liveState, sid, runId, usageRequestId);
           if (liveState.systemPrompt !== undefined) setSystemPrompt(liveState.systemPrompt ?? null);
@@ -1008,7 +1046,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (loadFlightsRef.current.get(flightKey) === flight) loadFlightsRef.current.delete(flightKey);
     });
     return await flight;
-  }, [applyLiveUsage, setToolPresetState, syncLiveModel]);
+  }, [applyLiveState, applyLiveThinking, applyLiveUsage, beginLiveStateRead, setToolPresetState]);
 
   const loadContext = useCallback(async (sid: string, leafId: string | null, before?: string | null, options?: { tail?: number; signal?: AbortSignal }) => {
     try {
@@ -1172,14 +1210,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const sid = sessionIdRef.current ?? await ensureNewSession();
     if (!sid) return;
 
+    const liveSeq = beginLiveStateRead();
     const [state] = await Promise.all([
       sendAgentCommand<AgentStateResponse>(sid, { type: "get_state" }),
       loadTools(sid),
     ]);
     if (!sessionHookMountedRef.current || sessionIdRef.current !== sid) return;
-    syncLiveModel(state);
+    applyLiveState(liveSeq, state);
     setSystemPrompt(state.systemPrompt ?? "");
-  }, [ensureNewSession, loadTools, syncLiveModel]);
+  }, [applyLiveState, beginLiveStateRead, ensureNewSession, loadTools]);
 
   const replaceSlashCommands = useCallback((commands: SlashCommandInfo[]) => {
     slashCommandsRef.current = commands;
@@ -1450,19 +1489,22 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (sessionPropIdRef.current !== null) return;
     const selectedModel = newSessionModelOverrideRef.current;
     const selectedThinkingLevel = thinkingLevelOverrideRef.current;
+    const liveSeq = beginLiveStateRead();
     try {
       const state = await sendAgentCommand<AgentStateResponse>(sid, { type: "get_state" });
       if (!sessionHookMountedRef.current || sessionIdRef.current !== sid || sessionPropIdRef.current !== null) return;
-      applyNewSessionStartState({
-        model: state.model ? { provider: state.model.provider, modelId: state.model.id } : null,
-        thinkingLevel: state.thinkingLevel,
-      }, selectedModel, selectedThinkingLevel);
+      if (applyLiveState(liveSeq, state)) {
+        applyNewSessionStartState({
+          model: state.model ? { provider: state.model.provider, modelId: state.model.id } : null,
+          thinkingLevel: state.thinkingLevel,
+        }, selectedModel, selectedThinkingLevel);
+      }
       // Extensions may have changed the prompt the System panel shows as session_start went on.
       if (state.systemPrompt !== undefined) setSystemPrompt(state.systemPrompt);
     } catch {
       // The composer keeps the model it shows; the first run's state corrects it.
     }
-  }, [applyNewSessionStartState]);
+  }, [applyLiveState, applyNewSessionStartState, beginLiveStateRead]);
 
   const sendExtensionCustomInput = useCallback(async (request: ExtensionUiCustomRequest, data: string) => {
     const sid = sessionIdRef.current;
@@ -1652,6 +1694,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       ) return;
 
       try {
+        const liveSeq = beginLiveStateRead();
         const res = await fetch(agentStatusUrl(sid));
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json() as { running?: boolean; state?: AgentStateResponse };
@@ -1662,7 +1705,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         ) return;
 
         const state = data.state;
-        syncLiveModel(state);
+        applyLiveState(liveSeq, state);
         const promptActive = Boolean(data.running && state && (state.isStreaming || state.isPromptRunning));
         if (promptActive) {
           eventStreamGraceActiveRef.current = false;
@@ -1701,7 +1744,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
     eventStreamGraceTimerRef.current = setTimeout(() => void checkServerIdle(), EVENT_STREAM_IDLE_GRACE_MS);
     eventStreamGraceDueAtRef.current = Date.now() + EVENT_STREAM_IDLE_GRACE_MS;
-  }, [cancelEventStreamGrace, closeEvents, syncLiveModel]);
+  }, [applyLiveState, beginLiveStateRead, cancelEventStreamGrace, closeEvents]);
 
   const finishPromptWithoutStream = useCallback(async (sid: string | null = sessionIdRef.current, runId = promptRunIdRef.current) => {
     // Bail out before loadSession too: a stale finish for a previous run
@@ -1737,11 +1780,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     while (agentRunningRef.current && Date.now() - startedAt < PROMPT_SETTLE_MAX_MS) {
       if (runId !== undefined && promptRunIdRef.current !== runId) return;
       try {
+        const liveSeq = beginLiveStateRead();
         const res = await fetch(agentStatusUrl(sid));
         if (res.ok) {
           const data = await res.json() as { running?: boolean; state?: AgentStateResponse };
           const state = data.state;
-          syncLiveModel(state);
+          applyLiveState(liveSeq, state);
           if (!data.running || !state || (!state.isStreaming && !state.isPromptRunning)) {
             await finishPromptWithoutStream(sid, runId);
             return;
@@ -1752,7 +1796,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       await delay(PROMPT_SETTLE_POLL_MS);
     }
-  }, [finishPromptWithoutStream, syncLiveModel]);
+  }, [applyLiveState, beginLiveStateRead, finishPromptWithoutStream]);
 
   const waitForBashSettlement = useCallback(async (sid: string) => {
     const recoveryId = bashRecoveryIdRef.current + 1;
@@ -1765,10 +1809,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     ) {
       await delay(BASH_STATE_RECONCILE_MS);
       try {
+        const liveSeq = beginLiveStateRead();
         const res = await fetch(agentStatusUrl(sid));
         if (!res.ok) continue;
         const data = await res.json() as { state?: AgentStateResponse };
-        syncLiveModel(data.state);
+        applyLiveState(liveSeq, data.state);
         if (data.state?.isBashRunning) continue;
 
         await loadSession(sid);
@@ -1781,7 +1826,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // Keep polling while the page is mounted; network recovery is transparent.
       }
     }
-  }, [loadSession, syncLiveModel]);
+  }, [applyLiveState, beginLiveStateRead, loadSession]);
 
   // Reconcile client streaming state with the server. When SSE events are
   // missed (network drop, mobile tab backgrounded, half-open connection),
@@ -1792,6 +1837,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (!agentRunningRef.current || sessionIdRef.current !== sid) return;
     const runId = promptRunIdRef.current;
     const usageRequestId = ++contextUsageRequestIdRef.current;
+    const liveSeq = beginLiveStateRead();
     try {
       const res = await fetch(agentStatusUrl(sid));
       if (!res.ok) return;
@@ -1802,7 +1848,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (sessionIdRef.current !== sid || promptRunIdRef.current !== runId) return;
       const state = data.state;
       applyLiveUsage(state, sid, runId, usageRequestId);
-      syncLiveModel(state);
+      applyLiveState(liveSeq, state);
       // Mirror compaction state unconditionally: a missed compaction_end
       // would otherwise leave the "Stop compaction" UI stuck. No state
       // (wrapper destroyed) means nothing is compacting.
@@ -1833,7 +1879,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     } catch {
       // Network still down — the next poll / visibility / online tick retries.
     }
-  }, [applyLiveUsage, finishPromptWithoutStream, syncLiveModel]);
+  }, [applyLiveState, applyLiveUsage, beginLiveStateRead, finishPromptWithoutStream]);
 
   // Recovery net for missed SSE events: while the agent is running, verify
   // against the server periodically and whenever the tab returns to the
@@ -1928,6 +1974,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const handleAgentEvent = useCallback((event: AgentEvent) => {
     if (endedSessionRef.current) return;
     switch (event.type) {
+      case "startup_error":
+        if (event.sessionId === sessionIdRef.current) {
+          addNotice({ id: `startup:${event.sessionId}`, type: "error", message: String(event.errorMessage ?? "Failed to start agent") });
+        }
+        break;
       case "session_ended": {
         const sid = sessionIdRef.current;
         if (!sid || event.sessionId !== sid) return;
@@ -1991,11 +2042,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           const runId = promptRunIdRef.current;
           const usageRequestId = ++contextUsageRequestIdRef.current;
           loadSession(sid);
+          const liveSeq = beginLiveStateRead();
           fetch(`/api/agent/${encodeURIComponent(sid)}`)
             .then((r) => r.ok ? r.json() : null)
             .then((d: { state?: AgentStateResponse } | null) => {
               if (!d || !sessionHookMountedRef.current || sessionIdRef.current !== sid || promptRunIdRef.current !== runId) return;
-              syncLiveModel(d.state);
+              applyLiveState(liveSeq, d.state);
               applyLiveUsage(d.state, sid, runId, usageRequestId);
               if (d.state?.systemPrompt !== undefined) setSystemPrompt(d.state.systemPrompt ?? null);
               if (d.state?.extensionStatuses !== undefined) setExtensionStatuses(d.state.extensionStatuses ?? []);
@@ -2301,7 +2353,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         setExtensionDialogs((queue) => removeExtensionUiRequest(queue, event.id as string));
         break;
     }
-  }, [addNotice, applyLiveUsage, opts.chatInputRef, cancelEventStreamGrace, dispatch, handleExtensionUiRequest, loadSession, markPromptLanded, notifyPromptStage, onAgentEnd, onSessionEnded, onToolEnd, refreshContextUsage, scheduleEventStreamClose, scrollToBottom, settleUiStage, syncLiveModel]);
+  }, [addNotice, applyLiveState, applyLiveUsage, beginLiveStateRead, cancelEventStreamGrace, dispatch, handleExtensionUiRequest, loadSession, markPromptLanded, notifyPromptStage, onAgentEnd, onSessionEnded, onToolEnd, opts.chatInputRef, refreshContextUsage, scheduleEventStreamClose, scrollToBottom, settleUiStage]);
   handleAgentEventRef.current = handleAgentEvent;
 
   const handleSend = useCallback(async (message: string, images?: AttachedImage[]) => {
@@ -2663,6 +2715,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (isNew) {
       const selectedModel = { provider, modelId };
       newSessionModelOverrideRef.current = selectedModel;
+      claimLiveStateWrite();
       setNewSessionModel(selectedModel);
       setPendingModel(selectedModel);
       if (thinkingLevelOverrideRef.current === null) {
@@ -2692,40 +2745,50 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // under the stream, so take the model and level from the live state; the
     // run's end reads the file.
     const midRun = agentRunningRef.current || bashRunningRef.current;
+    // A bounded refresh of the model and level the run's next request uses. It
+    // applies only while nothing newer wrote them (`applyLiveState`): an older
+    // reconcile poll that answers late cannot put the previous model back, and
+    // a level picked after Stop wins over it. The switch's own control state is
+    // released before this read starts, so a hung one cannot lock the selector.
     const syncLiveState = async () => {
-      const res = await fetch(agentStatusUrl(sid)).catch(() => null);
+      const liveSeq = beginLiveStateRead();
+      const res = await fetch(agentStatusUrl(sid), { signal: AbortSignal.timeout(LIVE_STATE_READ_TIMEOUT_MS) }).catch(() => null);
       const d = res?.ok ? await res.json().catch(() => null) as { state?: AgentStateResponse } | null : null;
-      if (d?.state && sessionHookMountedRef.current && sessionIdRef.current === sid) syncLiveModel(d.state);
+      if (!d?.state || !sessionHookMountedRef.current || sessionIdRef.current !== sid) return;
+      applyLiveState(liveSeq, d.state);
     };
+    let switched = false;
     try {
       const selected = await sendAgentCommand<{ provider: string; id: string }>(sid, { type: "set_model", provider, modelId });
       setLiveModel({ provider: selected.provider, modelId: selected.id });
-      modelSwitchPendingRef.current = false;
-      if (midRun) {
-        setCurrentModelOverride(null);
-        await syncLiveState();
-      } else {
-        // Pi persists model_change synchronously. Reload the canonical session so
-        // the model, thinking level, and active leaf all advance together.
-        await loadSession(sid);
-      }
+      claimLiveStateWrite();
+      switched = true;
     } catch (e) {
       console.error("Failed to set model:", e);
-      modelSwitchPendingRef.current = false;
       setCurrentModelOverride(previousOverride);
       addNotice({
         type: "error",
         message: `Failed to switch model: ${e instanceof Error ? e.message : String(e)}`,
       });
-      // A failed response can still follow a server-side write (for example, a
-      // dropped connection), so let the server settle the displayed model.
-      if (midRun) await syncLiveState();
-      else await loadSession(sid, false, true);
     } finally {
+      // The selector is usable again once the switch itself settled: a slow or
+      // hung refresh must not keep it locked.
       modelSwitchPendingRef.current = false;
       setModelSwitching(false);
     }
-  }, [addNotice, currentModelOverride, isNew, loadSession, setNewSessionModel, syncLiveModel]);
+    if (midRun) {
+      if (switched) setCurrentModelOverride(null);
+      // A failed response can still follow a server-side write (for example, a
+      // dropped connection), so let the server settle the displayed model.
+      await syncLiveState();
+    } else if (switched) {
+      // Pi persists model_change synchronously. Reload the canonical session so
+      // the model, thinking level, and active leaf all advance together.
+      await loadSession(sid);
+    } else {
+      await loadSession(sid, false, true);
+    }
+  }, [addNotice, applyLiveState, beginLiveStateRead, claimLiveStateWrite, currentModelOverride, isNew, loadSession, setNewSessionModel]);
 
   /**
    * Manual compaction (the Compact button and `/compact`). Never awaited by a
@@ -3185,6 +3248,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     try {
       await sendAgentCommand(sid, { type: "set_thinking_level", level });
       if (sessionHookMountedRef.current && sessionIdRef.current === sid) {
+        claimLiveStateWrite();
         setLiveThinkingLevel(level);
         setCurrentThinkingOverride(null);
       }
@@ -3192,7 +3256,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       console.error("Failed to set thinking level:", e);
       setCurrentThinkingOverride(null);
     }
-  }, [isNew]);
+  }, [claimLiveStateWrite, isNew]);
 
   const handleSetDefaultThinkingLevel = useCallback(async (level: ConcreteThinkingLevel) => {
     try {
@@ -3241,18 +3305,22 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       clearSlashCommands();
       setExtensionStatuses([]);
       setExtensionWidgets([]);
+      // Read under the ordering rule like every other state read: this request
+      // started before the command answered, so it must not outrank a model or
+      // level picked while it was out.
+      const liveSeq = beginLiveStateRead();
       const [state] = await Promise.all([
         sendAgentCommand<AgentStateResponse>(activeSessionId, { type: "get_state" }),
         loadTools(activeSessionId),
       ]);
       if (sessionHookMountedRef.current && sessionIdRef.current === activeSessionId) {
         setSystemPrompt(state.systemPrompt ?? "");
-        syncLiveModel(state);
+        applyLiveState(liveSeq, state);
       }
     } catch (e) {
       console.error("Failed to set tools:", e);
     }
-  }, [cancelEventStreamGrace, clearSlashCommands, closeEvents, loadTools, maintainEventsConnected, setToolPresetState, syncLiveModel]);
+  }, [applyLiveState, beginLiveStateRead, cancelEventStreamGrace, clearSlashCommands, closeEvents, loadTools, maintainEventsConnected, setToolPresetState]);
 
   const scrollToMessage = useCallback((element: HTMLElement, viewportOffset = 16) => {
     const container = scrollContainerRef.current;

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useId, useMemo, useState, type CSSProperties } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import type { ProjectTrustStatus, SubagentProfilesResponse, SubagentSettingsResponse } from "@/lib/api-types";
@@ -21,7 +21,7 @@ import {
   ConfigDetailHeaderInfo,
   ConfigDetailStack,
   ConfigEmptyState,
-  ConfigField,
+  ConfigField as Field,
   ConfigFooter,
   ConfigListAction,
   ConfigPanelShell,
@@ -37,6 +37,8 @@ import {
   ConfigSwitch,
 } from "./SettingsUi";
 import { ModelSelector } from "./ModelSelector";
+import { AgentResourceControls } from "./AgentResourceControls";
+import { AgentMcpControls } from "./AgentMcpControls";
 import { projectTrustReloadKey } from "./settings-ui-helpers";
 import { readJsonOrThrow } from "@/lib/fetch-json";
 import { errorMessage } from "@/lib/errors";
@@ -55,8 +57,10 @@ const EMPTY_PROFILE: EditableProfile = {
   tools: ["read", "bash", "edit", "write", "grep", "find", "ls"],
   loadSkills: false,
   loadExtensions: false,
-  codemode: "off",
-  mcp: "off",
+  codeMode: false,
+  loadMcp: false,
+  mcpServers: [],
+  allowParentModelOverride: false,
   promptMode: "append",
   inheritContext: false,
   runInBackground: false,
@@ -82,7 +86,7 @@ const disabledInputStyle: CSSProperties = {
   cursor: "default",
 };
 
-function editableProfile(profile: SubagentProfile): EditableProfile {
+export function editableProfile(profile: SubagentProfile): EditableProfile {
   return {
     name: profile.name,
     displayName: profile.displayName,
@@ -90,12 +94,20 @@ function editableProfile(profile: SubagentProfile): EditableProfile {
     systemPrompt: profile.systemPrompt,
     tools: [...profile.tools],
     loadSkills: profile.loadSkills,
-    ...(profile.skills !== undefined ? { skills: [...profile.skills] } : {}),
     loadExtensions: profile.loadExtensions,
-    codemode: profile.codemode ?? "off",
-    mcp: profile.mcp ?? "off",
-    ...(profile.extensions !== undefined ? { extensions: [...profile.extensions] } : {}),
+    codeMode: profile.codeMode ?? false,
+    loadMcp: profile.loadMcp ?? false,
+    mcpServers: (profile.mcpServers ?? []).map((ref) => ({ ...ref })),
+    // Copy arrays so a draft edit never mutates the profile it was loaded from.
+    skills: profile.skills === undefined ? profile.loadSkills : Array.isArray(profile.skills) ? [...profile.skills] : profile.skills,
+    extensions: profile.extensions === undefined ? profile.loadExtensions : Array.isArray(profile.extensions) ? [...profile.extensions] : profile.extensions,
+    extensionTools: profile.extensionTools ? [...profile.extensionTools] : undefined,
+    disallowedExtensionTools: profile.disallowedExtensionTools ? [...profile.disallowedExtensionTools] : undefined,
+    color: profile.color,
+    isolation: profile.isolation,
+    persistSession: profile.persistSession,
     promptMode: profile.promptMode,
+    allowParentModelOverride: profile.allowParentModelOverride ?? false,
     ...(profile.model ? { model: profile.model } : {}),
     ...(profile.thinking ? { thinking: profile.thinking } : {}),
     ...(profile.maxTurns ? { maxTurns: profile.maxTurns } : {}),
@@ -149,10 +161,10 @@ function displayProfilePath(profile: SubagentProfile, cwd: string): string | nul
     : shortenPath(profile.filePath);
 }
 
-function Toggle({ checked, disabled, label, onChange }: { checked: boolean; disabled: boolean; label: string; onChange: (checked: boolean) => void }) {
+function Toggle({ checked, disabled, label, onChange, describedBy }: { checked: boolean; disabled: boolean; label: string; onChange: (checked: boolean) => void; describedBy?: string }) {
   return (
     <label style={{ display: "flex", alignItems: "center", gap: 7, color: disabled ? "var(--text-dim)" : "var(--text-muted)", fontSize: 12, cursor: disabled ? "default" : "pointer" }}>
-      <input type="checkbox" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)} />
+      <input type="checkbox" checked={checked} disabled={disabled} aria-describedby={describedBy} onChange={(event) => onChange(event.target.checked)} />
       {label}
     </label>
   );
@@ -176,6 +188,7 @@ export function AgentsConfig({
 }) {
   const isMobile = useIsMobile();
   const { t } = useI18n();
+  const modelOverrideHintId = useId();
   const [profiles, setProfiles] = useState<SubagentProfile[]>([]);
   const [modelOptions, setModelOptions] = useState<ModelsData["modelList"]>([]);
   const [modelsLoading, setModelsLoading] = useState(true);
@@ -183,6 +196,7 @@ export function AgentsConfig({
   const [selectedKey, setSelectedKey] = useState<string | null>(() => getLastSettingsSelection("agents", cwd));
   const [draft, setDraft] = useState<EditableProfile>(EMPTY_PROFILE);
   const [mode, setMode] = useState<EditorMode>("view");
+  const [cloneFrom, setCloneFrom] = useState<Pick<SubagentProfile, "name" | "scope"> | null>(null);
   const [targetScope, setTargetScope] = useState<SubagentWritableScope>("global");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -294,6 +308,7 @@ export function AgentsConfig({
   }, [cwd, trustKey]);
 
   const selectProfile = (profile: SubagentProfile) => {
+    setCloneFrom(null);
     setSelectedKey(profileKey(profile));
     setDraft(editableProfile(profile));
     setMode(isWritableScope(profile.scope) ? "edit" : "view");
@@ -302,6 +317,7 @@ export function AgentsConfig({
   };
 
   const beginCreate = () => {
+    setCloneFrom(null);
     let name = "custom-agent";
     let suffix = 2;
     while (profiles.some((profile) => profile.name === name)) name = `custom-agent-${suffix++}`;
@@ -315,6 +331,7 @@ export function AgentsConfig({
   const beginDuplicate = () => {
     if (!selected) return;
     const name = duplicateProfileName(selected.name, profiles);
+    setCloneFrom({ name: selected.name, scope: selected.scope });
     setSelectedKey(null);
     setDraft({
       ...editableProfile(selected),
@@ -334,7 +351,7 @@ export function AgentsConfig({
       const response = await fetch("/api/subagents/profiles", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd, scope: targetScope, profile: draft }),
+        body: JSON.stringify({ cwd, scope: targetScope, profile: draft, ...(creating && cloneFrom ? { cloneFrom } : {}) }),
       });
       const data = await readJsonOrThrow<{ profile?: SubagentProfile }>(response);
       if (!data.profile) throw new Error(`HTTP ${response.status}`);
@@ -397,8 +414,6 @@ export function AgentsConfig({
   const update = <K extends keyof EditableProfile>(key: K, value: EditableProfile[K]) => {
     setDraft((current) => ({ ...current, [key]: value }));
   };
-  // As `buildSubagentPromptPlan()` decides: no tools, skills or extensions.
-  const chatOnlyDraft = draft.tools.length === 0 && !draft.loadSkills && !draft.loadExtensions;
 
   const toggleEnabled = async (enabled: boolean) => {
     if (creating) {
@@ -591,7 +606,7 @@ export function AgentsConfig({
                   </ConfigDetailHeader>
 
                   <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "minmax(0, 1fr) minmax(0, 1fr)", gap: 12 }}>
-                    <ConfigField label={t("agents.name")}>
+                    <Field label={t("agents.name")}>
                       {creating ? (
                         <input aria-label={t("agents.name")} value={draft.name} disabled={disabled} onChange={(event) => update("name", event.target.value)} style={inputStyle} />
                       ) : (
@@ -599,81 +614,57 @@ export function AgentsConfig({
                           {draft.name}
                         </code>
                       )}
-                    </ConfigField>
-                    <ConfigField label={t("agents.displayName")}>
+                    </Field>
+                    <Field label={t("agents.displayName")}>
                       <input aria-label={t("agents.displayName")} value={draft.displayName} disabled={disabled} onChange={(event) => update("displayName", event.target.value)} style={controlStyle} />
-                    </ConfigField>
+                    </Field>
                   </div>
-                  <ConfigField label={t("agents.description")}>
+                  <Field label={t("agents.description")}>
                     <input aria-label={t("agents.description")} value={draft.description} disabled={disabled} onChange={(event) => update("description", event.target.value)} style={controlStyle} />
-                  </ConfigField>
-                  <ConfigField label={t("agents.prompt")}>
+                  </Field>
+                  <Field label={t("agents.prompt")}>
                     <textarea className="agents-system-prompt" aria-label={t("agents.prompt")} value={draft.systemPrompt} disabled={disabled} onChange={(event) => update("systemPrompt", event.target.value)} style={{ ...controlStyle, height: 195, minHeight: 195, maxHeight: "60vh", padding: 9, overflow: "auto", resize: disabled ? "none" : "vertical", lineHeight: 1.5 }} />
-                  </ConfigField>
+                  </Field>
 
-                  <ConfigField label={t("agents.tools")}>
+                  <Field label={t("agents.tools")}>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: "8px 16px" }}>
                       {/* `powershell` gets a switch only when the profile names it, so it can be turned off. */}
                       {[...TOOL_OPTIONS, ...draft.tools.filter((tool) => tool === "powershell")].map((tool) => (
                         <Toggle key={tool} label={tool} disabled={disabled} checked={draft.tools.includes(tool)} onChange={(checked) => update("tools", checked ? [...draft.tools, tool] : draft.tools.filter((item) => item !== tool))} />
                       ))}
                     </div>
-                  </ConfigField>
+                  </Field>
 
-                  <ConfigField label={t("agents.resources")}>
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: "8px 20px" }}>
-                      <Toggle label={t("agents.loadSkills")} disabled={disabled} checked={draft.loadSkills} onChange={(checked) => update("loadSkills", checked)} />
-                      <Toggle label={t("agents.loadExtensions")} disabled={disabled} checked={draft.loadExtensions} onChange={(checked) => update("loadExtensions", checked)} />
-                      {/* A chat-only child cannot start with MCP on; the switch still turns it off. */}
-                      <Toggle label={t("agents.mcp")} disabled={disabled || (chatOnlyDraft && draft.mcp !== "on")} checked={draft.mcp === "on"} onChange={(checked) => update("mcp", checked ? "on" : "off")} />
-                    </div>
-                    {/* `skills:` and `extensions:` lists are edited in the profile file; show what they load. */}
-                    {draft.loadSkills && draft.skills !== undefined && (
-                      <span style={{ color: "var(--text-dim)", fontSize: 11, lineHeight: 1.4, overflowWrap: "anywhere" }}>
-                        {draft.skills.length > 0
-                          ? t("agents.skillsOnly", { skills: draft.skills.join(", ") })
-                          : t("agents.skillsNone")}
-                      </span>
-                    )}
-                    {draft.loadExtensions && draft.extensions !== undefined && (
-                      <span style={{ color: "var(--text-dim)", fontSize: 11, lineHeight: 1.4, overflowWrap: "anywhere" }}>
-                        {draft.extensions.length > 0
-                          ? t("agents.extensionsOnly", { extensions: draft.extensions.join(", ") })
-                          : t("agents.extensionsNone")}
-                      </span>
-                    )}
-                    {!disabled && chatOnlyDraft ? (
-                      <span style={{ color: "var(--text-dim)", fontSize: 11, lineHeight: 1.4 }}>
-                        {t("agents.mcpChatOnly")}
-                      </span>
-                    ) : draft.mcp === "on" && (
-                      <span style={{ color: "var(--text-dim)", fontSize: 11, lineHeight: 1.4 }}>
-                        {t("agents.mcpHint")}
-                      </span>
-                    )}
-                  </ConfigField>
-
-                  <ConfigField label={t("agents.codemode")}>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                      <select
-                        aria-label={t("agents.codemode")}
-                        value={draft.codemode ?? "off"}
-                        disabled={disabled}
-                        onChange={(event) => update("codemode", event.target.value as EditableProfile["codemode"])}
-                        style={{ ...controlStyle, width: "auto", minWidth: 180, alignSelf: "flex-start" }}
-                      >
-                        <option value="inherit">{t("agents.codemode.inherit")}</option>
-                        <option value="on">{t("agents.codemode.on")}</option>
-                        <option value="off">{t("agents.codemode.off")}</option>
-                      </select>
-                      <span style={{ color: "var(--text-dim)", fontSize: 11, lineHeight: 1.4 }}>
-                        {t("agents.codemodeHint")}
-                      </span>
-                    </div>
-                  </ConfigField>
+                  <Field label={t("agents.resources")}>
+                    <AgentResourceControls
+                      cwd={cwd} trustKey={trustKey}
+                      profileKey={selectedKey ?? "create"}
+                      skills={draft.skills ?? draft.loadSkills}
+                      extensions={draft.extensions ?? draft.loadExtensions}
+                      disabled={disabled}
+                      onChange={(kind, value) => setDraft((current) => ({ ...current, [kind]: value, [kind === "skills" ? "loadSkills" : "loadExtensions"]: value !== false }))}
+                    />
+                    <AgentMcpControls
+                      cwd={cwd} trustKey={trustKey} profileKey={selectedKey ?? draft.name}
+                      codeMode={draft.codeMode ?? false} loadMcp={draft.loadMcp ?? false}
+                      mcpServers={draft.mcpServers ?? []} disabled={disabled}
+                      onCodeModeChange={(value) => update("codeMode", value)}
+                      onLoadMcpChange={(value) => update("loadMcp", value)}
+                      onServersChange={(refs) => update("mcpServers", refs)}
+                    />
+                  </Field>
 
                   <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "minmax(0, 1.5fr) minmax(120px, 0.75fr) minmax(100px, 0.5fr)", gap: 12 }}>
-                    <ConfigField label={t("agents.model")}>
+                    <Field label={<span style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "5px 12px" }}>
+                      <span>{t("agents.model")}</span>
+                      <Toggle
+                        label={t("agents.allowParentModelOverride")}
+                        checked={draft.allowParentModelOverride ?? false}
+                        disabled={disabled || !draft.model}
+                        describedBy={!draft.model ? modelOverrideHintId : undefined}
+                        onChange={(checked) => update("allowParentModelOverride", checked)}
+                      />
+                    </span>}>
                       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                         <ModelSelector
                           options={modelSelectorOptions}
@@ -689,17 +680,18 @@ export function AgentsConfig({
                           variant="field"
                           placement="auto"
                         />
+                        {!draft.model && <span id={modelOverrideHintId} style={{ color: "var(--text-dim)", fontSize: 10 }}>{t("agents.allowParentModelOverrideInherited")}</span>}
                         {modelsError && <span style={{ color: "#ef4444", fontSize: 10 }}>{modelsError}</span>}
                       </div>
-                    </ConfigField>
-                    <ConfigField label={t("agents.thinking")}>
+                    </Field>
+                    <Field label={t("agents.thinking")}>
                       <select aria-label={t("agents.thinking")} value={draft.thinking ?? ""} disabled={disabled} onChange={(event) => update("thinking", (event.target.value || undefined) as EditableProfile["thinking"])} style={controlStyle}>
                         {THINKING_OPTIONS.map((value) => <option key={value || "default"} value={value}>{value || t("agents.inherit")}</option>)}
                       </select>
-                    </ConfigField>
-                    <ConfigField label={t("agents.maxTurns")}>
+                    </Field>
+                    <Field label={t("agents.maxTurns")}>
                       <input aria-label={t("agents.maxTurns")} type="number" min={1} value={draft.maxTurns ?? ""} disabled={disabled} onChange={(event) => update("maxTurns", event.target.value ? Number(event.target.value) : undefined)} style={controlStyle} />
-                    </ConfigField>
+                    </Field>
                   </div>
 
                   <div style={{ display: "flex", flexWrap: "wrap", gap: "10px 20px" }}>

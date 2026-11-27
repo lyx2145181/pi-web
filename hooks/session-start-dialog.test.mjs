@@ -51,8 +51,10 @@ function setup(props = {}) {
   };
   const hook = renderHook(useAgentSession, { session: null, newSessionCwd: "/project", newSessionDraftKey: "new:draft", ...props });
   const open = () => sources.filter((source) => source.readyState !== 2).map((source) => source.url.split("?")[0]);
-  const answer = (type, data) => {
-    const index = pendingCommands.findIndex((pending) => pending.type === type);
+  const answer = (type, data, newest = false) => {
+    const index = newest
+      ? pendingCommands.findLastIndex((pending) => pending.type === type)
+      : pendingCommands.findIndex((pending) => pending.type === type);
     assert.notEqual(index, -1, `no pending ${type}`);
     pendingCommands.splice(index, 1)[0].resolve(data);
   };
@@ -118,6 +120,61 @@ test("after a tool change rebuilds a fresh composer's session, get_commands hold
   await second;
   await settle();
   assert.deepEqual(open(), []);
+  hook.unmount();
+});
+
+test("a late startup-dialog state cannot undo a newer dialog's model and thinking", async () => {
+  const { hook, sources, answer } = setup();
+  await settle();
+  const loading = hook.result.loadSlashCommands();
+  await settle();
+  sources[0].connect();
+  sources[0].emit({ type: "extension_ui_request", id: "ui-first", method: "confirm", title: "First", message: "" });
+  hook.flush();
+  const first = hook.result.respondToExtensionUi(hook.result.extensionDialog, { confirmed: true });
+  await settle();
+
+  sources[0].emit({ type: "extension_ui_request", id: "ui-second", method: "confirm", title: "Second", message: "" });
+  hook.flush();
+  const second = hook.result.respondToExtensionUi(hook.result.extensionDialog, { confirmed: true });
+  await settle();
+  answer("get_state", { model: { provider: "p", id: "newer" }, thinkingLevel: "high" }, true);
+  await second;
+  hook.flush();
+  assert.deepEqual(hook.result.displayModel, { provider: "p", modelId: "newer" });
+  assert.equal(hook.result.thinkingLevel, "high");
+
+  answer("get_state", { model: { provider: "p", id: "older" }, thinkingLevel: "low" });
+  await first;
+  hook.flush();
+  assert.deepEqual(hook.result.displayModel, { provider: "p", modelId: "newer" });
+  assert.equal(hook.result.thinkingLevel, "high");
+  answer("get_commands", { commands: [] });
+  await loading;
+  hook.unmount();
+});
+
+test("a fresh-composer model pick outranks a startup-dialog state already in flight", async () => {
+  const { hook, sources, answer } = setup();
+  await settle();
+  const loading = hook.result.loadSlashCommands();
+  await settle();
+  sources[0].connect();
+  sources[0].emit({ type: "extension_ui_request", id: "ui-pick", method: "confirm", title: "Pick", message: "" });
+  hook.flush();
+  const responding = hook.result.respondToExtensionUi(hook.result.extensionDialog, { confirmed: true });
+  await settle();
+  await hook.result.handleModelChange("p", "picked");
+  hook.flush();
+  // This fixture supplies no pin/default for the picked model: the user now sees Auto.
+  assert.equal(hook.result.thinkingLevel, "auto");
+  answer("get_state", { model: { provider: "p", id: "old" }, thinkingLevel: "high" });
+  await responding;
+  hook.flush();
+  assert.deepEqual(hook.result.displayModel, { provider: "p", modelId: "picked" });
+  assert.equal(hook.result.thinkingLevel, "auto");
+  answer("get_commands", { commands: [] });
+  await loading;
   hook.unmount();
 });
 
