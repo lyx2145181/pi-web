@@ -53,6 +53,7 @@ async function setup({ fresh = false, context } = {}) {
     readsDown: false,
     context: context ?? (fresh ? { messages: [], entryIds: [] } : { messages: [earlier], entryIds: ["e1"] }),
     branchContext: null,
+    leafId: null,
     leafChange: null,
     response: Promise.withResolvers(),
     outcome: "network",
@@ -73,17 +74,27 @@ async function setup({ fresh = false, context } = {}) {
     const url = requestUrl.replace("?systemPrompt=0", "");
     if (url.startsWith("/api/models")) return json({ models: {}, modelList: [] });
     if (url === "/api/agent/new") return json({ sessionId: sid });
-    if (url.startsWith(`/api/sessions/${sid}/context?`)) return json({ context: { ...server.branchContext, oldestEntryId: null, hasMore: false } });
     if (url.startsWith(`/api/sessions/${sid}?`)) {
       if (server.readsDown) throw new TypeError("Failed to fetch");
       // The revision follows the file, as the server's: a prompt that never
       // arrived leaves it unchanged, and the hook then keeps its view's messages.
       const snapshotRevision = `r:${server.context.entryIds.join(",")}`;
-      return json({ sessionId: sid, filePath: `/${sid}.jsonl`, leafId: null, tree: [], treeFormat: "summary", snapshotRevision, context: { ...server.context, oldestEntryId: null, hasMore: false } });
+      const snapshot = json({ sessionId: sid, filePath: `/${sid}.jsonl`, leafId: server.leafId, tree: [], treeFormat: "summary", snapshotRevision, context: { ...server.context, oldestEntryId: null, hasMore: false } });
+      const gate = server.holdSummary;
+      if (gate?.leafId === server.leafId) {
+        gate.started.resolve();
+        await gate.release.promise;
+      }
+      return snapshot;
     }
     if (url === `/api/sessions/${sid}/state`) return json(state());
     if (url === `/api/agent/${sid}` && init.body) {
       const command = JSON.parse(init.body);
+      if (command.type === "navigate_tree" && server.branchContext) {
+        server.context = server.branchContext;
+        server.leafId = command.targetId;
+        return json({ success: true, data: { cancelled: false } });
+      }
       if (command.type !== "prompt") return json({ success: true, data: null });
       prompts.push(command);
       if (command.message === "previous") return json({ success: true, data: null });
@@ -363,7 +374,8 @@ test("normal send: after a branch switch, a send the server never got comes back
     await env.server.leafChange("e5");
     await settle();
     env.hook.flush();
-    env.server.context = env.server.branchContext;
+    assert.equal(env.hook.result.activeLeafId, "e5");
+    assert.deepEqual(env.hook.result.entryIds, ["e1", "e4", "e5"]);
     const { sending } = await sendNormal(env);
     await env.answer("network");
     await sending;
@@ -371,6 +383,36 @@ test("normal send: after a branch switch, a send the server never got comes back
     assert.equal(getDraft("A").value, "first submission\n\nsecond draft");
     assert.deepEqual(env.notices(), [["error", "chat.sendNotReceived"]]);
   });
+});
+
+test("editing does not send on another branch after a newer navigation supersedes its confirmation", async () => {
+  const env = await setup();
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  try {
+    env.server.outcome = "accepted";
+    env.server.response.resolve();
+    env.server.holdSummary = { leafId: "e1", started, release };
+    env.server.branchContext = { messages: [earlier], entryIds: ["e1"] };
+    env.hook.result.handleEditContent(earlier, "e1");
+    env.hook.flush();
+    const sending = env.hook.result.handleSend("changed draft");
+    await started.promise;
+    env.server.branchContext = { messages: [earlier, reply("other branch")], entryIds: ["e1", "b2"] };
+    await env.server.leafChange("b2");
+    env.hook.flush();
+    assert.equal(env.hook.result.activeLeafId, "b2");
+    release.resolve();
+    await sending;
+    env.hook.flush();
+    assert.deepEqual(env.prompts, [], "never send an edit into the user's newer branch");
+    assert.equal(getDraft("A").value, "changed draft");
+    assert.equal(env.hook.result.editEntryId, "e1");
+    assert.equal(env.hook.result.activeLeafId, "b2");
+  } finally {
+    release.resolve();
+    env.teardown();
+  }
 });
 
 test("normal send: when the previous run's reload failed, a send the server never got comes back as unconfirmed", async () => {

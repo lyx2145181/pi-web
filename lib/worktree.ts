@@ -5,7 +5,8 @@ import { basename, dirname, join, resolve } from "path";
 import { promisify } from "util";
 import { allowFileRoot } from "./allowed-roots";
 import { projectGitEnvironment } from "./git-environment";
-import { samePath, toNativePath } from "./paths";
+import { resolveExistingPath, samePath, toNativePath } from "./paths";
+import { reserveDirectoryMutation } from "./directory-mutation";
 import { errorMessage } from "./errors";
 
 const execFileAsync = promisify(execFile);
@@ -397,6 +398,21 @@ export async function addWorktree(cwd: string, branch: string): Promise<{ path: 
   if (holder) throw new WorktreeBranchInUseError(trimmed, holder.path, holder.missing);
   const baseDir = `${resolve(repoRoot)}-worktrees`;
   const worktreePath = join(baseDir, dirName);
+  // The base can already exist as a directory link. Reserve both its entry
+  // path and the physical checkout path, without locking sibling checkouts.
+  const checkout = join(resolveExistingPath(baseDir), dirName);
+  const release = reserveDirectoryMutation([worktreePath, checkout], [repoRoot]);
+  try {
+    await createWorktreeCheckout(repoRoot, baseDir, worktreePath, trimmed);
+    allowFileRoot(worktreePath);
+    invalidateProjectCache();
+    return { path: worktreePath, branch: trimmed };
+  } finally {
+    release();
+  }
+}
+
+async function createWorktreeCheckout(repoRoot: string, baseDir: string, worktreePath: string, trimmed: string): Promise<void> {
   if (existsSync(worktreePath)) {
     throw new Error(`Directory already exists: ${worktreePath}`);
   }
@@ -435,10 +451,6 @@ export async function addWorktree(cwd: string, branch: string): Promise<{ path: 
   } catch (error) {
     throw new Error(extractGitError(error));
   }
-
-  allowFileRoot(worktreePath);
-  invalidateProjectCache();
-  return { path: worktreePath, branch: trimmed };
 }
 
 export async function removeWorktree(cwd: string, worktreePath: string, force = false): Promise<void> {
@@ -449,12 +461,18 @@ export async function removeWorktree(cwd: string, worktreePath: string, force = 
   if (!target) throw new Error(`Not a worktree of this repository: ${worktreePath}`);
   if (target.isMain) throw new Error("Cannot remove the main worktree");
 
+  const main = worktrees.find((worktree) => worktree.isMain);
+  const shared = [resolveExistingPath(cwd)];
+  if (main) shared.push(resolveExistingPath(main.path));
+  const release = reserveDirectoryMutation([target.path, resolveExistingPath(target.path)], shared);
   try {
     await git(cwd, ["worktree", "remove", ...(force ? ["--force"] : []), target.path]);
+    invalidateProjectCache();
   } catch (error) {
     throw new Error(extractGitError(error));
+  } finally {
+    release();
   }
-  invalidateProjectCache();
 }
 
 /**

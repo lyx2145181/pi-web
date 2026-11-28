@@ -139,7 +139,8 @@ test("an idle message appends after the window and keeps the pages loaded above"
   const env = await setup();
   try {
     assert.deepEqual(env.texts(), ["three", "four"]);
-    await env.hook.result.loadContext("A", null, "e3");
+    const { loadContext, activeLeafId, historyCursor } = env.hook.result;
+    await loadContext("A", activeLeafId, historyCursor);
     await env.flush();
     assert.deepEqual(env.texts(), ["one", "two", "three", "four"], "the reader paged up");
     const fullReads = env.server.reads.full;

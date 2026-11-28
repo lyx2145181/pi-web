@@ -160,6 +160,10 @@ test("New restores the draft after session navigation and workspace auto-restore
         const entryIdsRef = { current: [] };
         const activeLeafIdRef = { current: null };
         const historyCursorRef = { current: null };
+        const historyWindowRef = { current: 0 };
+        const historyReadFloorRef = { current: 0 };
+        const navigationIntentRef = { current: 0 };
+        const sessionReadSeqRef = { current: 0 };
         const hasEarlierMessagesRef = { current: false };
         const getSessionViewSnapshot = () => null;
         const setSessionViewSnapshot = () => false;

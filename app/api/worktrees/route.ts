@@ -4,6 +4,7 @@ import { addWorktree, findCurrentWorktreePath, listWorktrees, removeWorktree, re
 import { allowFileRoot, getAllowedFileRoots, isExistingFilePathAllowed, isFilePathAllowed } from "@/lib/file-access";
 import { projectIdentityKey } from "@/lib/project-identity";
 import { errorMessage } from "@/lib/errors";
+import { DirectoryMutationBusyError } from "@/lib/directory-mutation";
 
 /** Same gate as /api/files: only session cwds / project roots / explicitly
  *  allowed dirs may be inspected or mutated through this endpoint. */
@@ -57,6 +58,7 @@ export async function GET(req: Request) {
 // POST /api/worktrees  body: { cwd, branch }  →  { path, branch }
 //   409 { code: "branch_in_use", branch, worktreePath } when another worktree has the branch,
 //   code "branch_worktree_missing" when that worktree's folder is gone (git worktree prune clears it)
+//   409 { code: "directory_busy" } when an overlapping mutation is still running
 export async function POST(req: Request) {
   try {
     const body = await req.json() as { cwd?: string; branch?: string };
@@ -76,6 +78,9 @@ export async function POST(req: Request) {
     return NextResponse.json(result);
   } catch (error) {
     const message = errorMessage(error);
+    if (error instanceof DirectoryMutationBusyError) {
+      return NextResponse.json({ error: message, code: "directory_busy" }, { status: 409 });
+    }
     if (error instanceof WorktreeBranchInUseError) {
       return NextResponse.json(
         {
@@ -108,6 +113,9 @@ export async function DELETE(req: Request) {
     return NextResponse.json({ success: true });
   } catch (error) {
     const message = errorMessage(error);
+    if (error instanceof DirectoryMutationBusyError) {
+      return NextResponse.json({ error: message, code: "directory_busy" }, { status: 409 });
+    }
     // Git refuses some worktree removals without --force, including worktrees
     // with submodule state. Surface that so the UI can offer confirmation.
     const dirty = worktreeRemovalRequiresForce(message);

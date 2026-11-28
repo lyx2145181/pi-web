@@ -650,6 +650,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const historyCursorRef = useRef<string | null>(null);
   const hasEarlierMessagesRef = useRef(false);
   const earlierTurnCountRef = useRef(0);
+  // A cursor names an entry, not a view: two branches (or a reload) can
+  // display the same cursor. Pages belong to the window they started from.
+  const historyWindowRef = useRef(0);
+  // Reuse the session read sequence to order accepted summaries and discard
+  // reads issued before a server-side navigation or reload.
+  const historyReadFloorRef = useRef(0);
+  const navigationWriteRef = useRef<Promise<boolean> | null>(null);
+  const navigationIntentRef = useRef(0);
 
   sessionPropIdRef.current = session?.id ?? null;
   dataRef.current = data;
@@ -875,15 +883,31 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [applyLiveUsage]);
 
-  const loadSession = useCallback(async (sid: string, showLoading = false, includeState = false, options?: { force?: boolean }) => {
+  const applyHistoryCursor = useCallback((context: Pick<SessionData["context"], "oldestEntryId" | "hasMore" | "turnsBefore">) => {
+    // Scroll restoration can ask for the next page before React renders.
+    const { oldestEntryId, hasMore, turnsBefore = 0 } = context;
+    historyCursorRef.current = oldestEntryId;
+    hasEarlierMessagesRef.current = hasMore;
+    earlierTurnCountRef.current = turnsBefore;
+    setHistoryCursor(oldestEntryId);
+    setHasEarlierMessages(hasMore);
+    setEarlierTurnCount(turnsBefore);
+  }, []);
+
+  const loadSession = useCallback(async (sid: string, showLoading = false, includeState = false, options?: { force?: boolean; fresh?: boolean }) => {
+    // Reads issued during a branch write must start after the SDK commits it.
+    while (navigationWriteRef.current) await navigationWriteRef.current;
+    if (!sessionHookMountedRef.current || sessionIdRef.current !== sid) return null;
     // Single-flight: concurrent reads for the same session (mount + SSE settle +
     // reconcile) share one request unless the caller forces a fresh read.
     const flightKey = options?.force ? `force:${sid}` : sid;
-    const inflight = options?.force ? undefined : loadFlightsRef.current.get(flightKey);
+    const inflight = options?.force || options?.fresh ? undefined : loadFlightsRef.current.get(flightKey);
     if (inflight) return await inflight;
   const flight = (async (): Promise<unknown> => {
     let messagesLoaded = false;
     const readSeq = ++sessionReadSeqRef.current;
+    const isCurrentSession = () => sessionHookMountedRef.current && sessionIdRef.current === sid;
+    const canPublishHistory = () => isCurrentSession() && readSeq > historyReadFloorRef.current;
     const liveSeq = beginLiveStateRead();
     // pi writes a `!` result held during a run before the run settles: a read
     // started once the run is over has it, and the card that showed it goes.
@@ -893,15 +917,21 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1", tree: "summary" });
       if (options?.force) params.set("force", "1");
       const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}?${params}`);
+      if (!isCurrentSession()) return null;
       if (res.status === 404) {
+        if (!canPublishHistory()) return null;
+        historyReadFloorRef.current = readSeq;
         if (showLoading) {
+          ++historyWindowRef.current;
+          dataRef.current = null;
+          activeLeafIdRef.current = null;
+          messagesRef.current = [];
+          entryIdsRef.current = [];
           setData(null);
           setActiveLeafId(null);
           setMessages([]);
           setEntryIds([]);
-          setHistoryCursor(null);
-          setHasEarlierMessages(false);
-          setEarlierTurnCount(0);
+          applyHistoryCursor({ oldestEntryId: null, hasMore: false, turnsBefore: 0 });
           setError(null);
         }
         deleteSessionViewSnapshot(sid);
@@ -909,103 +939,88 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const d = await res.json() as SessionData;
-      if (sessionIdRef.current !== sid) return null;
-      if ((lastReadContextRef.current?.seq ?? 0) < readSeq) {
+      if (!isCurrentSession()) return null;
+      if (canPublishHistory()) {
+        historyReadFloorRef.current = readSeq;
         lastReadContextRef.current = { sid, seq: readSeq, messages: d.context.messages, entryIds: d.context.entryIds ?? [] };
-      }
-      // Freshness check: when the disk snapshot is unchanged (same opaque
-      // revision), keep any history the user already paged in instead of
-      // collapsing back to the fresh 50-entry window. The state hooks then
-      // only need the server's tree/leaf/stats — never a history reset.
-      const cached = getSessionViewSnapshot(sid);
-      const revisionUnchanged = Boolean(
-        d.snapshotRevision
-        && cached?.revision === d.snapshotRevision
-        && cached.entryIds.length >= (d.context.entryIds ?? []).length,
-      );
-      const persistedMessages = revisionUnchanged ? messagesRef.current : d.context.messages;
-      setData(revisionUnchanged
-        ? {
-            ...d,
-            context: {
-              ...d.context,
-              messages: messagesRef.current,
-              entryIds: entryIdsRef.current,
-              oldestEntryId: historyCursorRef.current,
-              hasMore: hasEarlierMessagesRef.current,
-              turnsBefore: earlierTurnCountRef.current,
-            },
-          }
-        : d);
-      setActiveLeafId(d.leafId);
-      if (revisionUnchanged) {
-        // Refresh the cached snapshot with the newest leaf/tree/stats while
-        // preserving the wider loaded window.
-        setSessionViewSnapshot({
-          sessionId: sid,
-          revision: d.snapshotRevision!,
+        // Freshness check: when the disk snapshot is unchanged (same opaque
+        // revision), keep any history the user already paged in instead of
+        // collapsing back to the fresh 50-entry window. The state hooks then
+        // only need the server's tree/leaf/stats — never a history reset.
+        const cached = getSessionViewSnapshot(sid);
+        const revisionUnchanged = Boolean(
+          d.snapshotRevision
+          && dataRef.current?.snapshotRevision === d.snapshotRevision
+          && activeLeafIdRef.current === d.leafId
+          && cached?.revision === d.snapshotRevision
+          && cached.leafId === d.leafId
+          && cached.entryIds.length >= (d.context.entryIds ?? []).length,
+        );
+        const context = revisionUnchanged ? {
+          ...d.context,
           messages: messagesRef.current,
           entryIds: entryIdsRef.current,
-          leafId: d.leafId,
           oldestEntryId: historyCursorRef.current,
           hasMore: hasEarlierMessagesRef.current,
           turnsBefore: earlierTurnCountRef.current,
-          summaryTree: d.tree,
-          thinkingLevel: d.context.thinkingLevel,
-          model: d.context.model,
-          stats: d.stats,
-          totalActiveMs: d.totalActiveMs,
-          loadedEntryIds: entryIdsRef.current,
-        });
-      } else {
-        const previous = { messages: messagesRef.current, entryIds: entryIdsRef.current };
-        const next = { messages: persistedMessages, entryIds: d.context.entryIds ?? [] };
-        setMessageKeyAliases((aliases) => carryMessageKeys({ ...previous, aliases }, next));
-        // The read has their entry ids in `entryIds`.
-        setLiveUserEntryIds(new Map());
-        setMessages(next.messages);
-        setEntryIds(next.entryIds);
-        setHistoryCursor(d.context.oldestEntryId);
-        setHasEarlierMessages(d.context.hasMore);
-        setEarlierTurnCount(d.context.turnsBefore ?? 0);
-      }
-      // Tool-preset state is independent of the view cache: it must be applied
-      // on every read, cached window or not (#700).
-      sessionToolsPinnedRef.current = d.toolNames !== undefined;
-      setToolPresetState(d.toolNames !== undefined ? getPresetFromToolNames(d.toolNames) : CONFIGURED_TOOL_PRESET);
-      setCurrentModelOverride((current) => modelSwitchPendingRef.current ? current : null);
-      setCurrentThinkingOverride(null);
-      setError(null);
-      if (d.treeFormat === "summary" && d.snapshotRevision) {
-        setSessionViewSnapshot({
-          sessionId: sid,
-          revision: d.snapshotRevision,
-          messages: persistedMessages,
-          entryIds: d.context.entryIds ?? [],
-          leafId: d.leafId,
-          oldestEntryId: d.context.oldestEntryId,
-          hasMore: d.context.hasMore,
-          turnsBefore: d.context.turnsBefore ?? 0,
-          summaryTree: d.tree,
-          thinkingLevel: d.context.thinkingLevel,
-          model: d.context.model,
-          stats: d.stats,
-          totalActiveMs: d.totalActiveMs,
-          loadedEntryIds: d.context.entryIds ?? [],
-        });
-      }
-      if (d.wrapperRebuilt) {
-        eventConnectionRef.current?.close("rebuilt");
-        eventConnectionRef.current?.maintain(sid);
-      }
-      if (!includeState && d.context.thinkingLevel && d.context.thinkingLevel !== "off") {
-        // A read that left before the user's last level change must not put the
-        // file's older level back; it carries no model, so only thinking applies.
-        applyLiveThinking(liveSeq, asConcreteThinkingLevel(d.context.thinkingLevel));
+        } : d.context;
+        const nextData = revisionUnchanged ? { ...d, context } : d;
+        dataRef.current = nextData;
+        setData(nextData);
+        activeLeafIdRef.current = d.leafId;
+        setActiveLeafId(d.leafId);
+        if (!revisionUnchanged) {
+          const previous = { messages: messagesRef.current, entryIds: entryIdsRef.current };
+          const next = { messages: context.messages, entryIds: context.entryIds ?? [] };
+          setMessageKeyAliases((aliases) => carryMessageKeys({ ...previous, aliases }, next));
+          // The read has their entry ids in `entryIds`.
+          setLiveUserEntryIds(new Map());
+          ++historyWindowRef.current;
+          messagesRef.current = next.messages;
+          entryIdsRef.current = next.entryIds;
+          setMessages(next.messages);
+          setEntryIds(next.entryIds);
+          applyHistoryCursor(context);
+        }
+        if (d.snapshotRevision && (revisionUnchanged || d.treeFormat === "summary")) {
+          setSessionViewSnapshot({
+            sessionId: sid,
+            revision: d.snapshotRevision,
+            messages: context.messages,
+            entryIds: context.entryIds ?? [],
+            leafId: d.leafId,
+            oldestEntryId: context.oldestEntryId,
+            hasMore: context.hasMore,
+            turnsBefore: context.turnsBefore ?? 0,
+            summaryTree: d.treeFormat === "summary" ? d.tree : cached?.summaryTree,
+            thinkingLevel: context.thinkingLevel,
+            model: context.model,
+            stats: d.stats,
+            totalActiveMs: d.totalActiveMs,
+            loadedEntryIds: context.entryIds ?? [],
+          });
+        }
+        // The accepted summary updates these even if the cached window is kept (#700).
+        sessionToolsPinnedRef.current = d.toolNames !== undefined;
+        setToolPresetState(d.toolNames !== undefined ? getPresetFromToolNames(d.toolNames) : CONFIGURED_TOOL_PRESET);
+        setCurrentModelOverride((current) => modelSwitchPendingRef.current ? current : null);
+        setCurrentThinkingOverride(null);
+        setError(null);
+        if (d.wrapperRebuilt) {
+          eventConnectionRef.current?.close("rebuilt");
+          eventConnectionRef.current?.maintain(sid);
+        }
+        if (!includeState && d.context.thinkingLevel && d.context.thinkingLevel !== "off") {
+          // A read that left before the user's last level change must not put the
+          // file's older level back; it carries no model, so only thinking applies.
+          applyLiveThinking(liveSeq, asConcreteThinkingLevel(d.context.thinkingLevel));
+        }
       }
 
       messagesLoaded = true;
-      if (afterRun && readSeq > deferredBashReadSeqRef.current) setPendingBash((pending) => (pending?.result ? null : pending));
+      if (afterRun && lastReadContextRef.current?.seq === readSeq && readSeq > deferredBashReadSeqRef.current) {
+        setPendingBash((pending) => (pending?.result ? null : pending));
+      }
       if (showLoading) setLoading(false);
       if (!includeState) return null;
 
@@ -1035,10 +1050,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         return null;
       }
     } catch (e) {
+      if (!canPublishHistory()) return null;
       setError(String(e));
       return "error";
     } finally {
-      if (showLoading && !messagesLoaded) setLoading(false);
+      if (showLoading && !messagesLoaded && isCurrentSession()) setLoading(false);
     }
     })();
     loadFlightsRef.current.set(flightKey, flight);
@@ -1046,49 +1062,60 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (loadFlightsRef.current.get(flightKey) === flight) loadFlightsRef.current.delete(flightKey);
     });
     return await flight;
-  }, [applyLiveState, applyLiveThinking, applyLiveUsage, beginLiveStateRead, setToolPresetState]);
+  }, [applyHistoryCursor, applyLiveState, applyLiveThinking, applyLiveUsage, beginLiveStateRead, setToolPresetState]);
 
-  const loadContext = useCallback(async (sid: string, leafId: string | null, before?: string | null, options?: { tail?: number; signal?: AbortSignal }) => {
+  const loadContext = useCallback(async (sid: string, leafId: string | null, before: string, options?: { tail?: number; signal?: AbortSignal }) => {
+    const generation = historyWindowRef.current;
+    const isCurrent = () => sessionHookMountedRef.current && sessionIdRef.current === sid && !options?.signal?.aborted
+      && !navigationWriteRef.current && historyWindowRef.current === generation
+      && activeLeafIdRef.current === leafId && historyCursorRef.current === before;
+    if (!before || !isCurrent()) return;
+
     try {
       const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1" });
       if (leafId) params.set("leafId", leafId);
-      // Page upward: ask the server for the `tail` ancestors preceding `before`,
-      // then prepend them. Omitting `before` fetches the most-recent `tail`.
-      if (before) params.set("before", before);
+      params.set("before", before);
       if (options?.tail) params.set("tail", String(options.tail));
       const url = `/api/sessions/${encodeURIComponent(sid)}/context?${params}`;
       const res = await fetch(url, { signal: options?.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const d = await res.json() as { context: SessionData["context"] };
-      if (sessionIdRef.current !== sid || options?.signal?.aborted || !sessionHookMountedRef.current) return;
-      setHistoryCursor(d.context.oldestEntryId);
-      setHasEarlierMessages(d.context.hasMore);
-      setEarlierTurnCount(d.context.turnsBefore ?? 0);
-      setData((prev) => {
-        if (!prev || prev.sessionId !== sid) return prev;
-        const context = before ? {
+      if (!isCurrent()) return;
+      applyHistoryCursor(d.context);
+      const addedEntryIds = d.context.entryIds ?? [];
+      setData((prev) => prev?.sessionId === sid ? {
+        ...prev,
+        context: {
           ...prev.context,
           messages: [...d.context.messages, ...prev.context.messages],
-          entryIds: [...d.context.entryIds, ...prev.context.entryIds],
+          entryIds: [...addedEntryIds, ...prev.context.entryIds],
           oldestEntryId: d.context.oldestEntryId,
           hasMore: d.context.hasMore,
           turnsBefore: d.context.turnsBefore,
-        } : d.context;
-        return { ...prev, context };
-      });
-      if (before) {
-        // Older page: prepend so scroll position stays anchored.
-        setMessages((prev) => [...d.context.messages, ...prev]);
-        setEntryIds((prev) => [...d.context.entryIds, ...prev]);
-      } else {
-        setMessages(d.context.messages);
-        setEntryIds(d.context.entryIds ?? []);
+        },
+      } : prev);
+      // Older page: prepend so scroll position stays anchored. Keep the
+      // refs current even if freshness resolves before the next render.
+      messagesRef.current = [...d.context.messages, ...messagesRef.current];
+      entryIdsRef.current = [...addedEntryIds, ...entryIdsRef.current];
+      setMessages((prev) => [...d.context.messages, ...prev]);
+      setEntryIds((prev) => [...addedEntryIds, ...prev]);
+      // Let the unmount check retain the wider window, but only extend the
+      // snapshot for the same branch and revision.
+      const snapshot = getSessionViewSnapshot(sid);
+      if (snapshot && snapshot.leafId === leafId
+        && snapshot.revision === dataRef.current?.snapshotRevision && addedEntryIds.length > 0) {
+        setSessionViewSnapshot({
+          ...snapshot,
+          loadedEntryIds: [...addedEntryIds, ...snapshot.loadedEntryIds],
+        });
       }
+
       return d.context;
     } catch (e) {
-      if (!options?.signal?.aborted) console.error("Failed to load context:", e);
+      if (isCurrent()) console.error("Failed to load context:", e);
     }
-  }, []);
+  }, [applyHistoryCursor]);
 
   const loadTools = useCallback(async (sid: string) => {
     try {
@@ -1290,6 +1317,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [ensureNewSession, replaceSlashCommands, withSessionStartStream]);
 
   const loadSlashCommands = useCallback(async () => (await requestSlashCommands()) ?? [], [requestSlashCommands]);
+
+  const requestArgumentCompletions = useCallback(async (name: string, prefix: string, signal: AbortSignal) => {
+    const sid = sessionIdRef.current ?? await ensureNewSession();
+    if (!sid || signal.aborted || sid !== sessionIdRef.current) return null;
+    const data = await withSessionStartStream(sid, () => sendAgentCommand<Array<{ value: string; label: string; description?: string }> | null>(sid, {
+      type: "get_argument_completions",
+      name,
+      prefix,
+    }, { signal }));
+    return signal.aborted || sid !== sessionIdRef.current ? null : data;
+  }, [ensureNewSession, withSessionStartStream]);
 
   // The list a bare /mcp is decided by: the request under way (the palette starts
   // one as "/mcp" is typed, often still unanswered at Enter), else the list already
@@ -2679,37 +2717,51 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     && session?.relation?.kind !== "subagent" && session?.relation?.kind !== "side";
 
   const handleNavigate = useCallback(async (entryId: string): Promise<boolean> => {
-    if (bashRunningRef.current) return false;
     const sid = sessionIdRef.current;
-    if (!sid) return false;
-    try {
-      const result = await sendAgentCommand<{ cancelled?: boolean }>(sid, {
-        type: "navigate_tree",
-        targetId: entryId,
-      });
-      if (result?.cancelled || sessionIdRef.current !== sid) return false;
-      await loadSession(sid);
-      return sessionIdRef.current === sid;
-    } catch (e) {
-      console.error("Failed to navigate:", e);
-      return false;
+    if (!sid || bashRunningRef.current || agentRunningRef.current || isCompactingRef.current) return false;
+    const isCurrent = () => sessionHookMountedRef.current && sessionIdRef.current === sid;
+    // The SDK owns the leaf (and can choose a target's parent or cancel).
+    // Serialize writes, and only the last queued selection publishes a read.
+    const previous = navigationWriteRef.current;
+    const intent = ++navigationIntentRef.current;
+    const isLatest = () => isCurrent() && navigationIntentRef.current === intent;
+    historyReadFloorRef.current = sessionReadSeqRef.current;
+    ++historyWindowRef.current;
+    const write = (async () => {
+      if (previous) await previous;
+      if (!isCurrent() || bashRunningRef.current || agentRunningRef.current || isCompactingRef.current) return false;
+      try {
+        const result = await sendAgentCommand<{ cancelled?: boolean }>(sid, {
+          type: "navigate_tree",
+          targetId: entryId,
+        });
+        return result?.cancelled !== true;
+      } catch (e) {
+        console.error("Failed to navigate:", e);
+        return false;
+      }
+    })();
+    navigationWriteRef.current = write;
+    const accepted = await write;
+    if (navigationWriteRef.current !== write) return false;
+    navigationWriteRef.current = null;
+    if (!isLatest()) return false;
+    // Reconcile even on cancellation/refusal: a prior queued write may have
+    // succeeded, or the transport may have lost the result after it committed.
+    let result = await loadSession(sid, false, false, { fresh: true });
+    if (result === "error" && isLatest()) {
+      result = await loadSession(sid, false, false, { fresh: true });
     }
+    // A newer navigation can start and finish during this read. An edit may
+    // send its prompt only if its own navigation is still the user's choice.
+    return accepted && result !== "error" && isLatest();
   }, [loadSession]);
   handleNavigateRef.current = handleNavigate;
 
   const handleLeafChange = useCallback(async (leafId: string | null) => {
-    // pi refuses navigate_tree mid-run: it moves the one leaf the running agent
-    // appends to. Switching only the view would render the live run under
-    // another branch, so the switch waits for the run like the server does.
-    if (bashRunningRef.current || agentRunningRef.current || isCompacting) return;
-    setActiveLeafId(leafId);
-    const sid = sessionIdRef.current;
-    if (!sid) return;
-    await loadContext(sid, leafId);
-    if (leafId) {
-      sendAgentCommand(sid, { type: "navigate_tree", targetId: leafId }).catch(() => {});
-    }
-  }, [isCompacting, loadContext]);
+    if (leafId) await handleNavigate(leafId);
+    else if (sessionIdRef.current) await loadSession(sessionIdRef.current);
+  }, [handleNavigate, loadSession]);
 
   const handleModelChange = useCallback(async (provider: string, modelId: string) => {
     if (isNew) {
@@ -3057,8 +3109,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         case "reload": {
           if (!sid) return complete({ handled: true, error: "No active session to reload" });
           await sendAgentCommand(sid, { type: "reload" });
+          if (!sessionHookMountedRef.current || sessionIdRef.current !== sid) return { handled: true };
+          historyReadFloorRef.current = sessionReadSeqRef.current;
+          ++historyWindowRef.current;
           await Promise.all([
-            loadSession(sid, false, true),
+            loadSession(sid, false, true, { fresh: true }),
             loadTools(sid),
             loadSlashCommands(),
             loadModels(),
@@ -3489,9 +3544,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // run state — and the background read remains authoritative.
       const cached = getSessionViewSnapshot(session.id);
       if (cached) {
-        setData({
+        const cachedData = {
           sessionId: session.id,
           filePath: "",
+          snapshotRevision: cached.revision,
           totalActiveMs: cached.totalActiveMs ?? 0,
           tree: cached.summaryTree as SessionData["tree"],
           leafId: cached.leafId,
@@ -3505,13 +3561,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             model: cached.model,
           },
           stats: cached.stats as SessionData["stats"],
-        });
+        };
+        dataRef.current = cachedData;
+        setData(cachedData);
+        activeLeafIdRef.current = cached.leafId;
+        messagesRef.current = cached.messages;
+        entryIdsRef.current = cached.entryIds;
         setActiveLeafId(cached.leafId);
         setMessages(cached.messages);
         setEntryIds(cached.entryIds);
-        setHistoryCursor(cached.oldestEntryId);
-        setHasEarlierMessages(cached.hasMore);
-        setEarlierTurnCount(cached.turnsBefore);
+        applyHistoryCursor(cachedData.context);
         setError(null);
         setLoading(false);
       }
@@ -3521,6 +3580,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
     return () => {
       sessionHookMountedRef.current = false;
+      ++historyWindowRef.current;
+      ++navigationIntentRef.current;
+      historyReadFloorRef.current = sessionReadSeqRef.current;
       const abandonedDraftKey = isNew ? newSessionDraftKey : null;
       if (abandonedDraftKey) {
         queueMicrotask(() => {
@@ -3780,7 +3842,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     cancelEdit: editEntryId ? cancelEdit : undefined,
     addNotice,
     setNoticePaused: setPausedNoticeId,
-    handleToolPresetChange, handleThinkingLevelChange, handleSetDefaultModel, handleSetDefaultThinkingLevel, loadTools, loadSlashCommands, loadAllModels, setActiveLeafId, setData, setMessages, loadContext,
+    handleToolPresetChange, handleThinkingLevelChange, handleSetDefaultModel, handleSetDefaultThinkingLevel, loadTools, loadSlashCommands, requestArgumentCompletions, loadAllModels, setActiveLeafId, setData, setMessages, loadContext,
     scrollToBottom, scrollUserMsgToTop, scrollToMessage,
     dispatch, setAgentRunning, setForkingEntryId,
     bashRunning, pendingBash,
