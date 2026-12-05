@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { DirectoryMutationBusyError, reserveDirectoryMutation } from "./directory-mutation";
-import { hasParentDirectorySegment, isPathWithinRoots, resolveRealRoots } from "./path-security";
+import { hasParentDirectorySegment, hasWindowsStreamSegment, isPathWithinRoots, resolveRealRoots } from "./path-security";
 import { isGitName, validateUploadFileNames } from "./file-upload";
 
 /**
@@ -28,16 +28,16 @@ function refuseGitPath(target: string): void {
 
 function validateEntryName(name: unknown): string {
   if (typeof name !== "string") throw new FileManageError(400, "name must be a string");
+  if (isGitName(name)) throw new FileManageError(400, `Cannot use the name ${name}`);
   const error = validateUploadFileNames([name]);
   if (error) throw new FileManageError(400, error);
-  if (isGitName(name)) throw new FileManageError(400, `Cannot use the name ${name}`);
   return name;
 }
 
 /** A directory inside the allowed roots, after resolving links on both sides. */
 export function resolveManagedDirectory(directory: string, allowedRoots: Set<string>): string {
   // A body path reaches here verbatim: `..` is collapsed before links are followed (#748).
-  if (hasParentDirectorySegment(directory) || !isPathWithinRoots(directory, allowedRoots)) {
+  if (hasParentDirectorySegment(directory) || hasWindowsStreamSegment(directory) || !isPathWithinRoots(directory, allowedRoots)) {
     throw new FileManageError(403, "Access denied");
   }
   refuseGitPath(directory);
@@ -49,22 +49,29 @@ export function resolveManagedDirectory(directory: string, allowedRoots: Set<str
   }
   if (!stat.isDirectory()) throw new FileManageError(400, "Not a folder");
   const realDirectory = fs.realpathSync(directory);
-  if (!isPathWithinRoots(realDirectory, resolveRealRoots(allowedRoots))) {
+  if (hasWindowsStreamSegment(realDirectory) || !isPathWithinRoots(realDirectory, resolveRealRoots(allowedRoots))) {
     throw new FileManageError(403, "Access denied");
   }
   refuseGitPath(realDirectory);
   return realDirectory;
 }
 
-interface ManagedEntry {
+export interface ManagedEntry {
   path: string;
   stat: fs.Stats;
 }
 
-function resolveManagedEntry(entryPath: string, allowedRoots: Set<string>): ManagedEntry {
-  if (hasParentDirectorySegment(entryPath)) throw new FileManageError(403, "Access denied");
-  refuseGitPath(entryPath);
+/**
+ * An entry inside the allowed roots, named inside its real parent: the path
+ * is that entry, a link itself rather than its target, and `stat` is its
+ * `lstat`. The file viewer's save checks its file the same way.
+ */
+export function resolveManagedEntry(entryPath: string, allowedRoots: Set<string>): ManagedEntry {
   const name = path.basename(entryPath);
+  if (!name || name === "." || hasParentDirectorySegment(entryPath) || hasWindowsStreamSegment(entryPath)) {
+    throw new FileManageError(403, "Access denied");
+  }
+  refuseGitPath(entryPath);
   const parent = resolveManagedDirectory(path.dirname(entryPath), allowedRoots);
   const resolved = path.join(parent, name);
   let stat: fs.Stats;

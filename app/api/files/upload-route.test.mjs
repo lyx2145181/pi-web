@@ -81,14 +81,15 @@ test("failed replacement rename preserves original and cleans staging", async (t
   assert.deepEqual(fs.readdirSync(directory), ["important.txt"]);
 });
 
-test("successful overwrite and fresh upload leave only complete destination files", async () => {
+test("successful binary overwrite and fresh upload leave only complete destination files", async () => {
   const { directory, destination } = fixture();
-  const response = await upload(directory, "overwrite", ["important.txt", "new.txt"]);
+  const payload = Buffer.from([0x00, 0x01, 0xff]);
+  const response = await upload(directory, "overwrite", ["important.txt", "new.bin"], payload);
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { uploaded: ["important.txt", "new.txt"], skipped: [], errors: [] });
-  assert.equal(fs.readFileSync(destination, "utf8"), "replacement");
-  assert.equal(fs.readFileSync(path.join(directory, "new.txt"), "utf8"), "replacement");
-  assert.deepEqual(fs.readdirSync(directory).sort(), ["important.txt", "new.txt"]);
+  assert.deepEqual(await response.json(), { uploaded: ["important.txt", "new.bin"], skipped: [], errors: [] });
+  assert.deepEqual(fs.readFileSync(destination), payload);
+  assert.deepEqual(fs.readFileSync(path.join(directory, "new.bin")), payload);
+  assert.deepEqual(fs.readdirSync(directory).sort(), ["important.txt", "new.bin"]);
 });
 
 test("refuses a destination changed to a link while the replacement is staged", async (t) => {
@@ -184,15 +185,28 @@ test("a folder upload writes each file at its path, creating the folders", async
 
 test("a folder upload refuses unsafe paths before writing anything", async () => {
   const { directory } = fixture();
-  for (const unsafe of ["../escape.txt", "/abs.txt", "data/../../escape.txt", ".git/hooks/pre-commit"]) {
-    const response = await upload(directory, "error", ["ok.txt", "x.txt"], "x", ["ok.txt", unsafe]);
+  fs.mkdirSync(path.join(directory, ".git", "hooks"), { recursive: true });
+  fs.writeFileSync(path.join(directory, ".git", "config"), "[core]\n");
+  for (const unsafe of [
+    "../escape.txt",
+    "/abs.txt",
+    "data/../../escape.txt",
+    ".git/hooks/pre-commit",
+    ".git::$INDEX_ALLOCATION/config",
+    ".git:$I30:$INDEX_ALLOCATION/hooks/post-commit",
+    ".git::$DATA",
+  ]) {
+    const response = await upload(directory, "overwrite", ["ok.txt", "x.txt"], "x", ["ok.txt", unsafe]);
     assert.equal(response.status, 400, unsafe);
     const checked = await check(directory, [unsafe]);
     assert.equal(checked.status, 400, unsafe);
   }
+  // Targeting `.git` via NTFS stream syntax as the upload directory itself is refused too.
+  assert.equal((await upload(path.join(directory, ".git::$INDEX_ALLOCATION"), "overwrite", ["config"], "pwned")).status, 403);
+  assert.equal(fs.readFileSync(path.join(directory, ".git", "config"), "utf8"), "[core]\n");
   const mismatched = await upload(directory, "error", ["a.txt", "b.txt"], "x", ["a.txt"]);
   assert.equal(mismatched.status, 400);
-  assert.deepEqual(fs.readdirSync(directory), ["important.txt"]);
+  assert.deepEqual(fs.readdirSync(directory).sort(), [".git", "important.txt"]);
   assert.equal(fs.existsSync(path.join(base, "escape.txt")), false);
 });
 
@@ -225,4 +239,24 @@ test("a name taken after the check fails as already existing, without the server
   assert.deepEqual(body.errors, [{ name: "data/late.txt", error: "Already exists" }]);
   assert.doesNotMatch(JSON.stringify(body), new RegExp(directory.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.equal(fs.readFileSync(path.join(directory, "data", "late.txt"), "utf8"), "theirs");
+});
+
+test("on a case-insensitive disk, overwriting never lets one file of the upload replace another", async (t) => {
+  const { directory } = fixture();
+  if (!fs.existsSync(path.join(directory, "IMPORTANT.txt"))) {
+    t.skip("case-sensitive disk: important.txt and IMPORTANT.txt are two files");
+    return;
+  }
+  const encoded = encodeFilePathForApi(directory);
+  const form = new FormData();
+  form.append("files", new File(["first"], "important.txt"));
+  form.append("files", new File(["second"], "IMPORTANT.txt"));
+  const response = await POST(new NextRequest(`http://localhost/api/files/${encoded}?type=upload&conflict=overwrite`, {
+    method: "POST", headers: { host: "localhost" }, body: form,
+  }), { params: Promise.resolve({ path: encoded.split("/").map(decodeURIComponent) }) });
+  assert.equal(response.status, 207);
+  assert.deepEqual(await response.json(), {
+    uploaded: ["important.txt"], skipped: [], errors: [{ name: "IMPORTANT.txt", error: "Already exists" }],
+  });
+  assert.equal(fs.readFileSync(path.join(directory, "important.txt"), "utf8"), "first");
 });

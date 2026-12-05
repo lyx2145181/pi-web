@@ -10,8 +10,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { checkFilePanel, checkLargeHtmlStorage, filePanelFixture, largeStorageFixture } from "./file-panel.mjs";
-import { checkExtensionDialogSizing, checkExtensionDialogs, extensionSource } from "./extension-dialog.mjs";
+import { cardModuleSource, checkExtensionDialogSizing, checkExtensionDialogs, extensionSource } from "./extension-dialog.mjs";
 import { checkChatAppearance } from "./chat-appearance.mjs";
+import { checkChatBidi } from "./chat-bidi.mjs";
 import { checkComposerFocus } from "./composer-focus.mjs";
 import { checkCodeBackground } from "./code-background.mjs";
 import { checkStreamingMetrics } from "./streaming-metrics.mjs";
@@ -24,6 +25,8 @@ import { checkSessionNavigation } from "./session-navigation.mjs";
 import { checkProjectNavigation, createProjectNavigationFixtures } from "./project-navigation.mjs";
 import { checkDirectoryPicker, createDirectoryPickerFixtures } from "./directory-picker.mjs";
 import { checkMissingCwdFork, createMissingCwdForkFixtures } from "./missing-cwd-fork.mjs";
+import { checkMissingCwdNewSession, createMissingCwdNewSessionFixtures } from "./missing-cwd-new-session.mjs";
+import { checkThemes } from "./themes.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const mode = process.env.E2E_SERVER_MODE || "dev";
@@ -79,6 +82,8 @@ try {
   // Seed before startup so the first catalogue scan sees every fixture.
   mkdirSync(join(agentDir, "extensions"));
   writeFileSync(join(agentDir, "extensions", "e2e-dialog.js"), extensionSource);
+  mkdirSync(join(agentDir, "extensions", "e2e-web"));
+  writeFileSync(join(agentDir, "extensions", "e2e-web", "card.js"), cardModuleSource);
   const longEntries = Array.from({ length: 5000 }, (_, i) =>
     message(`e${i}`, i ? `e${i - 1}` : null, i % 2 ? "assistant" : "user", text(i)));
   longEntries.splice(1, 0, message("alternate", "e0", "user", "E2E alternate history branch"));
@@ -158,6 +163,7 @@ try {
   const projectNavigation = createProjectNavigationFixtures({ agentDir, sessionDir, timestamp });
   const directoryPicker = createDirectoryPickerFixtures(agentDir);
   const missingCwdFork = createMissingCwdForkFixtures({ agentDir, sessionDir, timestamp });
+  const missingCwdNewSession = createMissingCwdNewSessionFixtures({ agentDir, sessionDir, timestamp });
 
   const probe = createServer();
   probe.listen(0, "127.0.0.1");
@@ -204,7 +210,7 @@ try {
     const response = await fetch(`${base}/api/sessions`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
     if (response?.ok) {
       const { sessions } = await response.json();
-      assert.deepEqual(sessions.map((session) => session.id).sort(), [LONG, BRANCH, RICH, COMPACTED, APPEND, CODE_BACKGROUND, projectNavigation.id, missingCwdFork.id].sort());
+      assert.deepEqual(sessions.map((session) => session.id).sort(), [LONG, BRANCH, RICH, COMPACTED, APPEND, CODE_BACKGROUND, projectNavigation.id, missingCwdFork.id, missingCwdFork.worktreeId, missingCwdFork.repoChatId, ...missingCwdNewSession.ids].sort());
       break;
     }
     assert.ok(Date.now() < deadline, "Server readiness timed out; see server.log");
@@ -483,9 +489,32 @@ try {
         if (new URL(route.request().url()).searchParams.has("before")) await historyGate;
         await route.continue().catch(() => {});
       });
-      // Context loading is real; avoid starting an agent just to persist the test branch.
+      // Do not start a model runtime just to select a branch. Simulate the
+      // confirmed session leaf; both the session summary and branch context
+      // still come from the actual history routes.
+      let confirmedLeaf;
       const agentRoute = `**/api/agent/${LONG}`;
-      await page.route(agentRoute, (route) => route.fulfill({ json: {} }));
+      const summaryRoute = `**/api/sessions/${LONG}?*`;
+      await page.route(agentRoute, (route) => {
+        const request = route.request();
+        const command = request.method() === "POST" ? request.postDataJSON() : null;
+        if (command?.type !== "navigate_tree") return route.continue();
+        confirmedLeaf = command.targetId;
+        return route.fulfill({ json: { success: true, data: { cancelled: false } } });
+      });
+      await page.route(summaryRoute, async (route) => {
+        if (!confirmedLeaf) return route.continue();
+        const leafId = confirmedLeaf;
+        const summary = await route.fetch();
+        const data = await summary.json();
+        const contextUrl = new URL(route.request().url());
+        contextUrl.pathname += "/context";
+        contextUrl.searchParams.set("leafId", leafId);
+        const branch = await route.fetch({ url: contextUrl.href });
+        assert.ok(summary.ok() && branch.ok());
+        const { context } = await branch.json();
+        return route.fulfill({ response: summary, json: { ...data, context, leafId, snapshotRevision: `${data.snapshotRevision}:${leafId}` } });
+      });
       try {
         // The cached view restores the paged-in window without a page read; drop
         // it, as its expiry or eviction would, so the remount pages history again.
@@ -496,11 +525,13 @@ try {
         await page.getByRole("button", { name: "Branches", exact: true }).click();
         await page.getByText("E2E alternate history branch", { exact: true }).click();
         await page.locator("[data-entry-id='alternate']:not([data-message-role])").waitFor({ state: "visible" });
+        assert.equal(confirmedLeaf, "alternate");
         await page.screenshot({ path: join(artifacts, "scroll-restore-branch.png") });
       } finally {
         releaseHistory();
         await page.unroute(contextRoute);
         await page.unroute(agentRoute);
+        await page.unroute(summaryRoute);
       }
       console.log("PASS: session reading offsets, collapsed process details, and cancelled branch restoration");
       await page.goto(`${base}/?session=${COMPACTED}`, { waitUntil: "domcontentloaded" });
@@ -542,6 +573,7 @@ try {
     await page.goto(`${base}/?session=${CODE_BACKGROUND}`, { waitUntil: "domcontentloaded" });
     await page.locator(".markdown-code-block pre").waitFor();
     await checkCodeBackground(page);
+    await checkChatBidi(page);
     await checkStreamingMetrics(page);
     await checkModelSelector(page, { base, project, artifacts });
     assert.deepEqual(errors, [], `Browser errors at width ${viewport.width}`);
@@ -565,6 +597,8 @@ try {
   await checkProjectNavigation({ browser, base, artifacts, fixture: projectNavigation, otherSessionId: BRANCH, api, post });
   await checkDirectoryPicker({ browser, base, fixture: directoryPicker });
   await checkMissingCwdFork({ browser, base, artifacts, fixture: missingCwdFork, api, deleteSession });
+  await checkMissingCwdNewSession({ browser, base, artifacts, fixture: missingCwdNewSession, api });
+  await checkThemes({ browser, base, artifacts });
 } catch (error) {
   console.error(error);
   process.exitCode = 1;

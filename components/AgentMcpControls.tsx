@@ -4,6 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { createPortal } from "react-dom";
 import { useI18n } from "@/hooks/useI18n";
 import type { McpResponse, McpServerInfo } from "@/lib/api-types";
+import type { MessageKey } from "@/lib/i18n/types";
 import type { SubagentMcpServerRef } from "@/lib/subagents";
 import { revealHiddenCharacters } from "@/lib/mcp-server-display";
 import { mcpRowContext, mcpServerKey, mcpServerRowState, MCP_ROW_STATE_DETAIL_KEYS, MCP_ROW_STATE_LABEL_KEYS } from "./mcp-config-helpers";
@@ -21,7 +22,7 @@ export function toggleAgentMcpRef(refs: readonly SubagentMcpServerRef[], server:
 }
 
 /** File/trust availability only; a past failed connection never grants or denies selection. */
-export function agentMcpBlock(server: McpServerInfo, overview: McpResponse): string | undefined {
+export function agentMcpBlock(server: McpServerInfo, overview: McpResponse): MessageKey | undefined {
   const state = mcpServerRowState({ ...server, status: undefined }, mcpRowContext(overview));
   return state === "on" ? undefined : MCP_ROW_STATE_DETAIL_KEYS[state] ?? MCP_ROW_STATE_LABEL_KEYS[state];
 }

@@ -3,6 +3,11 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
+import { createJiti } from "jiti";
+
+const jiti = createJiti(import.meta.url);
+const { panelTabAfterClosing } = await jiti.import("../lib/panel-tab-order.ts");
+const { LONG_LIVED_UI_TAB_PREFIX } = await jiti.import("../lib/long-lived-ui-feed.ts");
 
 // Closing a side chat's tab happens after the DELETE request settles, so it can
 // land after the main chat moved to another session (and that session's own side
@@ -34,6 +39,11 @@ function panel(state) {
     terminalTabs: state.terminalTabs,
     activeFileTabId: state.activeFileTabId,
     rightPanelOpen: state.rightPanelOpen,
+    panelStripIds: state.panelStripIds ?? [
+      ...state.fileTabs.map(({ id }) => id),
+      ...state.terminalTabs.map(({ id }) => id),
+      ...state.agentTabs.map(({ sessionId }) => `agent:${sessionId}`),
+    ],
   };
 }
 
@@ -49,8 +59,11 @@ function setup(clickTime) {
     agentTabs: clickTime.agentTabs,
     fileTabsRef: { current: clickTime.fileTabs },
     terminalTabsRef: { current: clickTime.terminalTabs },
-    agentTabsRef: { current: clickTime.agentTabs },
-    lastAgentTabId: (tabs) => (tabs.length ? `agent:${tabs.at(-1).sessionId}` : null),
+    panelCloseRef: { current: { panelStripIds: state.panelStripIds } },
+    panelTabAfterClosing,
+    LONG_LIVED_UI_TAB_PREFIX,
+    hasUnsavedFileDraft: () => false,
+    endFileDraft: () => {},
     useCallback: (fn) => fn,
     setAgentTabs: (value) => { state.agentTabs = typeof value === "function" ? value(state.agentTabs) : value; },
     setFileTabs: (value) => { state.fileTabs = typeof value === "function" ? value(state.fileTabs) : value; },
@@ -65,7 +78,7 @@ function setup(clickTime) {
     Object.assign(state, next);
     context.fileTabsRef.current = state.fileTabs;
     context.terminalTabsRef.current = state.terminalTabs;
-    context.agentTabsRef.current = state.agentTabs;
+    context.panelCloseRef.current = { panelStripIds: state.panelStripIds };
   };
   // `rememberSideTabs` as AppShell writes it: this browser tab's record for the
   // main session shown now, from its side tabs only.
@@ -150,9 +163,11 @@ test("a late close of a file tab falls back on the tabs shown now", () => {
   env.render(panel({
     agentTabs: [{ sessionId: "b1", label: "B1", side: true }],
     fileTabs: [{ id: "file:a", label: "a.ts", filePath: "/a.ts" }, { id: "file:b", label: "b.ts", filePath: "/b.ts" }],
+    // Reordered strip with an upstream UI card at its end.
     terminalTabs: [], activeFileTabId: "file:a", rightPanelOpen: true,
+    panelStripIds: ["file:b", "agent:b1", "file:a", "extension:card"],
   }));
   env.close("file:a");
   assert.deepEqual(env.state.fileTabs.map((tab) => tab.id), ["file:b"], "the current list is filtered, not replaced");
-  assert.equal(env.state.activeFileTabId, "file:b");
+  assert.equal(env.state.activeFileTabId, "extension:card", "the last tab in the current strip takes over");
 });

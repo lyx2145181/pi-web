@@ -20,7 +20,7 @@ const { useAgentSession } = await jiti.import("./useAgentSession.ts");
 globalThis.document ??= Object.assign(new EventTarget(), { visibilityState: "visible" });
 globalThis.window ??= new EventTarget();
 
-const source = await readFile(new URL("./useAgentSession.ts", import.meta.url), "utf8");
+const source = await readFile(new URL("./useSessionModels.ts", import.meta.url), "utf8");
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 const settle = async () => { for (let index = 0; index < 12; index++) await new Promise((resolve) => setImmediate(resolve)); };
 const deferred = () => Promise.withResolvers();
@@ -28,10 +28,10 @@ const deferred = () => Promise.withResolvers();
 const model = (provider, id) => ({ provider, id });
 const emptyContext = { messages: [], entryIds: [], oldestEntryId: null, hasMore: false };
 
-async function setup({ holdSessionState = false } = {}) {
+async function setup({ holdSessionState = false, running = true } = {}) {
   const sources = [];
   const commands = [];
-  const server = { running: true, model: model("p2", "m2"), thinkingLevel: "medium", switchFailure: null };
+  const server = { running, model: model("p2", "m2"), thinkingLevel: "medium", switchFailure: null, historyThinkingLevel: undefined };
   // Live-state reads wait for the test, so a late reply can be made to arrive
   // after what superseded it. `hold` picks which ones wait.
   const held = { status: [], sessionState: [], history: [], tools: [] };
@@ -57,7 +57,7 @@ async function setup({ holdSessionState = false } = {}) {
     if (url.startsWith("/api/models")) return json({ models: {}, modelList: [] });
     if (url.startsWith("/api/sessions/A/context?")) return json({ context: emptyContext });
     if (url.startsWith("/api/sessions/A?")) {
-      const body = { sessionId: "A", filePath: "/A.jsonl", leafId: null, tree: [], treeFormat: "summary", snapshotRevision: "r:", context: emptyContext };
+      const body = { sessionId: "A", filePath: "/A.jsonl", leafId: null, tree: [], treeFormat: "summary", snapshotRevision: `r:${server.historyThinkingLevel}`, context: { ...emptyContext, thinkingLevel: server.historyThinkingLevel } };
       if (!hold.history) return json(body);
       const answer = deferred();
       held.history.push({ answer });
@@ -316,6 +316,32 @@ test("an aborted refresh changes nothing and is not an error", async () => {
     assert.equal(env.hook.result.thinkingLevel, "medium", "the old level is left as it was");
     assert.deepEqual(env.hook.result.notices.filter(({ type }) => type === "error"), [], "a dropped refresh is not a failure");
     assert.equal(env.hook.result.modelSwitching, false);
+  } finally {
+    env.close();
+  }
+});
+
+test("an idle switch reads the persisted level instead of joining an older history read", async () => {
+  const env = await setup({ running: false });
+  try {
+    env.server.historyThinkingLevel = "medium";
+    env.hold.history = true;
+    await env.emit({ type: "compaction_end", aborted: false, reason: "auto" });
+    assert.equal(env.held.history.length, 1);
+    env.hold.history = false;
+    env.server.historyThinkingLevel = "xhigh";
+    const switching = env.hook.result.handleModelChange("p3", "m3");
+    await settle();
+    env.hook.flush();
+    assert.equal(env.hook.result.modelSwitching, false);
+    assert.equal(env.hook.result.currentModel?.modelId, "m3");
+    assert.equal(env.hook.result.thinkingLevel, "xhigh");
+    await env.answer("history", {
+      sessionId: "A", filePath: "/A.jsonl", leafId: null, tree: [], treeFormat: "summary", snapshotRevision: "r:medium",
+      context: { ...emptyContext, thinkingLevel: "medium" },
+    });
+    await switching;
+    assert.equal(env.hook.result.thinkingLevel, "xhigh");
   } finally {
     env.close();
   }

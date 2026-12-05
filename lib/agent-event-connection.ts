@@ -1,4 +1,4 @@
-import type { AgentEventLike } from "./agent-event-wire";
+import type { AgentWireEvent } from "./agent-events";
 import type { DebugEventConnectionSnapshot, DebugStreamCloseReason } from "./debug-types";
 
 export interface AgentEventSourceLike {
@@ -45,7 +45,7 @@ type FailReason = NonNullable<DebugEventConnectionSnapshot["lastError"]>["reason
 
 export interface AgentEventConnectionOptions {
   createSource(sessionId: string): AgentEventSourceLike;
-  onEvent(event: AgentEventLike): void;
+  onEvent(event: AgentWireEvent): void;
   /** An idle view has no explicit send awaiting readiness to display a terminal startup refusal. */
   onStartupError?(sessionId: string, error: AgentEventConnectionError): void;
   shouldMaintain(sessionId: string): boolean;
@@ -213,9 +213,10 @@ export class AgentEventConnection {
     source.onmessage = (message) => {
       if (this.current !== connection) return;
       connection.lastSeenAt = Date.now();
-      let event: AgentEventLike;
+      let event: AgentWireEvent;
       try {
-        event = JSON.parse(message.data) as AgentEventLike;
+        // The server writes nothing but `AgentWireEvent`s (agent-event-stream.ts's `encode`).
+        event = JSON.parse(message.data) as AgentWireEvent;
       } catch {
         return;
       }

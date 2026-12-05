@@ -1,12 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useId, useMemo, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useId, useMemo, useState, type CSSProperties, type MouseEvent } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import type { ProjectTrustStatus, SubagentProfilesResponse, SubagentSettingsResponse } from "@/lib/api-types";
 import { sendAgentCommand } from "@/lib/agent-client";
 import { displayPathWithin, shortenPath } from "@/lib/display-path";
 import type { ModelsData } from "@/lib/models-cache";
+import { THINKING_LEVELS } from "@/lib/thinking-levels";
+import { profileKey, profileModelBase, withSortedTools, type EditableProfile } from "./agents-config-helpers";
 import { isSubagentProfileOverridden } from "@/lib/subagent-profile-precedence";
 import type { SubagentProfile, SubagentScope, SubagentWritableScope } from "@/lib/subagents";
 import {
@@ -40,13 +42,13 @@ import { ModelSelector } from "./ModelSelector";
 import { AgentResourceControls } from "./AgentResourceControls";
 import { AgentMcpControls } from "./AgentMcpControls";
 import { projectTrustReloadKey } from "./settings-ui-helpers";
+import { sameSettingsDraft } from "@/lib/settings-draft";
 import { readJsonOrThrow } from "@/lib/fetch-json";
 import { errorMessage } from "@/lib/errors";
 
 const TOOL_OPTIONS = ["read", "bash", "edit", "write", "grep", "find", "ls"];
-const THINKING_OPTIONS = ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const THINKING_OPTIONS = ["", ...THINKING_LEVELS] as const;
 
-type EditableProfile = Omit<SubagentProfile, "scope" | "filePath">;
 type EditorMode = "view" | "edit" | "create";
 
 const EMPTY_PROFILE: EditableProfile = {
@@ -117,21 +119,6 @@ export function editableProfile(profile: SubagentProfile): EditableProfile {
   };
 }
 
-/**
- * The model a profile reference names. It may end in pi's `:<thinking level>` (`provider/model:high`),
- * which the runtime reads as the model plus its level; a listed id that contains a colon matches whole.
- */
-function profileModelBase(reference: string, isListed: (reference: string) => boolean): string {
-  if (isListed(reference)) return reference;
-  const colon = reference.lastIndexOf(":");
-  const level = reference.slice(colon + 1);
-  return colon > 0 && level && (THINKING_OPTIONS as readonly string[]).includes(level) ? reference.slice(0, colon) : reference;
-}
-
-function profileKey(profile: Pick<SubagentProfile, "scope" | "name">): string {
-  return `${profile.scope}:${profile.name}`;
-}
-
 function duplicateProfileName(name: string, profiles: readonly SubagentProfile[]): string {
   const existing = new Set(profiles.map((profile) => profile.name.toLowerCase()));
   const base = `${name}-copy`;
@@ -177,6 +164,7 @@ export function AgentsConfig({
   onReloaded,
   embedded = false,
   trust,
+  onDirtyChange,
 }: {
   cwd: string;
   sessionId?: string | null;
@@ -185,6 +173,8 @@ export function AgentsConfig({
   embedded?: boolean;
   /** The page's trust status for `cwd`; a new decision loads the model list again. */
   trust?: ProjectTrustStatus | null;
+  /** Reports whether closing Settings, or opening another profile, would discard the draft. */
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const isMobile = useIsMobile();
   const { t } = useI18n();
@@ -195,6 +185,8 @@ export function AgentsConfig({
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(() => getLastSettingsSelection("agents", cwd));
   const [draft, setDraft] = useState<EditableProfile>(EMPTY_PROFILE);
+  /** The create form's first draft: an untouched New profile closes without a prompt. */
+  const [createBaseline, setCreateBaseline] = useState({ profile: EMPTY_PROFILE, scope: "global" as SubagentWritableScope });
   const [mode, setMode] = useState<EditorMode>("view");
   const [cloneFrom, setCloneFrom] = useState<Pick<SubagentProfile, "name" | "scope"> | null>(null);
   const [targetScope, setTargetScope] = useState<SubagentWritableScope>("global");
@@ -221,6 +213,18 @@ export function AgentsConfig({
     modelId: model.id,
     name: model.name,
   })), [modelOptions]);
+
+  /**
+   * The draft as the file holds it: the list's profile, or the create form's
+   * first value. A read-only built-in is never a change. Changing every field
+   * back to its loaded value makes the panel clean again; the tools are an
+   * allow-list, so a tool switched off and on again (now last) is no change.
+   */
+  const savedDraft = mode === "create" ? createBaseline.profile : selected ? editableProfile(selected) : null;
+  const dirty = !loading && mode !== "view" && savedDraft !== null
+    && ((mode === "create" && targetScope !== createBaseline.scope)
+      || !sameSettingsDraft(withSortedTools(draft), withSortedTools(savedDraft)));
+  const confirmDiscardDraft = () => !dirty || window.confirm(t("settings.discardChanges"));
 
   const loadProfiles = useCallback(async (preferredKey?: string) => {
     setLoading(true);
@@ -281,6 +285,11 @@ export function AgentsConfig({
     if (selectedKey) setLastSettingsSelection("agents", selectedKey, cwd);
   }, [cwd, selectedKey]);
 
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+    return () => onDirtyChange?.(false);
+  }, [dirty, onDirtyChange]);
+
   // The model list follows the folder's trust: GET /api/models leaves out an
   // untrusted project's extensions, which can register providers. Trust can
   // change while this section stays mounted (hidden) in Settings, by trusting
@@ -307,7 +316,12 @@ export function AgentsConfig({
     return () => controller.abort();
   }, [cwd, trustKey]);
 
-  const selectProfile = (profile: SubagentProfile) => {
+  const selectProfile = (event: MouseEvent<HTMLButtonElement>, profile: SubagentProfile) => {
+    if (selectedKey === profileKey(profile)) return;
+    if (saving || toggling || !confirmDiscardDraft()) {
+      event.preventDefault();
+      return;
+    }
     setCloneFrom(null);
     setSelectedKey(profileKey(profile));
     setDraft(editableProfile(profile));
@@ -316,30 +330,39 @@ export function AgentsConfig({
     setError(null);
   };
 
-  const beginCreate = () => {
+  const beginCreate = (event: MouseEvent<HTMLButtonElement>) => {
+    if (saving || toggling || !confirmDiscardDraft()) {
+      event.preventDefault();
+      return;
+    }
     setCloneFrom(null);
     let name = "custom-agent";
     let suffix = 2;
     while (profiles.some((profile) => profile.name === name)) name = `custom-agent-${suffix++}`;
+    const created = { ...EMPTY_PROFILE, name, displayName: name };
     setSelectedKey(null);
-    setDraft({ ...EMPTY_PROFILE, name, displayName: name });
+    setDraft(created);
+    setCreateBaseline({ profile: created, scope: "global" });
     setMode("create");
     setTargetScope("global");
     setError(null);
   };
 
   const beginDuplicate = () => {
-    if (!selected) return;
+    if (!selected || !confirmDiscardDraft()) return;
     const name = duplicateProfileName(selected.name, profiles);
-    setCloneFrom({ name: selected.name, scope: selected.scope });
-    setSelectedKey(null);
-    setDraft({
+    const duplicateScope = isWritableScope(selected.scope) ? selected.scope : "global";
+    const duplicated = {
       ...editableProfile(selected),
       name,
       displayName: t("agents.copyName", { name: selected.displayName }),
-    });
+    };
+    setCloneFrom({ name: selected.name, scope: selected.scope });
+    setSelectedKey(null);
+    setDraft(duplicated);
+    setCreateBaseline({ profile: duplicated, scope: duplicateScope });
     setMode("create");
-    setTargetScope(isWritableScope(selected.scope) ? selected.scope : "global");
+    setTargetScope(duplicateScope);
     setError(null);
   };
 
@@ -546,7 +569,7 @@ export function AgentsConfig({
                         <ConfigSidebarItem
                           key={profileKey(profile)}
                           active={selectedKey === profileKey(profile) && !creating}
-                          onClick={() => selectProfile(profile)}
+                          onClick={(event) => selectProfile(event, profile)}
                         >
                           <ConfigStatusDot active={profile.enabled} />
                           <ConfigSidebarText className={`is-grow${profile.enabled ? "" : " is-muted"}`}>{profile.displayName}</ConfigSidebarText>
@@ -681,7 +704,7 @@ export function AgentsConfig({
                           placement="auto"
                         />
                         {!draft.model && <span id={modelOverrideHintId} style={{ color: "var(--text-dim)", fontSize: 10 }}>{t("agents.allowParentModelOverrideInherited")}</span>}
-                        {modelsError && <span style={{ color: "#ef4444", fontSize: 10 }}>{modelsError}</span>}
+                        {modelsError && <span style={{ color: "var(--danger)", fontSize: 10 }}>{modelsError}</span>}
                       </div>
                     </Field>
                     <Field label={t("agents.thinking")}>
@@ -703,7 +726,7 @@ export function AgentsConfig({
           </ConfigDetailStack>
         </ConfigDetail>
       </ConfigSplitView>
-      <ConfigFooter status={(settingsError || error) && <span role="alert" style={{ color: "#ef4444" }}>{settingsError || error}</span>}>
+      <ConfigFooter status={(settingsError || error) && <span role="alert" style={{ color: "var(--danger)" }}>{settingsError || error}</span>}>
         {editing && (
           <ConfigButton
             variant="primary"

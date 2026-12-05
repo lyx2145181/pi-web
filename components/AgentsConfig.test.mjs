@@ -5,34 +5,58 @@ import { createJiti } from "jiti";
 
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { editableProfile } = await jiti.import("./AgentsConfig.tsx");
+const { profileKey, profileModelBase, withSortedTools } = await jiti.import("./agents-config-helpers.ts");
+const { sameSettingsDraft } = await jiti.import("../lib/settings-draft.ts");
 
-import ts from "typescript";
-import vm from "node:vm";
 
 const source = await readFile(new URL("./AgentsConfig.tsx", import.meta.url), "utf8");
 const cssSource = await readFile(new URL("../app/settings.css", import.meta.url), "utf8");
 const chatInputSource = await readFile(new URL("./ChatInput.tsx", import.meta.url), "utf8");
 const modelSelectorSource = await readFile(new URL("./ModelSelector.tsx", import.meta.url), "utf8");
 
+test("a dirty draft is confirmed before another profile replaces it", () => {
+  for (const start of ["const selectProfile", "const beginCreate", "const beginDuplicate"]) {
+    const block = source.slice(source.indexOf(start), source.indexOf("\n  };", source.indexOf(start)));
+    assert.match(block, /!confirmDiscardDraft\(\)/, start);
+    if (start !== "const beginDuplicate") {
+      assert.match(block, /event\.preventDefault\(\);\s*return;/, start);
+    }
+  }
+  assert.match(source, /if \(selectedKey === profileKey\(profile\)\) return;/);
+  assert.match(source, /window\.confirm\(t\("settings\.discardChanges"\)\)/);
+  assert.match(source, /onDirtyChange\?\.\(dirty\)/);
+  assert.match(source, /targetScope !== createBaseline\.scope/);
+  assert.match(source, /!sameSettingsDraft\(withSortedTools\(draft\), withSortedTools\(savedDraft\)\)/);
+});
+
+test("resource and model permissions affect draft equality, but tool order does not", () => {
+  const baseline = editableProfile({ name: "fixture", tools: ["read", "grep"], loadSkills: false, loadExtensions: false });
+  const sameAsSaved = (changes) => sameSettingsDraft(withSortedTools({ ...baseline, ...changes }), withSortedTools(baseline));
+  assert.equal(sameAsSaved({ tools: ["grep", "read"] }), true);
+  assert.equal(sameAsSaved({ skills: ["audit"] }), false);
+  assert.equal(sameAsSaved({ codeMode: true }), false);
+  assert.equal(sameAsSaved({ loadMcp: true }), false);
+  assert.equal(sameAsSaved({ mcpServers: [{ scope: "project", name: "docs" }] }), false);
+  assert.equal(sameAsSaved({ allowParentModelOverride: true }), false);
+});
+
 test("editor draft preserves named and empty selections independently of activation", () => {
-  const declaration = source.slice(source.indexOf("function editableProfile("), source.indexOf("function profileKey("));
-  const code = ts.transpileModule(declaration, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
-  const editable = vm.runInNewContext(`${code}; editableProfile`);
   for (const skills of [["review", "audit"], []]) {
-    const draft = editable({ name: "reviewer", tools: [], loadSkills: false, skills });
+    const draft = editableProfile({ name: "reviewer", tools: [], loadSkills: false, skills });
     assert.equal(draft.loadSkills, false);
     assert.deepEqual(Array.from(draft.skills ?? ["LOST"]), skills);
     draft.skills.push("new");
     assert.notEqual(draft.skills.length, skills.length);
   }
   for (const extensions of [["codegraph"], []]) {
-    const draft = editable({ name: "reviewer", tools: [], loadExtensions: true, extensions });
+    const draft = editableProfile({ name: "reviewer", tools: [], loadExtensions: true, extensions });
     assert.deepEqual(Array.from(draft.extensions ?? ["LOST"]), extensions);
   }
 });
 
 test("keeps same-name profiles selectable by scope and groups writable sources first", () => {
-  assert.match(source, /return `\$\{profile\.scope\}:\$\{profile\.name\}`/);
+  assert.equal(profileKey({ scope: "global", name: "review" }), "global:review");
+  assert.equal(profileKey({ scope: "project", name: "review" }), "project:review");
   assert.match(source, /\["project", "global", "workspace", "builtin"\] as const/);
   assert.match(source, /profile\.scope === scope/);
 });
@@ -155,16 +179,27 @@ test("renders the local compact resource and MCP controls instead of an upstream
 });
 
 test("draft backfills code mode for legacy profiles and keeps an explicit choice", () => {
-  const declaration = source.slice(source.indexOf("function editableProfile("), source.indexOf("function profileKey("));
-  const code = ts.transpileModule(declaration, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
-  const editable = vm.runInNewContext(`${code}; editableProfile`);
   // Profiles written before the setting existed have no value: Code mode stays disabled.
-  assert.equal(editable({ name: "legacy", tools: [], loadSkills: false, loadExtensions: false }).codeMode, false);
+  assert.equal(editableProfile({ name: "legacy", tools: [], loadSkills: false, loadExtensions: false }).codeMode, false);
   // An explicit choice survives the draft, so duplicating a profile keeps it too.
   for (const codeMode of [true, false]) {
-    const draft = editable({ name: "reviewer", tools: [], loadSkills: false, loadExtensions: false, codeMode });
+    const draft = editableProfile({ name: "reviewer", tools: [], loadSkills: false, loadExtensions: false, codeMode });
     assert.equal(draft.codeMode, codeMode);
   }
+});
+
+test("round-trips role tool selectors and metadata without sharing permission arrays", () => {
+  const profile = {
+    name: "fixture", tools: ["read"], loadSkills: false, loadExtensions: true,
+    extensionTools: ["ext:review"], disallowedExtensionTools: ["ext:write"],
+    color: "blue", isolation: "worktree", persistSession: false,
+  };
+  const draft = editableProfile(profile);
+  for (const key of ["extensionTools", "disallowedExtensionTools"]) {
+    assert.deepEqual(draft[key], profile[key]);
+    assert.notEqual(draft[key], profile[key]);
+  }
+  for (const key of ["color", "isolation", "persistSession"]) assert.equal(draft[key], profile[key]);
 });
 
 test("round-trips Code mode and dormant scoped MCP refs through selected and cloned drafts", () => {
@@ -239,4 +274,16 @@ test("confirms deletion and limits it to writable profiles", () => {
   assert.match(source, /window\.confirm\(t\("agents\.deleteConfirm", \{ name: selected\.displayName \}\)\)/);
   assert.match(source, /selected && isWritableScope\(selected\.scope\) && mode === "edit"/);
   assert.match(source, /method: "DELETE"/);
+});
+
+test("a profile model's pi :level suffix names its base model; a listed colon id matches whole", () => {
+  const base = profileModelBase;
+  const listed = new Set(["openai/gpt-5", "ollama/qwen3:8b", "local/tuned:high"]);
+  const isListed = (reference) => listed.has(reference);
+  assert.equal(base("openai/gpt-5:high", isListed), "openai/gpt-5");
+  assert.equal(base("openai/gpt-5", isListed), "openai/gpt-5");
+  assert.equal(base("ollama/qwen3:8b", isListed), "ollama/qwen3:8b");
+  assert.equal(base("local/tuned:high", isListed), "local/tuned:high");
+  assert.equal(base("openai/gpt-5:turbo", isListed), "openai/gpt-5:turbo");
+  assert.equal(base("openai/gpt-5:", isListed), "openai/gpt-5:");
 });

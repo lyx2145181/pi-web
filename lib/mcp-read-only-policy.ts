@@ -1,7 +1,7 @@
 import type { InlineExtension, ToolInfo } from "@earendil-works/pi-coding-agent";
 import { MCP_EXTENSION_PATH } from "./mcp-command";
 import { readSessionToolSelection } from "./session-tool-selection";
-import type { SessionEntry } from "./types";
+
 
 // A Read-only session pins coding tools that cannot change anything, but MCP
 // tools stay callable beside them, directly or from a codemode script. While
@@ -21,7 +21,12 @@ export const READ_ONLY_MCP_POLICY_EXTENSION_NAME = "pi-web-read-only-mcp";
  * of it. No pin (pi's configured tools) is not.
  */
 export function isReadOnlySelection(tools: readonly string[] | undefined): boolean {
-  return tools !== undefined && tools.length > 0 && !tools.some((name) => WRITE_CAPABLE_TOOLS.has(name));
+  return tools !== undefined && tools.length > 0 && !tools.some(isWriteCapableTool);
+}
+
+/** A coding tool that can write files or run commands. */
+export function isWriteCapableTool(name: string): boolean {
+  return WRITE_CAPABLE_TOOLS.has(name);
 }
 
 /** A tool the MCP extension registered, or one named like an MCP tool by another MCP extension. */
@@ -33,6 +38,11 @@ export function readOnlyMcpBlockReason(toolName: string): string {
   return `This session uses a read-only tool selection, and the MCP server does not mark "${toolName}" as read-only (readOnlyHint), so the call was blocked. Switch the session to a preset that allows changes to use it.`;
 }
 
+/**
+ * Normal sessions read the live pin. Scoped subagents pass only their frozen built-in
+ * tools, not extension selectors. This checks read-only hints; the role's resource
+ * policy separately verifies the actual MCP registration and scoped admission.
+ */
 export function createReadOnlyMcpPolicyExtension(subagentBuiltinTools?: readonly string[]): InlineExtension {
   return {
     name: READ_ONLY_MCP_POLICY_EXTENSION_NAME,
@@ -43,7 +53,7 @@ export function createReadOnlyMcpPolicyExtension(subagentBuiltinTools?: readonly
         const tool = pi.getAllTools().find((candidate) => candidate.name === event.toolName);
         if (!tool || !isMcpTool(tool) || tool.annotations?.readOnlyHint === true) return undefined;
         // Read last: most calls are not MCP calls, and the selection scan walks the session.
-        const selection = subagentBuiltinTools ?? readSessionToolSelection(ctx.sessionManager.getEntries() as unknown as SessionEntry[]);
+        const selection = subagentBuiltinTools ?? readSessionToolSelection(ctx.sessionManager.getEntries());
         if (!isReadOnlySelection(selection)) return undefined;
         return { block: true, reason: readOnlyMcpBlockReason(event.toolName) };
       });

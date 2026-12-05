@@ -11,6 +11,7 @@ const shimPath = fileURLToPath(new URL("./__fixtures__/react-hook-shim.mjs", imp
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true, alias: { react: shimPath } });
 const { renderHook } = await import(pathToFileURL(shimPath).href);
 const { useAgentSession } = await jiti.import("./useAgentSession.ts");
+const { getDraft, clearDraft } = await jiti.import("@/lib/draft-store");
 const { deleteSessionViewSnapshot, getSessionViewSnapshot, setSessionViewSnapshot } = await jiti.import("@/lib/session-view-cache");
 
 globalThis.document ??= Object.assign(new EventTarget(), { visibilityState: "visible" });
@@ -41,6 +42,7 @@ function setup() {
     hold: null,
     held: [],
     navigations: [],
+    prompts: [],
     leafId: null,
     navigating: false,
     cancel: null,
@@ -122,6 +124,7 @@ function setup() {
     }
     if (url.pathname === "/api/agent/A" && options?.method === "POST") {
       const command = JSON.parse(options.body);
+      if (command.type === "prompt") server.prompts.push(command);
       if (command.type === "navigate_tree") {
         const { targetId } = command;
         server.navigations.push(targetId);
@@ -153,7 +156,7 @@ function setup() {
     });
     const flush = async () => { await settle(); hook.flush(); };
     await flush();
-    const refresh = () => hook.result.handleAgentEventRef.current({ type: "auto_compaction_end" });
+    const refresh = () => hook.result.handleAgentEventRef.current({ type: "compaction_end", aborted: false, reason: "auto" });
     return { hook, flush, refresh };
   };
 
@@ -161,6 +164,7 @@ function setup() {
   const cleanup = () => {
     for (const source of sources) source.close();
     mock.timers.reset();
+    clearDraft("A");
     deleteSessionViewSnapshot("A");
   };
 
@@ -400,6 +404,42 @@ for (const outcome of ["success", "cancel", "reject"]) {
   });
 }
 
+test("reselecting the shown branch during edit confirmation keeps the edit as a draft", async () => {
+  const env = setup();
+  let mounted;
+  try {
+    mounted = await env.mount();
+    const { hook } = mounted;
+    // A plain click on the shown leaf must not give navigate_tree the chance
+    // to move a user/custom leaf to its parent.
+    await env.server.leafChange("e4");
+    assert.deepEqual(env.server.navigations, []);
+
+    hook.result.handleEditContent(user("three"), "e3");
+    await mounted.flush();
+    env.server.hold = "session";
+    const send = hook.result.handleSend("three, reworded");
+    await mounted.flush();
+    assert.equal(env.server.leafId, "e3", "the SDK finished the edit's write");
+    assert.equal(hook.result.activeLeafId, "e4", "the edit's summary is still pending");
+
+    await env.server.leafChange("e4");
+    env.release();
+    await send;
+    await mounted.flush();
+    assert.deepEqual(env.server.navigations, ["e3", "e4"]);
+    assert.equal(env.server.leafId, "e4");
+    assert.equal(hook.result.activeLeafId, "e4");
+    assert.deepEqual(env.server.prompts, [], "the edited text was never sent to the other branch");
+    assert.equal(hook.result.editEntryId, "e3");
+    assert.equal(getDraft("A")?.value, "three, reworded");
+  } finally {
+    mounted?.hook.result.cancelEdit();
+    mounted?.hook.unmount();
+    env.cleanup();
+  }
+});
+
 test("pending cache freshness cannot stamp an old revision onto the selected branch", async () => {
   const env = setup();
   let first;
@@ -523,6 +563,49 @@ test("an aborted page leaves its cursor usable for retry", async () => {
     assert.ok(await pageOlder(mounted));
     await mounted.flush();
     assert.deepEqual(mounted.hook.result.entryIds, ["e1", "e2", "e3", "e4"]);
+  } finally {
+    mounted?.hook.unmount();
+    env.cleanup();
+  }
+});
+
+test("a snapshot cached while the first read is in flight does not blank the chat", async () => {
+  const env = setup();
+  let mounted;
+  try {
+    // The sidebar gave up waiting for its read-ahead and opened the session;
+    // that read lands in the cache after the chat mounted and before the
+    // chat's own read returns, with the same revision.
+    const serverFetch = globalThis.fetch;
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    globalThis.fetch = async (requestUrl) => {
+      const response = await serverFetch(requestUrl);
+      if (new URL(requestUrl, "http://pi.test").pathname === "/api/sessions/A") await held;
+      return response;
+    };
+    const mounting = env.mount();
+    await settle();
+    setSessionViewSnapshot({
+      sessionId: "A",
+      revision: "r:e1,e2,e3,e4",
+      messages: [user("three"), assistant("four")],
+      entryIds: ["e3", "e4"],
+      leafId: "e4",
+      oldestEntryId: "e3",
+      hasMore: true,
+      turnsBefore: 1,
+      summaryTree: [],
+      thinkingLevel: "off",
+      model: null,
+      loadedEntryIds: ["e3", "e4"],
+    });
+    release();
+    mounted = await mounting;
+    await mounted.flush();
+    assert.deepEqual(env.texts(mounted.hook), ["three", "four"]);
+    assert.deepEqual(mounted.hook.result.entryIds, ["e3", "e4"]);
+    assert.deepEqual(getSessionViewSnapshot("A")?.entryIds, ["e3", "e4"]);
   } finally {
     mounted?.hook.unmount();
     env.cleanup();
