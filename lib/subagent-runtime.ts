@@ -29,8 +29,9 @@ import {
   type SubagentRunInfo,
 } from "./subagents";
 import type { DebugParentNotification, DebugSubagentRun } from "./debug-types";
-import { buildSubagentPromptPlan, subagentPromptLoaderOptions } from "./subagent-prompt";
+import { buildSubagentPromptPlan, serializeParentContext, subagentPromptLoaderOptions } from "./subagent-prompt";
 import { createExactSystemPromptExtension } from "./exact-system-prompt";
+import { prepareGitBranchSource } from "./extension-frame";
 import { appendSubagentInputFiles, loadSubagentInputFiles, subagentInputLimits } from "./subagent-input";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 import { createSubagentSessionServices } from "./subagent-resources";
@@ -85,6 +86,8 @@ type StoredSubagentExecution = {
   run: SubagentRunInfo;
   completion: Promise<SubagentRunInfo>;
   abortRequested: boolean;
+  /** Execution ended; only result recording/cleanup remains. The chat may already be in use. */
+  settling?: boolean;
   /** Set once the turn limit ends the run; later steering is refused instead of starting another turn. */
   turnLimitReached?: boolean;
   /**
@@ -128,12 +131,21 @@ async function promptDelegated(wrapper: HostSession | undefined, inner: AgentSes
   // is a capability boundary failure, not permission to prompt the SDK session directly.
   if (!wrapper?.isAlive()) throw new Error(SUBAGENT_CLOSED_BEFORE_RUN);
   if (wrapper.promptDelegated) return wrapper.promptDelegated(message, (stored.promptController ??= new AbortController()).signal);
-  await waitForSubagentReadiness(wrapper.waitUntilReady(), (stored.promptController ??= new AbortController()).signal);
+  const signal = (stored.promptController ??= new AbortController()).signal;
+  await waitForSubagentReadiness(wrapper.waitUntilReady(), signal);
   throwIfSubagentCancelled(stored);
   if (!wrapper.isAlive()) throw new Error(SUBAGENT_CLOSED_BEFORE_RUN);
-  await inner.prompt(message, { source: "rpc" });
-  const continuation = wrapper.waitForCompactionContinuation?.();
-  if (continuation) await continuation;
+  const cancel = () => void inner.abort().catch((error: unknown) => {
+    console.error("[pi-web] could not abort the delegated run:", error);
+  });
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    await inner.prompt(message, { source: "rpc" });
+    const continuation = wrapper.waitForCompactionContinuation?.();
+    if (continuation) await continuation;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
 }
 
 function abortDelegated(wrapper: HostSession | undefined, inner: AgentSessionLike, stored?: StoredSubagentExecution): Promise<void> {
@@ -658,10 +670,7 @@ function refuseWriteCapableChild(parentContext: StartSubagentRequest["parentCont
 }
 
 function parentContextText(parent: HostSession): string {
-  const messages = parent.inner.sessionManager.buildSessionContext().messages;
-  const serialized = JSON.stringify(messages);
-  if (serialized.length <= SUBAGENT_CONTEXT_LIMIT) return serialized;
-  return `${serialized.slice(0, SUBAGENT_CONTEXT_LIMIT)}\n[Parent context truncated]`;
+  return serializeParentContext(parent.inner.sessionManager.buildSessionContext().messages, SUBAGENT_CONTEXT_LIMIT);
 }
 
 /**
@@ -773,6 +782,7 @@ export function createSubagentController(
 
     /** Record how the run ended (after `cleanup`) and let it go. */
     const settle = async (ended: SubagentRunInfo): Promise<SubagentRunInfo> => {
+      stored.settling = true;
       const cleanupError = await cleanup?.();
       const result = recordResult(manager, cleanupError ? { ...ended, worktreeCleanupError: cleanupError } : ended);
       stored.run = result;
@@ -928,6 +938,8 @@ export function createSubagentController(
       if (!chatOnly) initTheme();
       const builtinTools = resolveShellTools(profile.tools, settingsManager.getDefaultTools());
       const toolPolicy = subagentToolPolicy(profile);
+      // Delegated creation bypasses startRpcSession; prepare before the wrapper's first bind.
+      if (!chatOnly) await prepareGitBranchSource();
       const services = await createSubagentSessionServices({
         cwd: childCwd,
         agentDir,
@@ -1240,6 +1252,26 @@ export function createSubagentController(
     });
   }
 
+  function stopDelegatedRun(sessionId: string, parentSessionId: string): SubagentExecution {
+    const stored = getSubagentRuns().get(sessionId);
+    if (!stored || stored.settling || (stored.run.status !== "queued" && stored.run.status !== "running")) {
+      throw refusal(`No active delegated run: ${sessionId}`, 409);
+    }
+    if (stored.run.parentSessionId !== parentSessionId) {
+      throw refusal(`Subagent ${sessionId} was not started by this session.`, 409);
+    }
+    // Do not use the session-level Stop here. It can stop a user's own chat turn.
+    // Check ownership and request cancellation in one stack; the returned promise never
+    // follows a later resume of the same session ID.
+    const { run, completion } = stored;
+    if (!stored.abortRequested) {
+      stored.abortRequested = true;
+      if (run.status === "queued") stored.cancelQueued?.();
+      else stored.promptController?.abort();
+    }
+    return { run, completion };
+  }
+
   async function abort(sessionId: string): Promise<void> {
     const wrapper = dependencies.getSession(sessionId);
     const stored = getSubagentRuns().get(sessionId);
@@ -1275,7 +1307,7 @@ export function createSubagentController(
   }
 
   return {
-    extensionRuntime: { start, resume, get, steer, notifyParent, markResultConsumed },
+    extensionRuntime: { start, resume, get, steer, stopDelegatedRun, notifyParent, markResultConsumed },
     get,
     steer,
     abort,

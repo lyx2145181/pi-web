@@ -372,6 +372,25 @@ export function findCurrentWorktreePath(worktrees: readonly WorktreeInfo[], cwd:
   return findWorktreeByPath(worktrees, realPathOrSelf(cwd))?.path ?? null;
 }
 
+/**
+ * Whether `cwd` is a repository root (main checkout, bare clone, or `.bare`
+ * project root) or a linked worktree's top-level directory, rather than a
+ * subdirectory inside a repository. Returns `null` when `cwd` is outside a
+ * Git repository or the check cannot complete. Callers must require true.
+ * A listing already obtained from Git for this cwd can be reused as proof
+ * of a linked checkout without issuing a second list command.
+ */
+export async function isWorktreeRoot(cwd: string, listed?: readonly WorktreeInfo[]): Promise<boolean | null> {
+  try {
+    const repoRoot = await getRepoRoot(cwd);
+    const realCwd = await realpathAsync(cwd);
+    if (samePath(repoRoot, realCwd)) return true;
+    return findWorktreeByPath(listed ?? await listWorktrees(cwd), realCwd) !== undefined;
+  } catch {
+    return null;
+  }
+}
+
 function sanitizeBranchForDir(branch: string): string {
   return branch.replace(/[\/\\:*?"<>|\s]+/g, "-").replace(/^-+|-+$/g, "");
 }

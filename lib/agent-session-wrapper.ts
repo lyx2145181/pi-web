@@ -441,6 +441,14 @@ export class AgentSessionWrapper {
     this.ui = new ExtensionUiHost({
       sessionId: () => this.sessionId,
       cwd: () => this.cwd,
+      availableProviderCount: () => {
+        // pi's TUI counts the scoped models' providers, or every available one without a scope.
+        const scoped = this.inner.scopedModels ?? [];
+        const models = scoped.length > 0
+          ? scoped.map((entry) => entry.model)
+          : this.inner.modelRuntime.getAvailableSnapshot?.() ?? [];
+        return new Set(models.map((model) => model.provider)).size;
+      },
       emit: (event) => this.emitPiWeb(event),
       isAlive: () => this._alive,
       getAllTools: () => this.inner.getAllTools(),
@@ -711,6 +719,7 @@ export class AgentSessionWrapper {
     this.unsubscribe = this.inner.subscribe((event) => {
       this.lastEventType = typeof event.type === "string" ? event.type : null;
       this.lastEventAt = Date.now();
+      this.ui.scheduleExtensionFrameRender();
       if (event.type === "agent_start") {
         this.directTurnStart = this.inner.sessionManager.getEntries?.().length ?? 0;
         this.agentRunNeedsCompletion = true;
@@ -1330,6 +1339,18 @@ export class AgentSessionWrapper {
       this.notifyIssue({ type: "error", message });
       return;
     }
+    // So is what an extension says with ctx.ui.notify() then: pi's TUI shows it as the session
+    // opens, while no page has subscribed yet here.
+    if (
+      event.type === "extension_ui_request"
+      && event.method === "notify"
+      && this.startupNotices
+      && !this.extensionsBound
+      && this.startupNotices.length < STARTUP_NOTICE_LIMIT
+      && !this.startupNotices.includes(event)
+    ) {
+      this.startupNotices.push(event);
+    }
     if (
       event.type === "extension_ui_request"
       && this.blockingUiWaiters.size > 0
@@ -1440,6 +1461,11 @@ export class AgentSessionWrapper {
     // session has no branches.
     manager.setSessionFile(sessionFile);
     cacheSessionPath(this.inner.sessionId, sessionFile);
+  }
+
+  /** What an opening event stream sends right after `connected`: the footer and header there are now. */
+  extensionFrameEvents(): ServerAgentEvent[] {
+    return this.ui.extensionFrameEvents();
   }
 
   onEvent(listener: EventListener): () => void {
@@ -1749,7 +1775,7 @@ export class AgentSessionWrapper {
         const all: ToolInfo[] = this.inner.getAllTools().filter((t) => t.exposure !== "hidden");
         const active = new Set<string>(this.inner.getActiveToolNames());
         // The definition's description is not always what the model gets: `prepareLoadout`
-        // hooks rewrite the declared ones (codemode lists its nested tools and the MCP types).
+        // hooks rewrite the declared ones (codemode notes what a script call to a tool resolves to).
         const declared = new Map((this.inner.agent.state?.tools ?? []).map((t) => [t.name, t.description]));
         // Active and callable, but requests leave the declaration out: codemode's "only" mode
         // does this to active `direct` tools. The set is private to pi 0.99's AgentSession.
@@ -1859,6 +1885,9 @@ export class AgentSessionWrapper {
     } finally {
       promptCounted();
       if (tracksMutation) this.activeMutatingCommands = Math.max(0, this.activeMutatingCommands - 1);
+      // A command can change what a footer reads with no session event to say so: pi tells only
+      // the extensions of a model picked while idle (`model_select`).
+      if (tracksMutation) this.ui.scheduleExtensionFrameRender();
       this.checkExtensionShutdown();
     }
   }
@@ -2095,6 +2124,8 @@ export class AgentSessionWrapper {
       activeToolNames: this.inner.getActiveToolNames?.() ?? [],
       extensionStatuses: this.ui.getExtensionStatuses(),
       extensionWidgets: this.ui.getExtensionWidgets(),
+      extensionFooter: this.ui.getExtensionFooter(),
+      extensionHeader: this.ui.getExtensionHeader(),
     };
   }
 
@@ -2236,6 +2267,7 @@ export class AgentSessionWrapper {
     await this.waitForExtensionsBound();
     this.ui.extensionStatuses.clear();
     this.ui.resetExtensionWidgetsForReload();
+    this.ui.resetExtensionFrames();
     this.syncProjectTrust();
     await this.inner.reload();
     this.reportReloadIssues();
@@ -2341,6 +2373,7 @@ export class AgentSessionWrapper {
     this.completedToolEvents.clear();
     this.pendingParallelToolCalls.clear();
     this.ui.clearExtensionWidgets(false);
+    this.ui.disposeExtensionFrames();
 
     const finishDispose = () => {
       try {
@@ -2495,6 +2528,7 @@ export class AgentSessionWrapper {
         }
         this.ui.extensionStatuses.clear();
         this.ui.resetExtensionWidgetsForReload();
+        this.ui.resetExtensionFrames();
         this.syncProjectTrust();
         await this.inner.reload({
           beforeSessionStart: () => {

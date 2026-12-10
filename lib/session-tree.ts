@@ -751,16 +751,17 @@ export function buildArchiveRows(
 
 /**
  * Root ids of live, non-pinned, non-running, non-unread, non-selected
- * families whose latestModified is older than now - olderThanMs, optionally
- * narrowed to one project. Transient families have no file and are never archived.
+ * saved families whose latestModified is older than now - olderThanMs,
+ * across all projects or within one project. Only a single project may
+ * drop the age limit with `"all"`; the other protections still apply.
  */
 export function familiesToArchive(
   input: Pick<SessionTreeInput, "sessions" | "uiState" | "runningIds" | "unreadIds" | "selectedSessionId">,
-  olderThanMs: number,
-  now: number,
-  projectKey?: string,
+  ...[olderThanMs, now, projectKey]:
+    | [olderThanMs: number, now: number, projectKey?: string]
+    | [olderThanMs: "all", now: number, projectKey: string]
 ): string[] {
-  const cutoff = now - olderThanMs;
+  const cutoff = olderThanMs === "all" ? Number.POSITIVE_INFINITY : now - olderThanMs;
   const ids: string[] = [];
   for (const family of listSessionFamilies(input.sessions)) {
     if (projectKey !== undefined && familyProjectKey(family) !== projectKey) continue;

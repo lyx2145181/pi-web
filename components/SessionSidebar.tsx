@@ -103,6 +103,7 @@ import { focusIfLost, type FocusDocument } from "@/lib/stacked-dialog";
 import { RUNNING_SESSIONS_POLL_MS, sameIdsOr, useSessionCatalog } from "@/hooks/useSessionCatalog";
 import { useWorktreeListing } from "@/hooks/useWorktreeListing";
 import { useCustomProjectPath } from "@/hooks/useCustomProjectPath";
+import { useDropReadMarks } from "@/hooks/useDropReadMarks";
 import {
   applyUnreadMarksStorageEvent,
   manualMarkTime,
@@ -111,7 +112,6 @@ import {
   serializeUnreadMarks,
   unreadIdsOf,
   UNREAD_SESSIONS_STORAGE_KEY,
-  withoutReadMarks,
 } from "@/lib/unread-markers";
 import { isPageAttended, subscribePageAttention } from "@/lib/user-attention";
 import { useFilesPlacement } from "@/hooks/useFilesPlacement";
@@ -328,7 +328,7 @@ type SessionRow = Extract<SidebarRow, { kind: "session" }>;
  */
 type SidebarMenuState =
   | { kind: "row"; row: SessionRow; anchor: SidebarMenuAnchor; opener: HTMLElement | null }
-  | { kind: "group"; project: SidebarProject; olderCount: number; anchor: SidebarMenuAnchor; opener: HTMLElement; askDelete?: boolean }
+  | { kind: "group"; project: SidebarProject; openedAt: number; anchor: SidebarMenuAnchor; opener: HTMLElement; askDelete?: boolean }
   | { kind: "archive-group"; project: SidebarProject; anchor: SidebarMenuAnchor; opener: HTMLElement; askDelete?: boolean }
   | { kind: "archive"; anchor: SidebarMenuAnchor; opener: HTMLElement; openedAt: number; askDelete?: ArchiveDeleteScope }
   /** The files' Upload key: files, or a folder with its subfolders. */
@@ -410,8 +410,10 @@ function createTempSessionId(): string {
     : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
 }
 
+/** `title` cut to `max` code points and an ellipsis: an emoji is never cut in half. */
 function shortTitle(title: string, max: number): string {
-  return title.length > max ? `${title.slice(0, max)}…` : title;
+  const points = Array.from(title);
+  return points.length > max ? `${points.slice(0, max).join("")}…` : title;
 }
 
 /** The element that has focus, for the folder picker to give it back to (Ctrl+Alt+N's composer). */
@@ -758,12 +760,11 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
   });
 
   // Reads shared across browsers (#1559, lib/unread-markers.ts): the rows
-  // show this browser's markers that no read covers, and covered ones go.
+  // show this browser's markers that no read covers, and a new read drops
+  // the ones it covers.
   const readAt = uiState.readAt;
   const unreadSessionIds = useMemo(() => unreadIdsOf(unreadMarks, readAt), [unreadMarks, readAt]);
-  useEffect(() => {
-    setUnreadMarks((prev) => withoutReadMarks(prev, readAt));
-  }, [readAt, unreadMarks]);
+  useDropReadMarks(setUnreadMarks, readAt);
 
   // What the read triggers below read when they fire: an input, a poll's
   // answer, a selection; never a closure from an older render.
@@ -2081,18 +2082,12 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     selectedSessionId,
   }), [allSessions, uiState, runningSessionIds, awaitingInputSessionIds, unreadSessionIds, selectedSessionId]);
 
+  // A first-paint summary may still have file mtimes instead of message times.
+  // Wait for saved flags too, so a bulk archive cannot replace an unseen archive.
+  const canBulkArchive = sessionDetailsLoaded && uiStateSynced && !error;
   const handleGroupMenu = useCallback((project: SidebarProject, opener: HTMLElement) => {
-    const olderCount = familiesToArchive(treeSelectionInput, ARCHIVE_OLDER_THAN_MS, Date.now(), project.key).length;
-    setMenu({ kind: "group", project, olderCount, anchor: buttonAnchor(opener, "end"), opener });
-  }, [treeSelectionInput]);
-
-  const archiveOlderSessions = useCallback((project: SidebarProject) => {
-    const ids = familiesToArchive(treeSelectionInput, ARCHIVE_OLDER_THAN_MS, Date.now(), project.key);
-    archiveFamilies(ids.flatMap((id) => {
-      const family = familyByRootId.get(id);
-      return family ? [family] : [];
-    }));
-  }, [archiveFamilies, familyByRootId, treeSelectionInput]);
+    setMenu({ kind: "group", project, openedAt: Date.now(), anchor: buttonAnchor(opener, "end"), opener });
+  }, []);
 
   // A project's "Delete all sessions…" (and the archive's deletes): the menu
   // turns into its question, focus on Cancel (the sheet's on a phone), so
@@ -2395,6 +2390,8 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
   } else if (menu?.kind === "group") {
     // The project as the tree has it now: pinned, unpinned, renamed or moved in another window while the menu is open.
     const project = projectByKey.get(menu.project.key) ?? menu.project;
+    const older = canBulkArchive ? familiesToArchive(treeSelectionInput, ARCHIVE_OLDER_THAN_MS, menu.openedAt, project.key) : [];
+    const all = canBulkArchive ? familiesToArchive(treeSelectionInput, "all", menu.openedAt, project.key) : [];
     const deletable = familiesToDelete(treeSelectionInput, project.key);
     menuTitle = project.name;
     menuLabel = t("sidebar.projectActions", { name: project.name });
@@ -2402,7 +2399,8 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
       project,
       projects: model.projects,
       groupExpansion: shownGroupExpansion,
-      olderCount: menu.olderCount,
+      olderCount: older.length,
+      allCount: all.length,
       archivedCount: archiveIndex.countByProject.get(project.key) ?? 0,
       deletableCount: deletable.ids.length,
       fileManagerLabel: fileManagerPlatformName === null ? null : fileManagerLabel,
@@ -2419,7 +2417,8 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
       },
       move: (anchorKey, position) => moveProject(project.key, anchorKey, position),
       setAllExpanded: setAllGroupsExpanded,
-      archiveOlder: () => archiveOlderSessions(project),
+      archiveOlder: () => archiveFamilies(familiesOf(older)),
+      archiveAll: () => archiveFamilies(familiesOf(all)),
       viewArchived: () => openArchiveView(project.key),
       askDelete: () => askProjectDelete(project.key, true),
     }, t);
@@ -2460,8 +2459,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
   } else if (menu?.kind === "archive") {
     const all = archiveDeleteIds("all");
     const old = archiveDeleteIds("old");
-    // A first-paint summary may still have file mtimes instead of message times.
-    const archivable = sessionDetailsLoaded && uiStateSynced && !error
+    const archivable = canBulkArchive
       ? familiesToArchive(treeSelectionInput, ARCHIVE_OLDER_THAN_MS, menu.openedAt)
       : [];
     menuTitle = t("sidebar.archived");

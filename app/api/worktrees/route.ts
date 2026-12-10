@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { existsSync } from "fs";
-import { addWorktree, findCurrentWorktreePath, listWorktrees, removeWorktree, resolveProject, WorktreeBranchInUseError, worktreeRemovalRequiresForce } from "@/lib/worktree";
+import { addWorktree, findCurrentWorktreePath, isWorktreeRoot, listWorktrees, removeWorktree, resolveProject, WorktreeBranchInUseError, worktreeRemovalRequiresForce } from "@/lib/worktree";
 import { allowFileRoot, getAllowedFileRoots, isExistingFilePathAllowed, isFilePathAllowed } from "@/lib/file-access";
 import { projectIdentityKey } from "@/lib/project-identity";
 import { errorMessage } from "@/lib/errors";
@@ -13,6 +13,25 @@ async function checkCwdAllowed(cwd: string): Promise<NextResponse | null> {
   const allowedRoots = await getAllowedFileRoots();
   if (!isFilePathAllowed(cwd, allowedRoots) || !isExistingFilePathAllowed(cwd, allowedRoots)) {
     return NextResponse.json({ error: "Access denied" }, { status: 403 });
+  }
+  return null;
+}
+
+/**
+ * Worktree mutations belong to a repository or worktree root, not a
+ * subdirectory inside a repository: otherwise a subdirectory workspace could
+ * create (and auto-allow) or delete worktrees of its enclosing repository.
+ */
+async function checkWorktreeRootAllowed(cwd: string): Promise<NextResponse | null> {
+  const isRoot = await isWorktreeRoot(cwd);
+  if (isRoot === null) {
+    return NextResponse.json({ error: "Could not verify repository or worktree root" }, { status: 400 });
+  }
+  if (!isRoot) {
+    return NextResponse.json(
+      { error: "Worktrees can only be managed from a repository or worktree root" },
+      { status: 403 },
+    );
   }
   return null;
 }
@@ -46,10 +65,20 @@ export async function GET(req: Request) {
     let worktrees: Awaited<ReturnType<typeof listWorktrees>> = [];
     let currentWorktreePath: string | null = null;
     let isGit = true;
+    let isTopLevel = false;
     let removedWorktree = false;
     try {
-      worktrees = await listWorktrees(cwd);
-      currentWorktreePath = findCurrentWorktreePath(worktrees, cwd);
+      const listed = await listWorktrees(cwd);
+      // Cached project metadata describes checkout grouping, not authority.
+      // A bare root has no checkout top-level, and a .bare project's root
+      // need not be a path in the list at all.
+      isTopLevel = await isWorktreeRoot(cwd, listed) === true;
+      if (isTopLevel) {
+        worktrees = listed;
+        currentWorktreePath = findCurrentWorktreePath(listed, cwd);
+        // Make the verified worktrees browsable even before they have a session.
+        for (const w of worktrees) allowFileRoot(w.path);
+      }
     } catch {
       isGit = false;
       // Git refused a folder resolveProject() takes for a linked worktree:
@@ -59,15 +88,11 @@ export async function GET(req: Request) {
       // can say so: a live worktree fails here too (a timeout, ownership).
       removedWorktree = project.isWorktree && await isRemovedFrom(project.projectRoot, cwd);
     }
-    // Every listed path is a git-verified worktree of this project; allow the
-    // file explorer to browse them even before they have any session (the
-    // in-memory allowlist from addWorktree does not survive server restarts).
-    for (const w of worktrees) allowFileRoot(w.path);
     return NextResponse.json({
       projectRoot: project.projectRoot,
       projectKey: projectIdentityKey(project.projectRoot),
       isGit,
-      isTopLevel: project.isTopLevel,
+      isTopLevel,
       currentWorktreePath,
       worktrees,
       ...(removedWorktree ? { removedWorktree: true } : {}),
@@ -95,6 +120,8 @@ export async function POST(req: Request) {
     if (!existsSync(body.cwd)) {
       return NextResponse.json({ error: `Directory does not exist: ${body.cwd}` }, { status: 400 });
     }
+    const rootDenied = await checkWorktreeRootAllowed(body.cwd);
+    if (rootDenied) return rootDenied;
 
     const result = await addWorktree(body.cwd, body.branch);
     return NextResponse.json(result);
@@ -130,6 +157,8 @@ export async function DELETE(req: Request) {
     }
     const denied = await checkCwdAllowed(body.cwd);
     if (denied) return denied;
+    const rootDenied = await checkWorktreeRootAllowed(body.cwd);
+    if (rootDenied) return rootDenied;
 
     await removeWorktree(body.cwd, body.path, body.force === true);
     return NextResponse.json({ success: true });

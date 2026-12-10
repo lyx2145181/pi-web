@@ -81,6 +81,9 @@ async function waitForSubagent<T>(
   }
 }
 
+/** How long `stop_subagent` waits for an aborted run to settle (a worktree cleanup included). */
+export const SUBAGENT_STOP_WAIT_MS = 60_000;
+
 const SUBAGENT_CANDIDATE_LIMIT = 10;
 
 /**
@@ -170,6 +173,8 @@ export interface SubagentExtensionRuntime {
   resume(request: ResumeSubagentRequest): Promise<SubagentExecution>;
   get(sessionId: string): Promise<SubagentRunInfo | null>;
   steer(sessionId: string, message: string): Promise<void>;
+  /** Request cancellation and capture the completion of this exact owned delegated run. */
+  stopDelegatedRun(sessionId: string, parentSessionId: string): SubagentExecution;
   notifyParent(run: SubagentRunInfo): Promise<void>;
   markResultConsumed(run: Pick<SubagentRunInfo, "sessionId" | "completedAt">): void;
 }
@@ -502,6 +507,45 @@ export function createSubagentExtension(
             return { content: [{ type: "text", text: `Steering message sent to ${params.agent_id}.` }], details: undefined };
           } catch (error) {
             return { content: [{ type: "text", text: errorMessage(error) }], details: undefined, isError: true };
+          }
+        },
+      }));
+
+      pi.registerTool(defineTool({
+        name: "stop_subagent",
+        label: "Stop agent",
+        description: "Stop an active delegated run this session started, whether queued or running. Does not stop a manual chat turn. The child session can be continued later with Agent resume.",
+        exposure: SUBAGENT_TOOL_EXPOSURE,
+        parameters: Type.Object({
+          agent_id: Type.String({ description: "Subagent session ID." }),
+        }),
+        async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+          try {
+            const callerId = ctx?.sessionManager?.getSessionId?.();
+            if (!callerId) throw new Error("Stopping a subagent requires a parent session.");
+            if (!isEnabled()) throw new Error("Built-in subagents are disabled");
+            signal?.throwIfAborted();
+            const stopped = runtime.stopDelegatedRun(params.agent_id, callerId);
+            const run = await waitForSubagent(() => stopped.completion, SUBAGENT_STOP_WAIT_MS, signal);
+            if (!run) {
+              return {
+                content: [{ type: "text", text: `Stop requested for subagent ${params.agent_id}; it has not ended yet. Its report will arrive on its own when it does.` }],
+                details: subagentToolDetails(stopped.run),
+              };
+            }
+            // The caller already knows how this exact run ended: no completion report follows.
+            runtime.markResultConsumed(run);
+            return {
+              content: [{ type: "text", text: subagentFinalText(run) }],
+              details: subagentToolDetails(run),
+              ...(run.status === "failed" ? { isError: true } : {}),
+            };
+          } catch (error) {
+            return {
+              content: [{ type: "text", text: withSubagentCandidates(errorMessage(error), ctx?.sessionManager) }],
+              details: undefined,
+              isError: true,
+            };
           }
         },
       }));

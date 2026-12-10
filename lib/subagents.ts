@@ -18,7 +18,7 @@ import { isRecord } from "./is-record";
 export const SUBAGENT_META_TYPE = "pi-web:subagent";
 export const SUBAGENT_STATUS_TYPE = "pi-web:subagent-status";
 export const SUBAGENT_RESULT_TYPE = "pi-web:subagent-result";
-export const SUBAGENT_CONTROL_TOOL_NAMES = ["Agent", "get_subagent_result", "steer_subagent"] as const;
+export const SUBAGENT_CONTROL_TOOL_NAMES = ["Agent", "get_subagent_result", "steer_subagent", "stop_subagent"] as const;
 export const SUBAGENT_BUILTIN_TOOL_NAMES = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"] as const;
 export const SUBAGENT_BUILTIN_TOOLS = new Set<string>(SUBAGENT_BUILTIN_TOOL_NAMES);
 export const SUBAGENT_CONTROL_TOOLS = new Set<string>(SUBAGENT_CONTROL_TOOL_NAMES);
@@ -656,14 +656,16 @@ export function readSubagentSessionResources(
     && snapshot.tools.every((item) =>
       typeof item === "string"
       && item.length > 0
-      && !SUBAGENT_CONTROL_TOOLS.has(item)
+      // Existing v1 snapshots could grant an unrelated plugin this newly reserved name.
+      // Accept that old data, but never grandfather its execution permission.
+      && (!SUBAGENT_CONTROL_TOOLS.has(item) || item === "stop_subagent")
       && (BUILTIN_TOOLS.has(item) || loadExtensions)
     )
   ) {
     return {
       version: 1,
       appendSystemPrompt: [...snapshot.appendSystemPrompt],
-      tools: [...new Set(snapshot.tools)],
+      tools: [...new Set(snapshot.tools)].filter((name) => !SUBAGENT_CONTROL_TOOLS.has(name)),
       loadSkills,
       loadExtensions,
       ...(snapshot.skills !== undefined ? { skills: profileResourceSelection(snapshot.skills, snapshot.loadSkills) } : {}),
