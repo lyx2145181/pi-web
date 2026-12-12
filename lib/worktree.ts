@@ -31,6 +31,8 @@ export interface ProjectInfo {
    *  False for repo subdirectories and non-git dirs — the worktree switcher
    *  is only meaningful at the top level. */
   isTopLevel: boolean;
+  /** Positive proof from Git, not a name inferred for session grouping. */
+  gitVerifiedRoot?: true;
 }
 
 export interface WorktreeInfo {
@@ -157,6 +159,15 @@ function checkInferredRepo(repoRoot: string): Promise<string | null> {
   return task;
 }
 
+// A repository's worktree folder is its own path plus this; `removedWorktreeRepo()` strips it back.
+const DEFAULT_WORKTREE_BASE_SUFFIX = "-worktrees";
+
+/** Only portable sibling-name suffixes; nested paths are ambiguous after removal. */
+function worktreeBaseSuffix(): string {
+  const suffix = process.env.PI_WEB_WORKTREE_BASE_SUFFIX?.trim() ?? "";
+  return /^[A-Za-z0-9._-]*[A-Za-z0-9_-]$/.test(suffix) ? suffix : DEFAULT_WORKTREE_BASE_SUFFIX;
+}
+
 async function inferRemovedWorktreeAsync(cwd: string): Promise<ProjectInfo | null> {
   const repoRoot = removedWorktreeRepo(cwd);
   const projectRoot = repoRoot && await checkInferredRepo(repoRoot);
@@ -164,8 +175,10 @@ async function inferRemovedWorktreeAsync(cwd: string): Promise<ProjectInfo | nul
 }
 
 function removedWorktreeRepo(cwd: string): string | null {
+  const suffix = worktreeBaseSuffix();
   const parent = dirname(cwd);
-  return parent.endsWith("-worktrees") ? parent.slice(0, -"-worktrees".length) || null : null;
+  if (!parent.endsWith(suffix)) return null;
+  return parent.slice(0, -suffix.length) || null;
 }
 
 /**
@@ -177,8 +190,8 @@ function removedWorktreeRepo(cwd: string): string | null {
  * Inference is by that naming convention and a sibling that is a repository
  * (`<repoRoot>/.git`, or a bare clone), never by `git worktree list`: `git worktree remove`
  * deletes the directory *and* its admin entry, so nothing survives to ask. It names one
- * folder and nothing else — the parent of the cwd with a `-worktrees` suffix stripped.
- * `/api/models`, which answers *for* such a cwd, takes the repo as just another cwd and
+ * folder and nothing else — the parent of the cwd with the configured suffix stripped.
+ * This is grouping metadata, never a file-root grant. `/api/models` takes the repo as another cwd and
  * re-checks it against the allowed roots itself. `resolveProject()` asks the same
  * question without blocking (`inferRemovedWorktreeAsync()`).
  */
@@ -206,14 +219,15 @@ export function inferRemovedWorktree(cwd: string): ProjectInfo | null {
  * fallback for that request only, never cached, so a failing git cannot pin
  * a phantom project identity (and the error is logged).
  */
-export async function resolveProject(cwd: string): Promise<ProjectInfo> {
+export async function resolveProject(cwd: string, { fresh = false } = {}): Promise<ProjectInfo> {
   const cache = getProjectCache();
   const cached = cache.get(cwd);
   const now = Date.now();
   if (cached && cached.expiresAt > now) return cached.info;
 
   const task = refreshProject(cwd);
-  if (cached) {
+  // File authorization must not reuse expired Git proof from display metadata.
+  if (cached && !fresh) {
     void task.catch(() => undefined);
     return cached.info;
   }
@@ -278,6 +292,7 @@ async function resolveProjectUncached(cwd: string): Promise<ProjectInfo> {
       branch: ref && ref !== "HEAD" ? ref : null,
       isWorktree: isWorktreeTopLevel,
       isTopLevel,
+      ...(isTopLevel ? { gitVerifiedRoot: true } : {}),
     };
   } catch (error) {
     // A transient failure propagates so resolveProject keeps it out of the
@@ -391,6 +406,11 @@ export async function isWorktreeRoot(cwd: string, listed?: readonly WorktreeInfo
   }
 }
 
+/** The base folder for a repository's linked checkouts. */
+export function resolveWorktreeBaseDir(repoRoot: string): string {
+  return resolve(`${resolve(repoRoot)}${worktreeBaseSuffix()}`);
+}
+
 function sanitizeBranchForDir(branch: string): string {
   return branch.replace(/[\/\\:*?"<>|\s]+/g, "-").replace(/^-+|-+$/g, "");
 }
@@ -421,7 +441,7 @@ export async function addWorktree(cwd: string, branch: string): Promise<{ path: 
   // Missing entries too: a deleted folder's entry still holds the branch.
   const holder = (await listRegisteredWorktrees(repoRoot)).find((worktree) => worktree.branch === trimmed);
   if (holder) throw new WorktreeBranchInUseError(trimmed, holder.path, holder.missing);
-  const baseDir = `${resolve(repoRoot)}-worktrees`;
+  const baseDir = resolveWorktreeBaseDir(repoRoot);
   const worktreePath = join(baseDir, dirName);
   // The base can already exist as a directory link. Reserve both its entry
   // path and the physical checkout path, without locking sibling checkouts.

@@ -329,7 +329,10 @@ for (const scenario of ["shared cursor", "A → B → A", "reload"]) {
       env.server.branchEntries = [...env.server.entries.slice(0, 3), ["b2", assistant("branch-two")]];
       mounted = await env.mount();
       env.server.hold = "page";
-      const page = pageOlder(mounted);
+      const startWindow = mounted.hook.result.historyWindowRef.current;
+      const anchorPages = [];
+      const onPrepend = (context) => anchorPages.push(context.entryIds);
+      const page = pageOlder(mounted, { onPrepend });
       if (scenario === "reload") {
         // A rewrite changes the revision, but not the visible leaf or cursor.
         env.server.entries.unshift(["new", user("inserted")]);
@@ -359,10 +362,13 @@ for (const scenario of ["shared cursor", "A → B → A", "reload"]) {
       assert.equal(mounted.hook.result.earlierTurnCount, 1);
       assert.equal(getSessionViewSnapshot("A"), cached);
       assert.equal(result, undefined);
+      assert.notEqual(mounted.hook.result.historyWindowRef.current, startWindow);
+      assert.deepEqual(anchorPages, [], "the rejected page cannot arm a scroll restore");
 
       // The same cursor is still usable by a new request for this window.
-      assert.ok(await pageOlder(mounted));
+      assert.ok(await pageOlder(mounted, { onPrepend }));
       await mounted.flush();
+      assert.deepEqual(anchorPages, [["e1", "e2"]]);
       assert.deepEqual(mounted.hook.result.entryIds, ["e1", "e2", ...ids]);
     } finally {
       mounted?.hook.unmount();

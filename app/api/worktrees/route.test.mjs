@@ -6,6 +6,10 @@ import path from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
 
+// Where a worktree's folder goes is a setting, so one inherited from the environment would move
+// the checkouts these tests assert the place of.
+delete process.env.PI_WEB_WORKTREE_BASE_SUFFIX;
+
 const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-web-worktrees-route-")));
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 const previousRootsCache = globalThis.__piAllowedRootsCache;
@@ -86,12 +90,18 @@ test("a removed worktree's folder still on disk is answered as removed, not as a
   const leftover = path.join(base, "kept-worktrees", "leftover");
   git(repo, "worktree", "add", "--quiet", "-b", "good", good);
   git(repo, "worktree", "add", "--quiet", "-b", "leftover", leftover);
-  allowFileRoot(repo);
   allowFileRoot(good);
   allowFileRoot(leftover);
   git(repo, "worktree", "remove", "--force", leftover);
   fs.mkdirSync(leftover);
 
+  const inferred = await listing(leftover);
+  assert.equal(inferred.status, 200);
+  assert.equal(inferred.body.projectRoot, repo);
+  assert.equal("removedWorktree" in inferred.body, false, "the repo listing requires its own grant");
+  assert.equal(isExistingFilePathAllowed(repo, await getAllowedFileRoots()), false);
+
+  allowFileRoot(repo);
   const removed = await listing(leftover);
   assert.equal(removed.status, 200);
   assert.equal(removed.body.projectRoot, repo);

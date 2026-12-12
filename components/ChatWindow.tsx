@@ -75,14 +75,11 @@ import { cacheMissSummaryText, TRANSCRIPT_NOTICE_WARNING_COLOR, TranscriptNotice
 import { findChatScrollAnchor, type ChatScrollPosition } from "@/lib/chat-scroll-position";
 import { claimDoneChime, DONE_CHIME_SAME_EVENT_MS } from "@/lib/done-chime";
 import {
-  captureScrollDistance,
-  forgetRequestedCursor,
+  ChatHistoryPaging,
   getPromptAnchorSpacerHeight,
   getVisibleRenderWindow,
   isScrollAtTail,
-  loadOlderHistoryPage,
   onHistorySentinel,
-  restoreScrollTop,
   VISIBLE_PAGE_SIZE,
 } from "@/lib/chat-lazy-load";
 import { errorMessage } from "@/lib/errors";
@@ -376,7 +373,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   }, [toolbarFeed, onToolbarFeed]);
 
   const {
-    loading, error, messages, activeToolResults, toolClocks, entryIds, messageKeys, liveUserEntryIds, historyCursor, hasEarlierMessages, earlierTurnCount, streamingStore,
+    data, loading, error, messages, activeToolResults, toolClocks, entryIds, messageKeys, liveUserEntryIds, historyCursor, historyWindowRef, hasEarlierMessages, earlierTurnCount, streamingStore,
     agentRunning, bashRunning, pendingBash, modelNames, modelList, modelError, missingCwd, canForkMissingCwd, modelScopeWarnings, isModelScopeActive, allModelList, modelThinkingLevels, modelThinkingLevelMaps, toolPreset, thinkingLevel,
     retryInfo, contextUsage, forkingEntryId,
     isCompacting, compactError, compactResult, displayModel: displayModelValue, modelSwitching, sessionStats,
@@ -530,12 +527,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   // one of them, and rows far off screen skip layout (useSkipOffscreenRows).
   const transcriptRowsRef = useRef<HTMLElement | null>(null);
   const attachTranscriptRows = useSkipOffscreenRows(transcriptRowsRef);
-  const prevScrollDistanceRef = useRef<number | null>(null);
-  const loadingOlderRef = useRef(false);
-  const restoreStartedRef = useRef(false);
+  const historyPaging = useMemo(() => new ChatHistoryPaging(() => historyWindowRef.current), [historyWindowRef]);
+  const restoreWindowRef = useRef<number | null>(null);
   const pendingScrollRestoreRef = useRef(pendingScrollRestore);
   pendingScrollRestoreRef.current = pendingScrollRestore;
-  const [pendingSearchScroll, setPendingSearchScroll] = useState<Props["searchTarget"]>(null);
+  const [pendingSearch, setPendingSearch] = useState<{ target: NonNullable<Props["searchTarget"]>; window: number } | null>(null);
+  const pendingSearchScroll = pendingSearch?.target;
   const searchMessage = messages[entryIds.indexOf(pendingSearchScroll?.entryId ?? "")];
   const searchBlock = searchMessage?.role === "assistant"
     ? (pendingSearchScroll?.blockIndex === undefined
@@ -544,15 +541,26 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     : undefined;
   const searchHistoryRef = useRef({ entryIds, historyCursor, hasEarlierMessages });
   searchHistoryRef.current = { entryIds, historyCursor, hasEarlierMessages };
-  // The cursor of the older page asked for last, kept until the next cursor
-  // renders (loadOlderHistoryPage() in lib/chat-lazy-load.ts).
-  const requestedCursorRef = useRef<string | null>(null);
-  const loadOlderPage = useCallback((sid: string, before: string, options?: { tail?: number; signal?: AbortSignal }) => (
-    loadOlderHistoryPage(requestedCursorRef, before, () => loadContext(sid, activeLeafId, before, options))
-  ), [activeLeafId, loadContext]);
-  useEffect(() => {
-    forgetRequestedCursor(requestedCursorRef, historyCursor);
-  }, [historyCursor]);
+  const loadOlderPage = useCallback((window: number, sid: string, before: string, options?: {
+    tail?: number;
+    signal?: AbortSignal;
+    container?: HTMLElement | null;
+    searchEntryId?: string;
+  }) => (
+    historyPaging.loadPage(window, before, (onPrepend) => loadContext(sid, activeLeafId, before, {
+      tail: options?.tail,
+      signal: options?.signal,
+      onPrepend: (context) => {
+        // A search hit has its own scroll target; only preserve position if it misses.
+        if (context.messages[0] && !(options?.searchEntryId && context.entryIds.includes(options.searchEntryId))) {
+          onPrepend(context.messages[0]);
+        }
+      },
+    }), options?.container)
+  ), [activeLeafId, historyPaging, loadContext]);
+  useLayoutEffect(() => {
+    historyPaging.syncCursor(historyPaging.getWindow(), historyCursor);
+  }, [historyPaging, historyCursor]);
 
   useLayoutEffect(() => {
     const sessionId = session?.id;
@@ -588,9 +596,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   useEffect(() => {
     const position = pendingScrollRestore;
     const sessionId = session?.id;
-    if (!position || !sessionId || loading || searchTarget || restoreStartedRef.current) return;
-    restoreStartedRef.current = true;
+    if (!position || !sessionId || loading || searchTarget || restoreWindowRef.current !== null) return;
+    const window = historyPaging.getWindow();
+    restoreWindowRef.current = window;
     const controller = new AbortController();
+    const stillRestoring = () => !controller.signal.aborted && historyPaging.isCurrent(window);
 
     const locate = async () => {
       const initialHistory = searchHistoryRef.current;
@@ -600,13 +610,17 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
         return;
       }
 
-      loadingOlderRef.current = true;
+      const end = historyPaging.begin(window);
+      if (!end) {
+        setPendingScrollRestore(null);
+        return;
+      }
       let before = initialHistory.historyCursor;
       let hasMore = initialHistory.hasEarlierMessages;
       try {
-        while (hasMore && before && !controller.signal.aborted) {
-          const context = await loadOlderPage(sessionId, before, { signal: controller.signal });
-          if (controller.signal.aborted) return;
+        while (hasMore && before && stillRestoring()) {
+          const context = await loadOlderPage(window, sessionId, before, { signal: controller.signal });
+          if (!stillRestoring()) return;
           if (!context) {
             scrollToBottom("instant");
             setPendingScrollRestore(null);
@@ -621,12 +635,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
           before = context.oldestEntryId;
           hasMore = context.hasMore;
         }
-        if (!controller.signal.aborted) {
+        if (stillRestoring()) {
           scrollToBottom("instant");
           setPendingScrollRestore(null);
         }
       } finally {
-        loadingOlderRef.current = false;
+        end();
       }
     };
 
@@ -636,12 +650,16 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       // A branch change cancels restoration and must reveal the new context.
       setPendingScrollRestore(null);
     };
-  }, [activeLeafId, loadOlderPage, loading, pendingScrollRestore, scrollToBottom, searchTarget, session?.id]);
+  }, [historyPaging, loadOlderPage, loading, pendingScrollRestore, scrollToBottom, searchTarget, session?.id]);
 
   useLayoutEffect(() => {
     const position = pendingScrollRestore;
     const rows = transcriptRowsRef.current;
     if (!position || !rows || searchTarget) return;
+    if (restoreWindowRef.current !== null && !historyPaging.isCurrent(restoreWindowRef.current)) {
+      setPendingScrollRestore(null);
+      return;
+    }
     const element = Array.from(rows.children).find((candidate) => (
       candidate instanceof HTMLElement && candidate.dataset.entryId === position.anchorEntryId
     ));
@@ -654,89 +672,117 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       scrollToBottom("instant");
       setPendingScrollRestore(null);
     }
-  }, [entryIds, pendingScrollRestore, restoreAnchorReady, scrollToBottom, scrollToMessage, searchTarget, visibleCount]);
+  }, [entryIds, historyPaging, pendingScrollRestore, restoreAnchorReady, scrollToBottom, scrollToMessage, searchTarget, visibleCount]);
 
   useEffect(() => {
     if (!searchTarget || loading) return;
     const controller = new AbortController();
+    const window = historyPaging.getWindow();
     const locate = async () => {
       const history = searchHistoryRef.current;
       let found = history.entryIds.includes(searchTarget.entryId);
-      if (!found && !sessionBusy && history.hasEarlierMessages && history.historyCursor && !loadingOlderRef.current) {
-        loadingOlderRef.current = true;
-        const container = scrollContainerRef.current;
-        if (container) prevScrollDistanceRef.current = captureScrollDistance(container.scrollHeight, container.scrollTop);
-        // ponytail: one extra page of 200 entries; deeper or other-branch hits just open the session.
-        const context = await loadOlderPage(searchTarget.sessionId, history.historyCursor, { tail: 200, signal: controller.signal });
-        loadingOlderRef.current = false;
-        found = Boolean(context?.entryIds.includes(searchTarget.entryId));
+      if (!found && !sessionBusy && history.hasEarlierMessages && history.historyCursor) {
+        const end = historyPaging.begin(window);
+        if (end) {
+          try {
+            // One extra page of 200 entries; deeper or other-branch hits just open the session.
+            const context = await loadOlderPage(window, searchTarget.sessionId, history.historyCursor, {
+              tail: 200,
+              signal: controller.signal,
+              container: scrollContainerRef.current,
+              searchEntryId: searchTarget.entryId,
+            });
+            found = Boolean(context?.entryIds.includes(searchTarget.entryId));
+          } finally {
+            end();
+          }
+        }
       }
       if (controller.signal.aborted) return;
-      if (found) {
-        prevScrollDistanceRef.current = null;
+      if (found && historyPaging.isCurrent(window)) {
+        historyPaging.cancelAnchor(window);
         setVisibleCount((current) => Math.max(current, (searchHistoryRef.current.entryIds.length + 200) * 2));
-        setPendingSearchScroll(searchTarget);
+        setPendingSearch({ target: searchTarget, window });
       } else {
         onSearchTargetHandled?.(searchTarget);
       }
     };
     void locate();
     return () => controller.abort();
-  }, [searchTarget, loading, sessionBusy, loadOlderPage, onSearchTargetHandled, scrollContainerRef]);
+  }, [searchTarget, loading, sessionBusy, historyPaging, loadOlderPage, onSearchTargetHandled, scrollContainerRef]);
 
   useLayoutEffect(() => {
-    if (!pendingSearchScroll || pendingSearchScroll !== searchTarget) return;
-    const selector = `[data-entry-id="${CSS.escape(pendingSearchScroll.entryId)}"]`;
-    const element = scrollContainerRef.current?.querySelector<HTMLElement>(searchMessage?.role === "user" ? selector : `${selector} [data-search-target]`);
-    if (element) {
-      scrollToMessage(element);
-      element.animate([
-        { backgroundColor: "var(--bg-selected)" },
-        { backgroundColor: "transparent" },
-      ], { duration: 2500 });
+    if (!pendingSearch || pendingSearch.target !== searchTarget) return;
+    if (historyPaging.isCurrent(pendingSearch.window)) {
+      const selector = `[data-entry-id="${CSS.escape(searchTarget.entryId)}"]`;
+      const element = scrollContainerRef.current?.querySelector<HTMLElement>(searchMessage?.role === "user" ? selector : `${selector} [data-search-target]`);
+      if (element) {
+        scrollToMessage(element);
+        element.animate([
+          { backgroundColor: "var(--bg-selected)" },
+          { backgroundColor: "transparent" },
+        ], { duration: 2500 });
+      }
     }
-    setPendingSearchScroll(null);
-    onSearchTargetHandled?.(pendingSearchScroll);
-  }, [pendingSearchScroll, searchTarget, searchMessage, scrollContainerRef, scrollToMessage, onSearchTargetHandled]);
+    setPendingSearch(null);
+    onSearchTargetHandled?.(searchTarget);
+  }, [historyPaging, pendingSearch, searchTarget, searchMessage, scrollContainerRef, scrollToMessage, onSearchTargetHandled]);
 
   // IntersectionObserver on the sentinel div at the top of the message list.
   // When it becomes visible, load the next page of older messages.
   useEffect(() => {
     const container = scrollContainerRef.current;
     if (!sentinel || !container) return;
+    const window = historyPaging.getWindow();
+    let observing = true;
     const observer = new IntersectionObserver(
-      (entries) => onHistorySentinel(entries, {
-        container,
-        loadingOlderRef,
-        prevScrollDistanceRef,
-        requestedCursorRef,
-        hasEarlierMessages,
-        historyCursor,
-        sessionId: () => session?.id ?? sessionIdRef.current,
-        setVisibleCount,
-        loadOlderPage,
-      }),
+      (entries) => {
+        if (!observing) return;
+        onHistorySentinel(entries, {
+          container,
+          paging: historyPaging,
+          window,
+          visibleCount,
+          hasEarlierMessages,
+          historyCursor,
+          sessionId: () => session?.id ?? sessionIdRef.current,
+          setVisibleCount,
+          loadOlderPage: (sid, before) => loadOlderPage(window, sid, before, { container }),
+        });
+      },
       { root: container, threshold: 0 }
     );
     observer.observe(sentinel);
-    return () => observer.disconnect();
-  }, [sentinel, visibleCount, historyCursor, hasEarlierMessages, session, loadOlderPage, sessionIdRef, scrollContainerRef]);
+    return () => { observing = false; observer.disconnect(); };
+    // A replacement read can keep the cursor and leaf but gives us new data and a new owner.
+  }, [sentinel, visibleCount, historyCursor, hasEarlierMessages, session, data, historyPaging, loadOlderPage, sessionIdRef, scrollContainerRef]);
 
   // Keep the rendered window at least as large as what's loaded, so prepended
-  // (older) pages stay visible instead of being sliced off the top.
-  useEffect(() => {
+  // (older) pages stay visible instead of being sliced off the top. A layout
+  // effect: passive, the browser would paint the page standing at the top for a
+  // frame before the restore below pulled it back.
+  useLayoutEffect(() => {
     setVisibleCount((current) => Math.max(current, messages.length));
   }, [messages.length]);
 
-  // After visibleCount increases (more messages prepended), restore the
-  // scroll position so the viewport doesn't jump.
+  // Restore before paint, after this request's prepended messages (or the
+  // local window expansion) actually render.
+  useLayoutEffect(() => {
+    historyPaging.restore(scrollContainerRef.current, visibleCount, messages);
+  }, [historyPaging, messages, visibleCount, scrollContainerRef]);
+
+  // While a page is in flight, follow the reader's own scrolling: re-capture
+  // the distance from the bottom, so the restore above holds what they are
+  // reading now, not the row that was at the top when the sentinel showed. Keyed
+  // on the sentinel (present whenever a restore can be pending), so the listener
+  // attaches once its container has rendered.
   useEffect(() => {
-    if (prevScrollDistanceRef.current == null) return;
     const container = scrollContainerRef.current;
     if (!container) return;
-    container.scrollTop = restoreScrollTop(container.scrollHeight, prevScrollDistanceRef.current);
-    prevScrollDistanceRef.current = null;
-  }, [visibleCount, scrollContainerRef]);
+    const track = () => historyPaging.track(container);
+    container.addEventListener("scroll", track, { passive: true });
+    return () => container.removeEventListener("scroll", track);
+  }, [historyPaging, sentinel, scrollContainerRef, session?.id]);
   // Session stats for the toolbar's usage and Session info.
   // Compare scalar fields to avoid loops from new object identity each render.
   const statsKey = sessionStats

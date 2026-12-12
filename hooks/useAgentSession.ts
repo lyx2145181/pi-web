@@ -842,7 +842,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [applyExtensionDisplays, applyHistoryCursor, applyLiveState, applyLiveUsage, applySessionRead, beginLiveStateRead, closeEvents, maintainEventsConnected, setToolPresetState]);
   loadSessionRef.current = loadSession;
 
-  const loadContext = useCallback(async (sid: string, leafId: string | null, before: string, options?: { tail?: number; signal?: AbortSignal }) => {
+  const loadContext = useCallback(async (sid: string, leafId: string | null, before: string, options?: {
+    tail?: number;
+    signal?: AbortSignal;
+    onPrepend?: (context: SessionData["context"]) => void;
+  }) => {
     const generation = historyWindowRef.current;
     const isCurrent = () => sessionHookMountedRef.current && sessionIdRef.current === sid && !options?.signal?.aborted
       && !navigationWriteRef.current && historyWindowRef.current === generation
@@ -859,6 +863,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const d = await res.json() as { context: SessionData["context"] };
       if (!isCurrent()) return;
+      // Arm the scroll anchor only after the page passes the history guard,
+      // but before scheduling the render that prepends it.
+      options?.onPrepend?.(d.context);
       applyHistoryCursor(d.context);
       const addedEntryIds = d.context.entryIds ?? [];
       setData((prev) => prev?.sessionId === sid ? {
@@ -2704,7 +2711,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   return {
     // State
-    data, loading, error, activeLeafId, messages, activeToolResults, toolClocks, entryIds, messageKeys, liveUserEntryIds, historyCursor, hasEarlierMessages, earlierTurnCount, streamingStore,
+    data, loading, error, activeLeafId, messages, activeToolResults, toolClocks, entryIds, messageKeys, liveUserEntryIds, historyCursor, historyWindowRef, hasEarlierMessages, earlierTurnCount, streamingStore,
     agentRunning, modelNames, modelList, modelError, missingCwd, canForkMissingCwd, modelScopeWarnings, isModelScopeActive, allModelList, modelThinkingLevels, modelThinkingLevelMaps, newSessionModel, toolPreset, thinkingLevel,
     retryInfo, contextUsage, systemPrompt, forkingEntryId,
     isCompacting, compactError, compactResult, currentModel, displayModel, modelSwitching, sessionStats, autoCompactionEnabled,

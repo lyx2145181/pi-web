@@ -84,9 +84,12 @@ export async function GET(req: Request) {
       // Git refused a folder resolveProject() takes for a linked worktree:
       // maybe one removed with its folder still standing (an interrupted
       // removal, or something that recreated it), no place for a new session
-      // just as when the folder is gone (#1875, #1925). Only the repository
-      // can say so: a live worktree fails here too (a timeout, ownership).
-      removedWorktree = project.isWorktree && await isRemovedFrom(project.projectRoot, cwd);
+      // just as when the folder is gone (#1875, #1925). Consult the repository
+      // only if it is independently allowed; grouping is not a grant. Its
+      // listing must answer, since Git also fails for some live worktrees.
+      removedWorktree = project.isWorktree
+        && !(await checkCwdAllowed(project.projectRoot))
+        && await isRemovedFrom(project.projectRoot, cwd);
     }
     return NextResponse.json({
       projectRoot: project.projectRoot,

@@ -73,36 +73,118 @@ export function getPromptAnchorSpacerHeight(
   ));
 }
 
-// Older history, page by page. The cursor of the older page asked for last is
-// kept until the next cursor renders: the page lands, and loadingOlderRef
-// clears, a moment before that render, and an observer report in between still
-// holds this cursor.
+type ScrollContainer = { scrollHeight: number; scrollTop: number };
+type RestoreAfter = { firstMessage: object } | { visibleCount: number };
+type ScrollAnchor = {
+  window: number;
+  container: ScrollContainer;
+  distance: number;
+  after: RestoreAfter | null;
+};
 
-/** Loads the older page before `before`, noting it as the page asked for last. */
-export async function loadOlderHistoryPage<T>(
-  requestedCursorRef: { current: string | null },
-  before: string,
-  load: () => Promise<T>,
-): Promise<T> {
-  requestedCursorRef.current = before;
-  const context = await load();
-  // Nothing landed, so the same page may be asked for again.
-  if (!context && requestedCursorRef.current === before) requestedCursorRef.current = null;
-  return context;
-}
+/** Cursor, in-flight lock and scroll anchor all belong to the hook's history window. */
+export class ChatHistoryPaging {
+  private loading: { window: number } | null = null;
+  private requested: { window: number; before: string } | null = null;
+  private anchor: ScrollAnchor | null = null;
 
-/** A new cursor rendered: forget the page asked for unless it is that one. */
-export function forgetRequestedCursor(requestedCursorRef: { current: string | null }, historyCursor: string | null | undefined): void {
-  // A reloaded history can come back to a cursor asked for before.
-  if (historyCursor !== requestedCursorRef.current) requestedCursorRef.current = null;
+  readonly getWindow: () => number;
+
+  constructor(getWindow: () => number) {
+    this.getWindow = getWindow;
+  }
+
+  isCurrent(window: number): boolean {
+    return window === this.getWindow();
+  }
+
+  isLoading(window: number): boolean {
+    return this.loading?.window === window;
+  }
+
+  begin(window: number): (() => void) | undefined {
+    if (!this.isCurrent(window) || this.isLoading(window)) return;
+    const loading = this.loading = { window };
+    return () => { if (this.loading === loading) this.loading = null; };
+  }
+
+  alreadyRequested(window: number, before: string): boolean {
+    return this.requested?.window === window && this.requested.before === before;
+  }
+
+  syncCursor(window: number, cursor: string | null | undefined): void {
+    // Keep the requested cursor until the next cursor renders, even if the request settled.
+    if (this.requested?.window === window && this.requested.before !== cursor) this.requested = null;
+  }
+
+  async loadPage<T>(
+    window: number,
+    before: string,
+    load: (onPrepend: (firstMessage: object) => void) => Promise<T>,
+    container?: ScrollContainer | null,
+  ): Promise<T | undefined> {
+    if (!this.isCurrent(window)) return;
+    const request = this.requested = { window, before };
+    const anchor = container ? this.capture(window, container, null) : null;
+    let context: T | undefined;
+    try {
+      context = await load((firstMessage) => {
+        // The hook calls this only for an accepted, nonempty prepend, before scheduling its render.
+        if (anchor && this.anchor === anchor && this.requested === request && this.isCurrent(window)) {
+          anchor.after = { firstMessage };
+        }
+      });
+      return context;
+    } finally {
+      // Nothing landed: permit a retry, but do not clear a newer request for the same cursor.
+      if (!context && this.requested === request) this.requested = null;
+      if (anchor && this.anchor === anchor && (!context || !anchor.after || !this.isCurrent(window))) this.anchor = null;
+    }
+  }
+
+  widen(window: number, container: ScrollContainer, visibleCount: number): void {
+    this.capture(window, container, { visibleCount });
+  }
+
+  private capture(window: number, container: ScrollContainer, after: RestoreAfter | null): ScrollAnchor {
+    return this.anchor = { window, container, after, distance: captureScrollDistance(container.scrollHeight, container.scrollTop) };
+  }
+
+  cancelAnchor(window: number): void {
+    if (this.anchor?.window === window) this.anchor = null;
+  }
+
+  track(container: ScrollContainer): void {
+    const anchor = this.anchor;
+    if (anchor?.container === container && this.isCurrent(anchor.window) && !anchor.after) {
+      anchor.distance = captureScrollDistance(container.scrollHeight, container.scrollTop);
+    }
+  }
+
+  restore(container: ScrollContainer | null, visibleCount: number, messages: readonly object[]): void {
+    const anchor = this.anchor;
+    if (!anchor) return;
+    if (anchor.container !== container || !this.isCurrent(anchor.window)) {
+      this.anchor = null;
+      return;
+    }
+    const after = anchor.after;
+    if (!after) return;
+    // Match the exact applied prepend, not an unrelated change in row count.
+    if ("firstMessage" in after) {
+      if (messages[0] !== after.firstMessage || visibleCount < messages.length) return;
+    } else if (visibleCount < after.visibleCount) return;
+    this.anchor = null;
+    container.scrollTop = restoreScrollTop(container.scrollHeight, anchor.distance);
+  }
 }
 
 /** What the sentinel at the top of the message list acts on when it comes into view. */
 export interface HistorySentinelState {
-  container: { scrollHeight: number; scrollTop: number };
-  loadingOlderRef: { current: boolean };
-  prevScrollDistanceRef: { current: number | null };
-  requestedCursorRef: { current: string | null };
+  container: ScrollContainer;
+  paging: ChatHistoryPaging;
+  window: number;
+  visibleCount: number;
   hasEarlierMessages: boolean;
   historyCursor: string | null | undefined;
   /** Read when the sentinel shows. */
@@ -113,29 +195,20 @@ export interface HistorySentinelState {
 
 /** The sentinel's IntersectionObserver report: widen the window, or load the next page of older messages. */
 export function onHistorySentinel(entries: readonly { isIntersecting: boolean }[], state: HistorySentinelState): void {
-  const { container, loadingOlderRef, prevScrollDistanceRef } = state;
-  if (!entries[0]?.isIntersecting) return;
-  // Skip while a page is already loading.
-  if (loadingOlderRef.current) return;
+  const { container, paging, window } = state;
+  if (!entries[0]?.isIntersecting || !paging.isCurrent(window) || paging.isLoading(window)) return;
   if (!state.hasEarlierMessages) {
-    // Everything is loaded, yet the sentinel shows: the messages render as
-    // more rows than the window holds (an answer and its thinking are
-    // two), so widen the window. The observer is renewed with it, in case
-    // the sentinel stays in view.
-    prevScrollDistanceRef.current = captureScrollDistance(container.scrollHeight, container.scrollTop);
-    state.setVisibleCount((current) => getNextVisibleCount(current));
+    // Loaded messages can render as multiple rows. Widen the window, then
+    // renew the observer in case the sentinel stays in view.
+    paging.widen(window, container, getNextVisibleCount(state.visibleCount));
+    state.setVisibleCount(getNextVisibleCount);
     return;
   }
-  // Fetch the previous page from the server and prepend it (loadContext
-  // handles prepend + scroll anchoring).
   const oldestId = state.historyCursor;
-  // Its page already landed; the next cursor has not rendered yet.
-  if (!oldestId || oldestId === state.requestedCursorRef.current) return;
+  if (!oldestId || paging.alreadyRequested(window, oldestId)) return;
   const sid = state.sessionId();
   if (!sid) return;
-  loadingOlderRef.current = true;
-  prevScrollDistanceRef.current = captureScrollDistance(container.scrollHeight, container.scrollTop);
-  void state.loadOlderPage(sid, oldestId).finally(() => {
-    loadingOlderRef.current = false;
-  });
+  const end = paging.begin(window);
+  if (!end) return;
+  void state.loadOlderPage(sid, oldestId).finally(end);
 }
