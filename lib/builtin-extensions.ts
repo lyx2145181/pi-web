@@ -13,7 +13,8 @@ import {
   type LoadedMcpConfig,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { McpHost, type McpHostOptions } from "./mcp-host";
+import { McpHost, MCP_HOST_EXTENSION_PATH, type McpHostOptions } from "./mcp-host";
+import { mcpConfigKey } from "./mcp-config-key";
 import { CODEMODE_EXTENSION_PATH } from "./mcp-command";
 import { createPiWebMcpTransportFactory } from "./mcp-transport";
 import { loadPiSdkInternals, type PiSdkInternals, type PiSdkInternalsResult } from "./pi-sdk-internals";
@@ -448,6 +449,17 @@ export async function createPiWebBuiltinExtensions(
         ...(cap ? { selection: { cwd: cap.cwd, servers: structuredClone(cap.mcpServers) } } : {}),
       })
     : undefined;
+  // SDK 1.10's pending namespace has no tool definitions yet. Accept only
+  // entries issued by our MCP builtin for a still-current scoped host registration.
+  // The SDK rechecks the registered, policy-filtered tools after the wait.
+  type Namespace = Parameters<ExtensionAPI["registerPendingNamespace"]>[0];
+  const pendingOwners = new WeakMap<Namespace, { name: string; key: string }>();
+  const pendingOwner = (pi: ExtensionAPI, namespace: Namespace) => {
+    const name = namespace.aliases?.[0];
+    if (!name || namespace.name !== `mcp__${name.replaceAll("-", "_")}`) return undefined;
+    const registration = pi.getMcpServers().find((server) => server.name === name && server.extensionPath === MCP_HOST_EXTENSION_PATH);
+    return registration && { name, key: mcpConfigKey(registration.config) };
+  };
   const extensions = [
     builtin("codemode", sandbox.available ? createCodemodeExtension(cap ? { models: false } : undefined) : unavailableExtension),
     builtin("tool-search", createToolSearchExtension()),
@@ -460,9 +472,22 @@ export async function createPiWebBuiltinExtensions(
           // SDK consumes this roster synchronously when rebuilding its server/resource
           // catalog, before awaiting close/connect. A preceding extension handler may
           // delay that read after the registry changes; aggregates stay blocked then.
-          const api: ExtensionAPI = observeRegistry ? { ...pi, getMcpServers: () => {
-            const servers = pi.getMcpServers(); observeRegistry(servers); return servers;
-          } } : pi;
+          const api: ExtensionAPI = observeRegistry ? {
+            ...pi,
+            getMcpServers: () => {
+              const servers = pi.getMcpServers(); observeRegistry(servers); return servers;
+            },
+            registerPendingNamespace: (namespace, ready) => {
+              const owner = pendingOwner(pi, namespace);
+              if (owner) {
+                pendingOwners.set(namespace, owner);
+                pi.registerPendingNamespace(namespace, ready);
+              } else {
+                // The SDK expects the registry to handle settlement for this promise.
+                void ready.catch(() => {});
+              }
+            },
+          } : pi;
           return createMcpExtension({
             loadConfig: createMcpExtensionConfigLoader(mcp.internals, options.agentDir),
             createTransport,
@@ -493,6 +518,12 @@ export async function createPiWebBuiltinExtensions(
         const allowed = () => cap.allowedTools?.(pi.getAllTools());
         const api: ExtensionAPI = cap.allowedTools ? {
           ...pi,
+          ...(name === "codemode" ? { getPendingNamespaces: () => pi.getPendingNamespaces().filter(({ namespace }) => {
+            const owner = pendingOwners.get(namespace);
+            if (!owner) return false;
+            const current = pendingOwner(pi, namespace);
+            return current?.name === owner.name && current.key === owner.key;
+          }) } : {}),
           getAllTools: () => { const names = allowed(); return pi.getAllTools().filter((tool) => names?.has(tool.name)); },
           registerTool: (definition) => pi.registerTool({
             ...definition,
@@ -501,11 +532,13 @@ export async function createPiWebBuiltinExtensions(
               return definition.prepareLoadout!({ ...loadout, declared: loadout.declared.filter((tool) => names?.has(tool.name)), callable: loadout.callable.filter((tool) => names?.has(tool.name)) });
             } } : {}),
             execute: (id, params, signal, update, ctx) => {
-              const names = allowed();
-              // ExtensionToolContext has prototype methods (executeTool) and getters.
-              // Preserve them; only narrow the public discovery view for this builtin.
+              // Preserve prototype methods/getters. Filter the live tool list on
+              // each read: SDK 1.10 reads it again after a namespace finishes connecting.
               const context = new Proxy({} as typeof ctx, { get(_target, property) {
-                if (property === "tools") return ctx.tools.filter((tool) => names?.has(tool.name));
+                if (property === "tools") {
+                  const names = allowed();
+                  return ctx.tools.filter((tool) => names?.has(tool.name));
+                }
                 const value = Reflect.get(ctx, property, ctx);
                 return typeof value === "function" ? value.bind(ctx) : value;
               } });

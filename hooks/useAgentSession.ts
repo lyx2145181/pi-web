@@ -108,12 +108,12 @@ type AgentStateResponse = {
   extensionWidgets?: ExtensionWidgetItem[];
   extensionFooter?: string[] | null;
   extensionHeader?: string[] | null;
-  queuedMessages?: { steering?: string[]; followUp?: string[] } | null;
+  queuedMessages?: Partial<QueuedMessages> | null;
 };
 
 export interface QueuedMessages {
-  steering: string[];
-  followUp: string[];
+  steering: readonly string[];
+  followUp: readonly string[];
 }
 
 /** The messages without that one (by identity, its last occurrence); the same array when it is absent. */
@@ -128,7 +128,7 @@ function countUserMessages(messages: readonly AgentMessage[], key: string): numb
   ), 0);
 }
 
-function normalizeQueuedMessages(q?: { steering?: string[]; followUp?: string[] } | null): QueuedMessages {
+function normalizeQueuedMessages(q?: Partial<QueuedMessages> | null): QueuedMessages {
   return { steering: q?.steering ?? [], followUp: q?.followUp ?? [] };
 }
 
@@ -436,6 +436,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // The context the newest session read found, and the order its request
   // started in: only a read started after the run settled can settle it.
   const sessionReadSeqRef = useRef(0);
+  // A run boundary invalidates older transcript reads without changing the branch window.
+  const readsBeforeRunEndRef = useRef(0);
+  const runStateGenerationRef = useRef(0);
+  const sdkRunStartRef = useRef(0);
+  const recoveringRunRef = useRef<number | null>(null);
+  const queueAppliedSeqRef = useRef(0);
   const lastReadContextRef = useRef<{ sid: string; seq: number; messages: AgentMessage[]; entryIds: string[] } | null>(null);
   const markPromptLanded = useCallback(() => {
     landedPromptRunIdRef.current = promptRunIdRef.current;
@@ -473,7 +479,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const missingCwd = promptMissingCwd ?? modelsMissingCwd;
   // Keep all flights until they settle: a fresh read can overlap an older one,
   // and an idle-message tail must wait for every read that may still publish.
-  const loadFlightsRef = useRef(new Map<number, { sid: string; force: boolean; includeState: boolean; promise: Promise<SessionLoad> }>());
+  const loadFlightsRef = useRef(new Map<number, {
+    sid: string; force: boolean; includeState: boolean; sameRun: () => boolean; promise: Promise<SessionLoad>;
+  }>());
   // Latest settled view state, readable from the unmount cleanup without
   // re-subscribing it. Assigned every render like sessionPropIdRef below.
   const dataRef = useRef<SessionData | null>(null);
@@ -692,24 +700,48 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setEarlierTurnCount(turnsBefore);
   }, []);
 
+  const applyQueue = useCallback((seq: number, queue: Parameters<typeof normalizeQueuedMessages>[0]) => {
+    if (seq <= queueAppliedSeqRef.current) return;
+    queueAppliedSeqRef.current = seq;
+    setQueuedMessages(normalizeQueuedMessages(queue));
+  }, []);
+
+  const invalidateRunReads = useCallback(() => {
+    readsBeforeRunEndRef.current = sessionReadSeqRef.current;
+    ++runStateGenerationRef.current;
+  }, []);
+
   const loadSession = useCallback(async (sid: string, showLoading = false, includeState = false, options?: { force?: boolean; fresh?: boolean }) => {
     // Reads issued during a branch write must start after the SDK commits it.
     while (navigationWriteRef.current) await navigationWriteRef.current;
-    if (!sessionHookMountedRef.current || sessionIdRef.current !== sid) return { status: "stale" } as const;
+    if (!sessionHookMountedRef.current || sessionIdRef.current !== sid || endedSessionRef.current === sid) return { status: "stale" } as const;
     // Ordinary reads share the newest compatible request unless explicitly fresh.
     if (!options?.force && !options?.fresh) {
       const inflight = Array.from(loadFlightsRef.current.entries()).findLast(([seq, read]) => (
-        seq > historyReadFloorRef.current && read.sid === sid && !read.force && (!includeState || read.includeState)
+        seq > Math.max(historyReadFloorRef.current, readsBeforeRunEndRef.current)
+        && read.sid === sid && read.sameRun() && !read.force && (!includeState || read.includeState)
       ));
       if (inflight) return inflight[1].promise;
     }
     const readSeq = ++sessionReadSeqRef.current;
+    const runId = promptRunIdRef.current;
+    const sdkRunStart = sdkRunStartRef.current;
+    const sameRun = () => promptRunIdRef.current === runId && sdkRunStartRef.current === sdkRunStart;
     const flight = (async (): Promise<SessionLoad> => {
       let messagesLoaded = false;
-      const isCurrentSession = () => sessionHookMountedRef.current && sessionIdRef.current === sid;
+      const isCurrentSession = () => sessionHookMountedRef.current && sessionIdRef.current === sid && endedSessionRef.current !== sid;
       const isValidRead = () => isCurrentSession() && readSeq > historyReadFloorRef.current;
-      const canPublishHistory = () => isValidRead() && readSeq > historyAppliedReadRef.current;
+      const predatesRunEnd = () => readSeq <= readsBeforeRunEndRef.current;
+      const canPublishHistory = () => isValidRead() && !predatesRunEnd() && sameRun() && readSeq > historyAppliedReadRef.current;
+      // The end event has started its own summary. Only callers that still need
+      // a loading or state result retry; a superseded branch read never retries.
+      const recoverOvertakenRead = (): Promise<SessionLoad> | SessionLoad => (
+        isValidRead() && promptRunIdRef.current === runId && (showLoading || includeState)
+      )
+        ? loadSessionRef.current(sid, showLoading && !messagesLoaded, includeState)
+        : { status: "stale" };
       const liveSeq = beginLiveStateRead();
+      const generation = runStateGenerationRef.current;
       // pi writes a `!` result held during a run before the run settles: a read
       // started once the run is over has it, and the card that showed it goes.
       const afterRun = !agentRunningRef.current;
@@ -717,6 +749,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (showLoading) setLoading(true);
         const res = await fetch(sessionViewReadUrl(sid, options?.force));
         if (!isValidRead()) return { status: "stale" };
+        if (predatesRunEnd()) return await recoverOvertakenRead();
         if (res.status === 404) {
           if (!canPublishHistory()) return { status: "stale" };
           historyAppliedReadRef.current = readSeq;
@@ -740,6 +773,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const d = await res.json() as SessionData;
         if (!isValidRead()) return { status: "stale" };
+        if (predatesRunEnd() || !sameRun()) return await recoverOvertakenRead();
         if (!canPublishHistory() && lastReadContextRef.current?.seq !== historyAppliedReadRef.current) {
           // A newer 404 beat this response; it cannot confirm a navigation.
           return { status: "stale" };
@@ -805,12 +839,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (!includeState) return { status: "loaded", agentState: null };
 
         try {
-          const runId = promptRunIdRef.current;
           const usageRequestId = ++contextUsageRequestIdRef.current;
+          const queueSeq = beginLiveStateRead();
           const stateRes = await fetch(`/api/sessions/${encodeURIComponent(sid)}/state`);
           if (!stateRes.ok) throw new Error(`HTTP ${stateRes.status}`);
           const agentState = await stateRes.json() as LoadedAgentState;
           if (!isValidRead()) return { status: "stale" };
+          if (predatesRunEnd()) return await recoverOvertakenRead();
+          if (generation !== runStateGenerationRef.current || runId !== promptRunIdRef.current) {
+            return { status: "loaded", agentState: null };
+          }
 
           const liveState = agentState.state;
           applyLiveState(liveSeq, liveState);
@@ -818,17 +856,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             applyLiveUsage(liveState, sid, runId, usageRequestId);
             if (liveState.systemPrompt !== undefined) setSystemPrompt(liveState.systemPrompt ?? null);
             applyExtensionDisplays(liveState);
-            if (liveState.queuedMessages !== undefined) setQueuedMessages(normalizeQueuedMessages(liveState.queuedMessages));
+            if (liveState.queuedMessages !== undefined) applyQueue(queueSeq, liveState.queuedMessages);
             if (liveState.autoCompactionEnabled !== undefined) setAutoCompactionEnabled(liveState.autoCompactionEnabled ?? true);
           } else if (!agentState.running) {
-            setQueuedMessages({ steering: [], followUp: [] });
+            applyQueue(queueSeq, undefined);
           }
           return { status: "loaded", agentState };
         } catch (e) {
+          if (predatesRunEnd()) return await recoverOvertakenRead();
           console.error("Failed to load agent state:", e);
           return { status: "loaded", agentState: null };
         }
       } catch (e) {
+        if (predatesRunEnd()) return await recoverOvertakenRead();
         if (!canPublishHistory()) return { status: "stale" };
         setError(String(e));
         return { status: "error" };
@@ -836,10 +876,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (showLoading && !messagesLoaded && isCurrentSession()) setLoading(false);
       }
     })();
-    loadFlightsRef.current.set(readSeq, { sid, force: Boolean(options?.force), includeState, promise: flight });
+    loadFlightsRef.current.set(readSeq, { sid, force: Boolean(options?.force), includeState, sameRun, promise: flight });
     flight.finally(() => loadFlightsRef.current.delete(readSeq));
     return flight;
-  }, [applyExtensionDisplays, applyHistoryCursor, applyLiveState, applyLiveUsage, applySessionRead, beginLiveStateRead, closeEvents, maintainEventsConnected, setToolPresetState]);
+  }, [applyExtensionDisplays, applyHistoryCursor, applyLiveState, applyLiveUsage, applyQueue, applySessionRead, beginLiveStateRead, closeEvents, maintainEventsConnected, setToolPresetState]);
   loadSessionRef.current = loadSession;
 
   const loadContext = useCallback(async (sid: string, leafId: string | null, before: string, options?: {
@@ -1223,12 +1263,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const finishPromptWithoutStream = useCallback(async (sid: string | null = sessionIdRef.current, runId = promptRunIdRef.current) => {
     // Bail out before loadSession too: a stale finish for a previous run
     // must not overwrite the messages of the run currently streaming.
-    if (promptRunIdRef.current !== runId) return;
-    const readSeqBefore = sessionReadSeqRef.current;
+    if (!sessionHookMountedRef.current || sessionIdRef.current !== sid
+      || promptRunIdRef.current !== runId || !agentRunningRef.current
+      || recoveringRunRef.current === runStateGenerationRef.current) return;
+    invalidateRunReads();
+    const generation = runStateGenerationRef.current;
+    recoveringRunRef.current = generation;
+    const readSeqBefore = readsBeforeRunEndRef.current;
     try {
       if (sid) await loadSession(sid);
     } finally {
-      if (promptRunIdRef.current !== runId) return;
+      if (recoveringRunRef.current === generation) recoveringRunRef.current = null;
+      if (!sessionHookMountedRef.current || sessionIdRef.current !== sid
+        || runStateGenerationRef.current !== generation || promptRunIdRef.current !== runId) return;
       // The server is idle: an unconfirmed send of this run either is in the
       // read just made or never arrived.
       if (sid) settleUnconfirmedSend(sid, runId, readSeqBefore);
@@ -1245,7 +1292,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       if (sid) scheduleEventStreamClose(sid);
     }
-  }, [loadSession, notifyPromptStage, onAgentEnd, scheduleEventStreamClose, settleUiStage, settleUnconfirmedSend]);
+  }, [invalidateRunReads, loadSession, notifyPromptStage, onAgentEnd, scheduleEventStreamClose, settleUiStage, settleUnconfirmedSend]);
 
   const waitForPromptSettlement = useCallback(async (sid: string, runId?: number) => {
     await delay(PROMPT_SETTLE_INITIAL_DELAY_MS);
@@ -1255,14 +1302,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       && (runId === undefined || promptRunIdRef.current === runId);
     while (isCurrent() && agentRunningRef.current && Date.now() - startedAt < PROMPT_SETTLE_MAX_MS) {
       try {
+        const generation = runStateGenerationRef.current;
         const liveSeq = beginLiveStateRead();
         const res = await fetch(agentStatusUrl(sid));
         if (res.ok) {
           const data = await res.json() as { running?: boolean; state?: AgentStateResponse };
-          if (!isCurrent()) return;
+          if (!isCurrent() || !agentRunningRef.current) return;
           const state = data.state;
-          applyLiveState(liveSeq, state);
-          if (!data.running || !state || (!state.isStreaming && !state.isPromptRunning)) {
+          if (generation === runStateGenerationRef.current) applyLiveState(liveSeq, state);
+          if (generation === runStateGenerationRef.current
+            && (!data.running || !state || (!state.isStreaming && !state.isPromptRunning && !state.isCompacting))) {
             await finishPromptWithoutStream(sid, runId);
             return;
           }
@@ -1312,6 +1361,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const reconcileAgentState = useCallback(async (sid: string) => {
     if (!agentRunningRef.current || sessionIdRef.current !== sid) return;
     const runId = promptRunIdRef.current;
+    const generation = runStateGenerationRef.current;
+    const sdkRunStart = sdkRunStartRef.current;
+    const isCurrent = () => sessionHookMountedRef.current && sessionIdRef.current === sid
+      && promptRunIdRef.current === runId && runStateGenerationRef.current === generation;
     const usageRequestId = ++contextUsageRequestIdRef.current;
     const liveSeq = beginLiveStateRead();
     try {
@@ -1321,7 +1374,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // A slow response can straddle a run boundary (previous run finished
       // and the user already started the next one while this request was in
       // flight) — everything in it is stale, drop it.
-      if (sessionIdRef.current !== sid || promptRunIdRef.current !== runId) return;
+      if (!isCurrent()) return;
       const state = data.state;
       applyLiveUsage(state, sid, runId, usageRequestId);
       applyLiveState(liveSeq, state);
@@ -1330,7 +1383,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // (wrapper destroyed) means nothing is compacting.
       setIsCompacting(state?.isCompacting ?? false);
       setAutoCompactionEnabled(state?.autoCompactionEnabled ?? true);
-      setQueuedMessages(normalizeQueuedMessages(state?.queuedMessages));
+      applyQueue(liveSeq, state?.queuedMessages);
       const busy = data.running && state
         && (state.isStreaming || state.isPromptRunning || state.isCompacting);
       if (busy) {
@@ -1345,7 +1398,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         fetch(`/api/agent/${encodeURIComponent(sid)}`)
           .then((r) => r.ok ? r.json() : null)
           .then((d: { state?: AgentStateResponse } | null) => {
-            if (!d || !sessionHookMountedRef.current || sessionIdRef.current !== sid) return;
+            if (!d || !sessionHookMountedRef.current || sessionIdRef.current !== sid
+              || promptRunIdRef.current !== runId || sdkRunStartRef.current !== sdkRunStart) return;
             if (d.state?.systemPrompt !== undefined) setSystemPrompt(d.state.systemPrompt ?? null);
           })
           .catch(() => {});
@@ -1354,7 +1408,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     } catch {
       // Network still down — the next poll / visibility / online tick retries.
     }
-  }, [applyExtensionDisplays, applyLiveState, applyLiveUsage, beginLiveStateRead, finishPromptWithoutStream]);
+  }, [applyExtensionDisplays, applyLiveState, applyLiveUsage, applyQueue, beginLiveStateRead, finishPromptWithoutStream]);
 
   // Recovery net for missed SSE events: while the agent is running, verify
   // against the server periodically and whenever the tab returns to the
@@ -1446,7 +1500,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const idleMessageReadsRef = useRef<((sid: string) => void) | null>(null);
   idleMessageReadsRef.current ??= createIdleMessageReads({
     pendingReads: (sid) => Array.from(loadFlightsRef.current.entries())
-      .filter(([seq, read]) => seq > historyReadFloorRef.current && read.sid === sid)
+      .filter(([seq, read]) => seq > Math.max(historyReadFloorRef.current, readsBeforeRunEndRef.current) && read.sid === sid && read.sameRun())
       .map(([, read]) => read.promise),
     read: (sid) => readIdleMessagesRef.current(sid),
     wanted: idleMessageReadWanted,
@@ -1489,6 +1543,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         break;
       }
       case "agent_start":
+        ++sdkRunStartRef.current;
+        ++runStateGenerationRef.current;
         markPromptLanded();
         cancelEventStreamGrace();
         sdkAgentActiveRef.current = true;
@@ -1511,6 +1567,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         dispatch({ type: "end" });
         if (sessionIdRef.current) {
           const sid = sessionIdRef.current;
+          invalidateRunReads();
+          const sdkRunStart = sdkRunStartRef.current;
           const runId = promptRunIdRef.current;
           const usageRequestId = ++contextUsageRequestIdRef.current;
           loadSession(sid);
@@ -1518,14 +1576,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           fetch(`/api/agent/${encodeURIComponent(sid)}`)
             .then((r) => r.ok ? r.json() : null)
             .then((d: { state?: AgentStateResponse } | null) => {
-              if (!d || !sessionHookMountedRef.current || sessionIdRef.current !== sid || promptRunIdRef.current !== runId) return;
+              if (!d || !sessionHookMountedRef.current || sessionIdRef.current !== sid
+                || promptRunIdRef.current !== runId || sdkRunStartRef.current !== sdkRunStart) return;
               applyLiveState(liveSeq, d.state);
               applyLiveUsage(d.state, sid, runId, usageRequestId);
               if (d.state?.systemPrompt !== undefined) setSystemPrompt(d.state.systemPrompt ?? null);
               applyExtensionDisplays(d.state);
               // Aborted turns can leave messages queued in pi (delivered with the
               // next turn); dead wrapper (no state) means the queue is gone.
-              setQueuedMessages(normalizeQueuedMessages(d.state?.queuedMessages));
+              applyQueue(liveSeq, d.state?.queuedMessages);
             })
             .catch(() => {});
         }
@@ -1536,10 +1595,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (!agentWasActive || rpcPromptPendingRef.current) break;
 
         const sid = sessionIdRef.current;
+        invalidateRunReads();
+        if (sid) void loadSession(sid);
         const wasRunning = settleUiStage();
         setIsCompacting(false);
         if (sid) {
-          void loadSession(sid);
           scheduleEventStreamClose(sid);
         }
         if (wasRunning) {
@@ -1558,6 +1618,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           if (!promptWasPending && !firstNotification) break;
 
           const sid = sessionIdRef.current;
+          if (!sdkAgentActiveRef.current && agentRunningRef.current) invalidateRunReads();
           if (sid) void loadSession(sid);
           // An extension-injected agent may already have started before the
           // command's prompt_done. Keep that active stage visible and let its
@@ -1752,10 +1813,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       case "queue_update":
         markPromptLanded();
-        setQueuedMessages({
-          steering: [...event.steering],
-          followUp: [...event.followUp],
-        });
+        applyQueue(beginLiveStateRead(), event);
         break;
       case "auto_retry_start":
         setRetryInfo({ attempt: event.attempt, maxAttempts: event.maxAttempts, errorMessage: event.errorMessage });
@@ -1817,7 +1875,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         removeExtensionDialog(event.id);
         break;
     }
-  }, [addNotice, applyExtensionDisplays, applyLiveState, applyLiveUsage, beginLiveStateRead, cancelEventStreamGrace, closeEvents, dispatch, extensionUiConnected, handleExtensionUiRequest, loadSession, markPromptLanded, notifyPromptStage, onAgentEnd, onSessionEnded, onToolEnd, opts.chatInputRef, onStreamOutput, refreshContextUsage, removeExtensionDialog, scheduleEventStreamClose, settleUiStage]);
+  }, [addNotice, applyExtensionDisplays, applyLiveState, applyLiveUsage, applyQueue, beginLiveStateRead, cancelEventStreamGrace, closeEvents, dispatch, extensionUiConnected, handleExtensionUiRequest, invalidateRunReads, loadSession, markPromptLanded, notifyPromptStage, onAgentEnd, onSessionEnded, onToolEnd, opts.chatInputRef, onStreamOutput, refreshContextUsage, removeExtensionDialog, scheduleEventStreamClose, settleUiStage]);
   handleAgentEventRef.current = handleAgentEvent;
 
   const handleSend = useCallback(async (message: string, images?: AttachedImage[]) => {
@@ -2078,12 +2136,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // with the prompts parked behind a compaction (and their images), as Recall does.
       const recalled = await sendAgentCommand<RecalledPrompts | null>(sid, { type: "abort" });
       // The server's queue_update only reaches us while SSE is connected; clear locally too.
-      if (recalled) setQueuedMessages({ steering: [], followUp: [] });
+      if (recalled) applyQueue(beginLiveStateRead(), undefined);
       restoreRecalledPrompts(recalled);
     } catch (e) {
       console.error("Failed to abort:", e);
     }
-  }, [restoreRecalledPrompts]);
+  }, [applyQueue, beginLiveStateRead, restoreRecalledPrompts]);
 
   /** `draft` is what the new session's composer starts with: the forked message, as pi's /fork leaves it in the editor. */
   const handleFork = useCallback(async (entryId: string, draft?: ChatDraft) => {
@@ -2477,13 +2535,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const result = await sendAgentCommand<RecalledPrompts>(sid, { type: "clear_queue" });
       // clearQueue also emits an empty queue_update, but that only reaches us
       // while SSE is connected — clear locally so idle recalls update the UI.
-      setQueuedMessages({ steering: [], followUp: [] });
+      applyQueue(beginLiveStateRead(), undefined);
       restoreRecalledPrompts(result);
     } catch (e) {
       console.error("Failed to recall queued messages:", e);
       addNotice({ type: "error", message: "Failed to recall queued messages" });
     }
-  }, [addNotice, restoreRecalledPrompts]);
+  }, [addNotice, applyQueue, beginLiveStateRead, restoreRecalledPrompts]);
 
   const handleToolPresetChange = useCallback(async (preset: ToolPreset) => {
     const toolNames = getToolNamesForPreset(preset);
@@ -2548,7 +2606,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         setAgentPhase((prev) => runStatePhase(prev, agentState.state?.isStreaming === true));
         dispatch({ type: "resume" });
         if (!agentState.state.isStreaming && agentState.state.isPromptRunning) {
-          void waitForPromptSettlement(sid);
+          void waitForPromptSettlement(sid, promptRunIdRef.current);
         }
       }
       if (agentState.state?.isBashRunning) {
@@ -2557,20 +2615,24 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         void waitForBashSettlement(sid);
       }
     }
-    if (agentState?.state) {
-      if (agentState.state.isCompacting !== undefined) setIsCompacting(agentState.state.isCompacting);
-      if (agentState.state.systemPrompt !== undefined) setSystemPrompt(agentState.state.systemPrompt ?? null);
-      applyExtensionDisplays(agentState.state);
-      if (agentState.state.queuedMessages !== undefined) setQueuedMessages(normalizeQueuedMessages(agentState.state.queuedMessages));
-    }
-  }, [applyExtensionDisplays, dispatch, loadTools, waitForBashSettlement, waitForPromptSettlement]);
+    if (agentState) setIsCompacting(agentState.state?.isCompacting ?? false);
+  }, [dispatch, loadTools, waitForBashSettlement, waitForPromptSettlement]);
 
-  // A released stream opened again (useSessionEventStream): read what it missed,
-  // shown as the mount shows it.
+  // A released stream opened again, or a dropped one reconnected
+  // (useSessionEventStream): read what it missed, shown as the mount shows it.
   readAfterReattachRef.current = (sid: string) => {
-    void loadSession(sid, false, true).then((load) => {
-      if (!sessionHookMountedRef.current || sessionIdRef.current !== sid) return;
-      applyLoadedAgentState(sid, load.status === "loaded" ? load.agentState : null);
+    // A status poll issued before reconnect could describe a different SDK run.
+    ++runStateGenerationRef.current;
+    const runId = promptRunIdRef.current;
+    void loadSession(sid, false, true, { fresh: true }).then((load) => {
+      if (!sessionHookMountedRef.current || sessionIdRef.current !== sid
+        || endedSessionRef.current === sid || promptRunIdRef.current !== runId) return;
+      const agentState = load.status === "loaded" ? load.agentState : null;
+      applyLoadedAgentState(sid, agentState);
+      // A run that settled while the stream was down sent its end to nobody:
+      // confirm with a fresh status read, then settle it as a missed end would.
+      const live = agentState?.running && (agentState.state?.isStreaming || agentState.state?.isPromptRunning);
+      if (agentState && !live && agentRunningRef.current) void waitForPromptSettlement(sid, runId);
     });
   };
 

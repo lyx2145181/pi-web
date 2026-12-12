@@ -43,6 +43,7 @@ import {
   sideExecutableToolNames,
 } from "./side-session";
 import { createSideChatToolPolicyExtension } from "./side-tool-policy";
+import { SIDE_BOUNDARY_MESSAGE_TYPE } from "./session-family";
 import { createSubagentController, getLiveSubagentStatus } from "./subagent-runtime";
 import { isBuiltInSubagentsEnabled } from "./subagent-settings";
 import { resolveShellTools } from "./powershell-settings";
@@ -755,8 +756,13 @@ export async function startRpcSession(
   const isSideChat = hasSideMetadata(sessionEntries);
   if (isSideChat && !readSideRelation(sessionEntries)) throw new Error("Invalid side chat metadata");
   const sideChatTools = isSideChat && !chatOnly;
+  // Use the original inherited tip even if the side chat navigated behind it.
+  // Older transcripts without a boundary still restore from their branch.
+  const sideBoundary = sideChatTools
+    ? sessionEntries.find((entry) => entry.type === "custom_message" && entry.customType === SIDE_BOUNDARY_MESSAGE_TYPE)
+    : undefined;
   const sideSystemMessages = sideChatTools
-    ? sessionManager.getBranch().flatMap((entry) => (
+    ? sessionManager.getBranch(sideBoundary?.id).flatMap((entry) => (
         entry.type === "message" && entry.message.role === "system" ? [entry.message] : []
       ))
     : [];
@@ -810,7 +816,8 @@ export async function startRpcSession(
     const exactSystemPromptRef: { current?: () => string } = {};
     const exactSystemPromptExtension = createExactSystemPromptExtension(() => exactSystemPromptRef.current?.());
     // codemode, tool-search, and mcp, as the pi CLI loads them, and the host that decides
-    // which MCP servers the session connects (ADR 0006).
+    // which MCP servers the session connects (ADR 0006). Side chats load none:
+    // matching a Code mode parent's request must not add an orchestration tool.
     const builtins = subagentResources || chatOnly || sideChatTools
       ? undefined
       : await createPiWebBuiltinExtensions({ agentDir });

@@ -113,10 +113,8 @@ export function sideRequestToolNames(
 }
 
 /**
- * The tools a side chat may run of that loadout: it, cut down to `SIDE_TOOLS`.
- * The policy extension in `lib/side-tool-policy.ts` enforces this at call
- * time, and sideBoundaryText() names it in the boundary message. Never more
- * than the parent had, so a Read-only parent stays without a shell.
+ * The parent's pin or recorded loadout, cut down to SIDE_TOOLS. The same set
+ * bounds declarations and direct and nested calls; Code mode is never lent.
  */
 export function sideExecutableToolNames(
   pinned: readonly string[] | undefined,

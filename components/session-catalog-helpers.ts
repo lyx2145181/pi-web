@@ -20,3 +20,35 @@ export function mergeCatalogRow(current: SessionInfo, refreshed: SessionInfo): S
     isWorktree: refreshed.isWorktree,
   };
 }
+
+type CatalogActivity = {
+  checkedAfterInitialLoad: boolean;
+  deferredCompletion: boolean;
+};
+
+/** Do not let activity reloads supersede the initial summary request. */
+export function checkCatalogActivity(previous: CatalogActivity, options: {
+  loading: boolean;
+  hasBackgroundCompletion: boolean;
+  runningSessionIds: ReadonlySet<string>;
+  newlyRunningSessionIds: readonly string[];
+  listedSessionIds: ReadonlySet<string>;
+}): { shouldReload: boolean; next: CatalogActivity } {
+  const hasCompletion = previous.deferredCompletion || options.hasBackgroundCompletion;
+  if (options.loading) {
+    // A completed run won't be in the running set when the summary settles.
+    return { shouldReload: false, next: { ...previous, deferredCompletion: hasCompletion } };
+  }
+  // Recheck the full running set against the first snapshot, then only new runs.
+  const candidates = previous.checkedAfterInitialLoad ? options.newlyRunningSessionIds : options.runningSessionIds;
+  let shouldReload = hasCompletion;
+  if (!shouldReload) {
+    for (const id of candidates) {
+      if (!options.listedSessionIds.has(id)) {
+        shouldReload = true;
+        break;
+      }
+    }
+  }
+  return { shouldReload, next: { checkedAfterInitialLoad: true, deferredCompletion: false } };
+}

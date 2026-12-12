@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { rememberProviderModels } from "./deferred-provider-models";
 import { serializeByKey } from "./key-serializer";
 import { llamaCppExtension } from "./pi-sdk-internals";
+import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 
 /**
  * ModelRuntime that also includes providers registered by extensions (an
@@ -27,7 +28,46 @@ export async function createModelRuntimeWithExtensions(): Promise<ModelRuntime> 
   const services = await createAgentSessionServices({
     cwd: agentDir,
     agentDir,
-    resourceLoaderOptions: { extensionFactories: [llamaCppExtension] },
+    resourceLoaderOptions: modelResourceLoaderOptions,
+  });
+  await rememberProviderModels(services.modelRuntime);
+  return services.modelRuntime;
+}
+
+/**
+ * Build a SettingsManager for `cwd` honoring project trust, without loading
+ * extensions or scanning skills/prompts/themes. Trusted by the folder's
+ * decision, as a session's settings are (`startRpcSession()`).
+ */
+export function createSettingsManagerForCwd(cwd: string, agentDir = getAgentDir()): SettingsManager {
+  return SettingsManager.create(cwd, agentDir, { projectTrusted: getProjectTrustStatus(cwd, agentDir).trusted });
+}
+
+// Model reads need providers from extensions, not these other resource types.
+const modelResourceLoaderOptions = {
+  extensionFactories: [llamaCppExtension],
+  noSkills: true,
+  noPromptTemplates: true,
+  noThemes: true,
+  noContextFiles: true,
+};
+
+/**
+ * Build a runtime for this cwd instead of joining the shared Settings queue.
+ * Even offline, an extension provider's refresh can stall indefinitely.
+ */
+export async function createModelRuntimeForCwd(
+  cwd: string,
+  settingsManager: SettingsManager,
+  agentDir = getAgentDir(),
+): Promise<ModelRuntime> {
+  const trustReloadOptions = projectTrustReloadOptions(cwd, agentDir);
+  const services = await createAgentSessionServices({
+    cwd,
+    agentDir,
+    settingsManager,
+    resourceLoaderOptions: modelResourceLoaderOptions,
+    ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),
   });
   await rememberProviderModels(services.modelRuntime);
   return services.modelRuntime;

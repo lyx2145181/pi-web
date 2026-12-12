@@ -50,6 +50,26 @@ async function setup(options = {}) {
   mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const sources = [];
   const stateRead = Promise.withResolvers();
+  const server = {
+    entries: [],
+    live: { running: true, state: { isStreaming: true } },
+    hold: {},
+    reads: [],
+  };
+  const holdNext = (kind) => {
+    const gate = Promise.withResolvers();
+    server.hold[kind] = gate;
+    return gate.resolve;
+  };
+  const read = async (kind, body) => {
+    server.reads.push(kind);
+    const response = json(body);
+    const gate = server.hold[kind];
+    delete server.hold[kind];
+    if (gate) await gate.promise;
+    return response;
+  };
+  let mountStateRead = true;
   globalThis.EventSource = class {
     readyState = 0;
     onmessage = null;
@@ -63,11 +83,27 @@ async function setup(options = {}) {
   };
   globalThis.fetch = async (url, init = {}) => {
     if (url.startsWith("/api/models")) return json({ models: {}, modelList: [] });
-    if (url.startsWith("/api/sessions/s1?")) return json(sessionData);
-    if (url === "/api/sessions/s1/state") return stateRead.promise;
+    if (url.startsWith("/api/sessions/s1?")) {
+      return read("summary", {
+        ...sessionData,
+        leafId: server.entries.at(-1)?.[0] ?? null,
+        context: {
+          ...sessionData.context,
+          entryIds: server.entries.map(([id]) => id),
+          messages: server.entries.map(([, message]) => message),
+        },
+      });
+    }
+    if (url === "/api/sessions/s1/state") {
+      if (mountStateRead) {
+        mountStateRead = false;
+        return stateRead.promise;
+      }
+      return read("state", server.live);
+    }
     if (url.startsWith("/api/agent/s1/lease?holder=")) return json({ success: true, running: true, awaitingInput: false, subagentsActive: false });
     if (url === "/api/agent/s1" && init.body) return json({ success: true, data: [] });
-    if (url.startsWith("/api/agent/s1")) return json({ running: true, state: { isStreaming: true } });
+    if (url.startsWith("/api/agent/s1")) return read(url.includes("?") ? "status" : "full-state", server.live);
     throw new Error(`unexpected fetch ${url} ${init.body ?? ""}`);
   };
 
@@ -97,7 +133,7 @@ async function setup(options = {}) {
   };
   const phase = () => hook.result.agentPhase;
   const toolNames = () => phase()?.tools?.map((tool) => tool.name);
-  return { hook, emit, landStateRead, reconnect, phase, toolNames, sources };
+  return { hook, emit, landStateRead, reconnect, phase, toolNames, sources, server, holdNext };
 }
 
 function teardown(state) {
@@ -179,5 +215,132 @@ test("a reconnect lists only the calls the server replays, not one that ended wh
     assert.deepEqual(state.phase(), { kind: "waiting_model" });
   } finally {
     teardown(state);
+  }
+});
+
+const assistant = (text) => ({ role: "assistant", content: [{ type: "text", text }], timestamp: 1 });
+const toolResult = { role: "toolResult", toolCallId: "call_1", toolName: "read", content: [{ type: "text", text: "file contents" }], timestamp: 2 };
+const idle = { running: true, state: { isStreaming: false, queuedMessages: { steering: [], followUp: [] } } };
+
+for (const held of ["summary", "state"]) {
+  test(`a reconnect's slow ${held} cannot win over the final settlement read`, async () => {
+    const ends = [];
+    const env = await setup({ onAgentEnd: (event) => ends.push(event) });
+    try {
+      await env.landStateRead();
+      await env.emit({ type: "connected", isStreaming: true });
+      await env.reconnect();
+      env.server.entries = [["call", assistant("while disconnected")], ["result", toolResult]];
+      env.server.live.state.queuedMessages = { steering: ["old queue"], followUp: [] };
+      const releaseCatchUp = env.holdNext(held);
+      await env.emit({ type: "connected", isStreaming: true });
+      if (held === "state") assert.deepEqual(env.hook.result.entryIds, ["call", "result"], "catch up before the run ends");
+
+      // agent_end already reads, but pi can still persist entries before agent_settled.
+      const releaseEnd = env.holdNext("summary");
+      const releaseOldQueue = env.holdNext("full-state");
+      await env.emit({ type: "agent_end" });
+      env.server.entries.push(["final", assistant("the final reply")]);
+      env.server.live = idle;
+      await env.emit({ type: "agent_settled" });
+      assert.deepEqual(env.hook.result.entryIds, ["call", "result", "final"]);
+      assert.equal(env.hook.result.agentRunning, false);
+      assert.equal(ends.length, 1);
+
+      releaseCatchUp();
+      releaseEnd();
+      await settle();
+      env.hook.flush();
+      assert.deepEqual(env.hook.result.entryIds, ["call", "result", "final"]);
+      assert.equal(env.hook.result.messages.filter((message) => message.role === "toolResult").length, 1);
+      assert.equal(env.hook.result.agentRunning, false, "late running status cannot resurrect the run");
+      releaseOldQueue();
+      await settle();
+      env.hook.flush();
+      assert.deepEqual(env.hook.result.queuedMessages, { steering: [], followUp: [] }, "an older full-state read cannot restore the old queue");
+      assert.equal(ends.length, 1);
+    } finally {
+      teardown(env);
+    }
+  });
+}
+
+test("reconnect recovers a run that ended offline and reports its completion once", async () => {
+  const ends = [];
+  const env = await setup({ onAgentEnd: (event) => ends.push(event) });
+  try {
+    await env.landStateRead();
+    await env.emit({ type: "connected", isStreaming: true });
+    await env.reconnect();
+    env.server.entries = [["final", assistant("finished offline")]];
+    env.server.live = idle;
+    await env.emit({ type: "connected", isStreaming: false });
+    mock.timers.tick(800);
+    // Visibility/online reconciliation and the reconnect can confirm the same end.
+    window.dispatchEvent(new Event("online"));
+    await settle();
+    env.hook.flush();
+    assert.deepEqual(env.hook.result.entryIds, ["final"]);
+    assert.equal(env.hook.result.agentRunning, false);
+    assert.equal(ends.length, 1);
+    await env.emit({ type: "agent_settled" }, { type: "message_end", message: env.server.entries[0][1] });
+    assert.equal(env.hook.result.messages.length, 1);
+    assert.equal(ends.length, 1);
+  } finally {
+    teardown(env);
+  }
+});
+
+test("a command's prompt_done leaves a different active SDK run to report its own end", async () => {
+  const ends = [];
+  const env = await setup({ onAgentEnd: (event) => ends.push(event) });
+  try {
+    await env.landStateRead();
+    await env.emit({ type: "connected", isStreaming: true }, { type: "agent_start" });
+    await env.emit({ type: "prompt_done" }, { type: "prompt_done" });
+    assert.equal(env.hook.result.agentRunning, true);
+    assert.equal(ends.length, 1, "only one notification for the command stage");
+
+    env.server.live = idle;
+    env.server.entries = [["final", assistant("the SDK run's reply")]];
+    await env.emit({ type: "agent_settled" }, { type: "agent_settled" });
+    assert.equal(env.hook.result.agentRunning, false);
+    assert.deepEqual(env.hook.result.entryIds, ["final"]);
+    assert.equal(ends.length, 2, "the SDK run has its own single notification");
+  } finally {
+    teardown(env);
+  }
+});
+
+test("a late idle confirmation from before another SDK run cannot settle that run", async () => {
+  const ends = [];
+  const env = await setup({ onAgentEnd: (event) => ends.push(event) });
+  try {
+    await env.landStateRead();
+    await env.emit({ type: "connected", isStreaming: true });
+    await env.reconnect();
+    env.server.live = idle;
+    await env.emit({ type: "connected", isStreaming: false });
+    const releaseStatus = env.holdNext("status");
+    mock.timers.tick(800);
+    await settle();
+    assert.equal(env.server.hold.status, undefined, "the idle reply is held in flight");
+    env.server.live = { running: true, state: { isStreaming: true } };
+    await env.emit({ type: "agent_start" }, { type: "queue_update", steering: ["new queue"], followUp: [] });
+    releaseStatus();
+    await settle();
+    env.hook.flush();
+    assert.equal(env.hook.result.agentRunning, true);
+    assert.deepEqual(env.hook.result.queuedMessages.steering, ["new queue"]);
+    assert.equal(ends.length, 0);
+
+    env.server.live = idle;
+    env.server.entries = [["final", assistant("new run finished")]];
+    await env.emit({ type: "agent_end" }, { type: "agent_settled" });
+    assert.deepEqual(env.hook.result.entryIds, ["final"]);
+    assert.equal(env.hook.result.agentRunning, false);
+    assert.equal(ends.length, 1);
+  } finally {
+    teardown(env);
   }
 });

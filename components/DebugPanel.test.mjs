@@ -11,6 +11,7 @@ const React = await jiti.import("react");
 const { renderToStaticMarkup } = await jiti.import("react-dom/server");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
 const { DebugPanelView } = await jiti.import("./DebugPanel.tsx");
+const { PanelErrorBoundary } = await jiti.import("./DebugPanelBoundary.tsx");
 const { EMPTY_DEBUG_SERVER_READING } = await jiti.import("./debug-panel-state.ts");
 const { focusIfLost } = await jiti.import("@/lib/stacked-dialog.ts");
 const { enLocale } = await jiti.import("@/lib/i18n/messages/en.ts");
@@ -29,6 +30,16 @@ const t = (key, params) => {
   assert.equal(typeof enLocale.messages[key], "string", `missing translation ${key}`);
   return interpolateMessage(enLocale.messages[key], params);
 };
+
+test("a failed panel offers a reload instead of promising that reopening retries its import", () => {
+  const boundary = new PanelErrorBoundary({ children: h("div", null, "Panel content"), onDismiss() {} });
+  assert.equal(boundary.render(), boundary.props.children);
+  boundary.state = PanelErrorBoundary.getDerivedStateFromError();
+  const html = renderToStaticMarkup(h(I18nProvider, null, boundary.render()));
+  assert.match(html, /role="alert">[^<]*Reload the page to try again\./);
+  assert.match(html, /<button type="button"[^>]*>Close<\/button>/);
+  assert.doesNotMatch(html, /Panel content/);
+});
 
 function decode(html) {
   return html.replace(/&quot;/g, '"').replace(/&#x27;/g, "'").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
@@ -785,7 +796,7 @@ test("AppShell reads the chat's reader through its toolbar feed and keeps the pa
   // Registering the reader renders nothing: lib/chat-toolbar-feed.test.mjs.
   assert.match(shellSource, /onToolbarFeed=\{handleToolbarFeed\}/);
   assert.match(shellSource, /readerRef=\{debugSnapshotReaderRef\}/);
-  assert.match(shellSource, /<DebugPanelBoundary fallback=\{translate\("debug\.failed"\)\}>\s*<DebugPanel\s/);
+  assert.match(shellSource, /<PanelErrorBoundary>\s*<DebugPanel\s/);
   assert.match(shellSource, /useEffect\(\(\) => \{\s*startPageVisibilityTracking\(\);\s*\}, \[\]\);/);
   for (const [name, next] of [["handleCwdChange", "handleSelectSession"], ["handleSelectSession", "handleNewSession"], ["handleNewSession", "hydrateSelectedSession"], ["handleSessionDeleted", "handleOpenFile"]]) {
     const body = between(shellSource, `const ${name} = useCallback`, `const ${next} = useCallback`);

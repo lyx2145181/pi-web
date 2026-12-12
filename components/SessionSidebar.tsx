@@ -126,6 +126,7 @@ import { FileExplorer, type FileExplorerHandle, type FileExplorerToast } from ".
 import { PiWebTitle } from "./PiWebTitle";
 import { ProjectWorktreePicker, type ProjectWorktreePickerHandle, type WorktreeRemoval } from "./ProjectWorktreePicker";
 import { SessionSearch } from "./SessionSearch";
+import { checkCatalogActivity } from "./session-catalog-helpers";
 import { SessionTree, sessionRowTitle, type SessionTreeReveal } from "./SessionTree";
 import { menuFocusReturnTarget, SidebarMenu, SidebarMenuQuestion, type SidebarMenuAnchor, type SidebarMenuItem } from "./SidebarMenu";
 import { SidebarToast, type SidebarToastAction, type SidebarToastData } from "./SidebarToast";
@@ -559,6 +560,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
   // This browser's unread markers, each dated on the server's clock (lib/unread-markers.ts).
   const [unreadMarks, setUnreadMarks] = useState<Map<string, number>>(() => loadUnreadMarks());
   const previousRunningSessionIdsRef = useRef<Set<string>>(new Set());
+  const catalogActivityRef = useRef({ checkedAfterInitialLoad: false, deferredCompletion: false });
   const previousActiveSessionIdsRef = useRef<Set<string>>(new Set());
   // Selected sessions whose run finished while nobody was looking at the
   // page: read as soon as someone is (subscribePageAttention below).
@@ -1027,13 +1029,17 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
       if (isPageAttended()) sendRead([selectedSessionId]);
       else pendingReadIdsRef.current.add(selectedSessionId);
     }
-    const hasUnlistedRunningSession = newlyRunning.some(
-      (id) => !allSessions.some((session) => session.id === id),
-    );
-    // Not forced: a run's agent_end has already invalidated the server's list,
-    // and a forced rescan here, in every tab not showing that session, bumped
-    // the version again and made all the others reload once more.
-    if (completedInBackground.length > 0 || hasUnlistedRunningSession) {
+    const listedSessionIds = new Set(allSessions.map((session) => session.id));
+    const { shouldReload, next } = checkCatalogActivity(catalogActivityRef.current, {
+      loading,
+      hasBackgroundCompletion: completedInBackground.length > 0,
+      runningSessionIds,
+      newlyRunningSessionIds: newlyRunning,
+      listedSessionIds,
+    });
+    catalogActivityRef.current = next;
+    // Reuse the invalidated list. Forcing would bump its version in every tab.
+    if (shouldReload) {
       void loadSessions();
     }
     if (completedWithNotifications.length > 0) {
@@ -1053,7 +1059,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
           || (previousSuppressed.has(id) && !runningSessionIds.has(id)),
       ),
     );
-  }, [runningSessionIds, subagentsActiveSessionIds, selectedSessionId, allSessions, loadSessions, onBackgroundTaskDone, sendRead, currentSuppressedCompletionSessionIdsRef, runningObservedAtRef, serverClockRef]);
+  }, [runningSessionIds, subagentsActiveSessionIds, selectedSessionId, allSessions, loading, loadSessions, onBackgroundTaskDone, sendRead, currentSuppressedCompletionSessionIdsRef, runningObservedAtRef, serverClockRef]);
 
   // Opening a session reads it here, and everywhere once someone has looked.
   useEffect(() => {

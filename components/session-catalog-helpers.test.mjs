@@ -3,7 +3,7 @@ import test from "node:test";
 import { createJiti } from "jiti";
 
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
-const { mergeCatalogRow } = await jiti.import("./session-catalog-helpers.ts");
+const { mergeCatalogRow, checkCatalogActivity } = await jiti.import("./session-catalog-helpers.ts");
 
 function row(overrides = {}) {
   return {
@@ -58,4 +58,50 @@ test("a persisted row clears the transient flag of a fresh session", () => {
   const merged = mergeCatalogRow(row({ transient: true, path: "" }), row({ messageCount: 2 }));
   assert.equal(merged.transient, false);
   assert.equal(merged.path, "/s.jsonl");
+});
+
+function catalogActivity() {
+  let state = { checkedAfterInitialLoad: false, deferredCompletion: false };
+  return ({
+    loading = false,
+    running = [],
+    started = [],
+    listed = [],
+    completed = false,
+  } = {}) => {
+    const { shouldReload, next } = checkCatalogActivity(state, {
+      loading,
+      hasBackgroundCompletion: completed,
+      runningSessionIds: new Set(running),
+      newlyRunningSessionIds: started,
+      listedSessionIds: new Set(listed),
+    });
+    state = next;
+    return shouldReload;
+  };
+}
+
+test("a background run that starts and finishes before the summary lands leaves one deferred reload", () => {
+  const check = catalogActivity();
+  // Two running polls and a second completion arrive while the summary is pending.
+  assert.equal(check({ loading: true, running: ["A", "B"], started: ["A", "B"] }), false);
+  assert.equal(check({ loading: true, running: ["B"], completed: true }), false);
+  assert.equal(check({ loading: true, completed: true }), false);
+  assert.equal(check({ loading: true }), false);
+  // A may already have a row, but its last activity can still be stale. B is gone
+  // from the running set, so rechecking just that set could miss both completions.
+  assert.equal(check({ listed: ["A"] }), true);
+  assert.equal(check({ listed: ["A", "B"] }), false);
+  assert.equal(check({ listed: ["A", "B"], completed: true }), true);
+});
+
+test("the first summary checks all still-running IDs once; later checks only consider new runs", () => {
+  for (const listed of [["A"], ["B"]]) {
+    const check = catalogActivity();
+    assert.equal(check({ loading: true, running: ["A"], started: ["A"] }), false);
+    assert.equal(check({ running: ["A"], listed }), !listed.includes("A"));
+    assert.equal(check({ running: ["A"], listed }), false);
+    assert.equal(check({ running: ["A", "C"], started: ["C"], listed }), true);
+    assert.equal(check({ running: ["A", "B", "C"], started: ["B"], listed: ["A", "B", "C"] }), false);
+  }
 });
