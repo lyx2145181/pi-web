@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { showSidebarFiles } from "./sidebar.mjs";
 
-export const filePanelFixture = `<!doctype html><html><head><script>
+// A real sibling in the project, not part of the standalone document.
+export const filePanelStylesheet = "body { background-color: rgb(1, 2, 3); }";
+
+export const filePanelFixture = `<!doctype html><html><head><style>body { background-color: rgb(240, 245, 250); }</style><script>
 localStorage.setItem("number", 42);
 sessionStorage.setItem("flag", true);
 localStorage.setItem("remove", "gone");
@@ -9,8 +12,6 @@ localStorage.removeItem("remove");
 localStorage.named = "property value";
 const named = localStorage.getItem("named");
 delete localStorage.named;
-let parentDenied = false;
-try { window.parent.document.body; } catch (error) { parentDenied = error.name === "SecurityError"; }
 document.documentElement.setAttribute("data-storage-result", JSON.stringify({
   local: localStorage.getItem("number"),
   session: sessionStorage.getItem("flag"),
@@ -19,17 +20,17 @@ document.documentElement.setAttribute("data-storage-result", JSON.stringify({
   length: localStorage.length,
   key: localStorage.key(0),
   named,
-  parentDenied,
   origin: self.origin
 }));
 </script></head><body style="margin:20px;min-height:2400px">
 <label>Notes <input id="notes"></label>
 <label>Filter <select id="filter"><option>All</option><option>Pending</option></select></label>
 <p>HTML preview state must survive layout changes.</p>
+<a id="stylesheet" href="preview.css">Stylesheet</a>
 <script>window.previewInstance = Math.random();</script></body></html>`;
 
-// Over 256 KB so the preview must use the full-file download rather than the
-// source view's first chunk. The first script precedes any explicit head.
+// Over 256 KB: the source view loads its first chunk, while the preview loads
+// the whole page from the preview route. The first script precedes any explicit head.
 export const largeStorageFixture = `<!doctype html><!-- <head> in a comment --><html lang="en">
 <script>
 localStorage.setItem("large", "ready");
@@ -39,11 +40,33 @@ document.documentElement.dataset.largeStorage = JSON.stringify({
   session: sessionStorage.getItem("named"),
   mode: document.compatMode
 });
-</script><body><p>Large HTML preview ready</p><!--${"x".repeat(300 * 1024)}--></body></html>`;
+</script><body><!--${"x".repeat(300 * 1024)}--><p>Large HTML preview ready</p></body></html>`;
+
+// Use the browser-resolved fixture link without navigating the frame. A
+// deliberate 404 should not require suppressing any page console errors.
+async function expectSiblingDenied(page, frame, selector, name) {
+  const href = await frame.locator(selector).evaluate(el => el.href);
+  assert.ok(href === new URL(name, frame.url()).href, "the link resolves beside the open document");
+  const url = new URL(href);
+  assert.equal(url.origin, new URL(page.url()).origin);
+  assert.match(url.pathname, /^\/api\/html-preview\/[^/]+\/[^/]+$/);
+  assert.equal(url.pathname.split("/").at(-1), name);
+  const response = await page.request.get(href, { maxRedirects: 0 });
+  try {
+    assert.equal(response.status(), 404, `${name} is outside the single-page handoff`);
+    assert.equal(response.headers()["content-security-policy"], "sandbox allow-scripts");
+  } finally {
+    await response.dispose();
+  }
+}
 
 export async function checkFilePanel(page, filePath) {
   const showSidebar = page.getByRole("button", { name: "Show sidebar", exact: true });
   if (await showSidebar.isVisible()) await showSidebar.click();
+  const hostStorage = () => page.evaluate(() => [
+    localStorage.getItem("number"), sessionStorage.getItem("flag"), localStorage.getItem("ephemeral"),
+  ]);
+  const before = await hostStorage();
   // The explorer lives in the sidebar's files: below the sessions, or its tab.
   await showSidebarFiles(page);
   // The DOM title normalizes Windows paths to forward slashes
@@ -55,12 +78,21 @@ export async function checkFilePanel(page, filePath) {
   let frame = await (await iframe.elementHandle()).contentFrame();
   await frame.locator("#notes").waitFor();
   assert.equal(await iframe.getAttribute("sandbox"), "allow-scripts");
+  const initialSrc = await iframe.getAttribute("src");
+  assert.match(initialSrc, /^\/api\/html-preview\/[^/]+\/preview\.html$/);
+  await expectSiblingDenied(page, frame, "#stylesheet", "preview.css");
+  assert.equal(
+    await frame.evaluate(() => getComputedStyle(document.body).backgroundColor),
+    "rgb(240, 245, 250)",
+    "standalone styles still render",
+  );
   assert.deepEqual(JSON.parse(await frame.locator("html").getAttribute("data-storage-result")), {
     local: "42", session: "true", separate: null, removed: null, length: 1, key: "number",
-    named: "property value", parentDenied: true, origin: "null",
-  }, "the preview's first script can use both isolated storage objects without accessing its parent");
+    named: "property value", origin: "null",
+  }, "the preview's first script can use both isolated storage objects in an opaque origin");
   await frame.evaluate(() => localStorage.setItem("ephemeral", "preview only"));
   await panel.getByRole("button", { name: "Source", exact: true }).click();
+  assert.deepEqual(await hostStorage(), before, "preview storage never changes the host stores");
   const source = await panel.locator(".file-viewer-content:visible").innerText();
   assert.ok(source.includes('localStorage.setItem("number", 42)'));
   assert.ok(!source.includes("data-pi-web-polyfill"), "the source view must remain unchanged");
@@ -68,6 +100,9 @@ export async function checkFilePanel(page, filePath) {
   await iframe.waitFor();
   frame = await (await iframe.elementHandle()).contentFrame();
   await frame.locator("#notes").waitFor();
+  const nextSrc = await iframe.getAttribute("src");
+  assert.match(nextSrc, /^\/api\/html-preview\/[^/]+\/preview\.html$/);
+  assert.ok(nextSrc !== initialSrc, "Source → Preview issues a new single-use ticket");
   assert.equal(await frame.evaluate(() => localStorage.getItem("ephemeral")), null, "a remounted preview gets fresh in-memory storage");
   await frame.locator("#notes").fill("Keep this note");
   await frame.locator("#filter").selectOption({ label: "Pending" });
@@ -124,14 +159,14 @@ export async function checkLargeHtmlStorage(page, filePath) {
   const showSidebar = page.getByRole("button", { name: "Show sidebar", exact: true });
   if (await showSidebar.isVisible()) await showSidebar.click();
   await showSidebarFiles(page);
-  const download = page.waitForResponse((response) => {
+  const served = page.waitForResponse((response) => {
     const url = new URL(response.url());
-    return url.pathname.endsWith("/large-storage.html") && url.searchParams.get("type") === "download";
+    return url.pathname.startsWith("/api/html-preview/") && url.pathname.endsWith("/large-storage.html");
   });
   await page.getByTitle(filePath.replace(/\\/g, "/"), { exact: true }).click();
-  assert.equal((await download).status(), 200);
+  assert.equal((await served).status(), 200);
   const panel = page.locator("#file-panel");
-  const iframe = panel.locator('iframe[sandbox="allow-scripts"]:visible');
+  const iframe = panel.locator('iframe[src*="/api/html-preview/"]:visible');
   await iframe.waitFor();
   const frame = await (await iframe.elementHandle()).contentFrame();
   await frame.getByText("Large HTML preview ready", { exact: true }).waitFor();
@@ -140,4 +175,134 @@ export async function checkLargeHtmlStorage(page, filePath) {
   });
   await panel.getByRole("button", { name: "Hide file panel", exact: true }).click();
   console.log(`PASS: full-file sandboxed HTML storage preview at ${page.viewportSize().width}px`);
+}
+
+// Picking an element in the preview (lib/html-preview-pick.ts). Line numbers
+// below are this page's: keep them in step when editing it.
+export const elementPickFixture = `<!doctype html>
+<html>
+<head>
+  <title>Pick test</title>
+</head>
+<body>
+  <!-- <div class="card">commented out</div> -->
+  <div class="card" id="first" style="padding:12px">
+    <p id="p1">First card</p>
+    <button id="press" onclick="document.title='clicked'">Press</button>
+  </div>
+  <p id="loose">loose
+  <div id="mount"></div>
+  <a id="link" href="pick-other.html">other</a>
+  <script>
+    var made = document.createElement("button");
+    made.id = "made"; made.textContent = "Made by a script";
+    document.getElementById("mount").appendChild(made);
+    window.sawLineAttributes = document.querySelectorAll("[data-pi-l]").length;
+  </script>
+</body>
+</html>
+`;
+
+export const elementPickOtherFixture = `<!doctype html>
+<html><body>
+<h1 id="other">Other page</h1>
+</body></html>
+`;
+
+export async function checkElementPick(page, filePath) {
+  const showSidebar = page.getByRole("button", { name: "Show sidebar", exact: true });
+  if (await showSidebar.isVisible()) await showSidebar.click();
+  await showSidebarFiles(page);
+  await page.getByTitle(filePath.replace(/\\/g, "/"), { exact: true }).click();
+  const panel = page.locator("#file-panel");
+  const iframe = panel.locator('iframe[src*="/api/html-preview/"]:visible');
+  await iframe.waitFor();
+  const frame = await (await iframe.elementHandle()).contentFrame();
+  await frame.locator("#first").waitFor();
+  assert.equal(await frame.evaluate(() => window.sawLineAttributes), 0, "the page's scripts never see the line attributes");
+  assert.equal(await frame.evaluate(() => document.querySelectorAll("[data-pi-l]").length), 0);
+
+  const pick = panel.getByRole("button", { name: "Pick an element", exact: true });
+  const composer = page.locator(".chat-input-textarea");
+  const pressed = () => pick.getAttribute("aria-pressed");
+  const startPicking = async () => {
+    await pick.click();
+    assert.equal(await pressed(), "true");
+    // The frame arms asynchronously after the toolbar changes state.
+    await frame.locator("pi-web-pick").waitFor({ state: "visible" });
+  };
+  // A pick reaches the composer through a message from the frame, a task after the click.
+  const expectComposer = async (value, message) => {
+    await page.waitForFunction((expected) => document.querySelector(".chat-input-textarea")?.value === expected, value, { timeout: 5_000 })
+      .catch(() => {});
+    assert.equal(await composer.inputValue(), value, message);
+  };
+  await composer.fill("");
+  await startPicking();
+
+  if (page.viewportSize().width <= 640) {
+    // A phone has no hover: a tap picks, and the panel gives way to the chat.
+    await frame.locator("#p1").click();
+    await expectComposer("@pick.html:9 ");
+    await pick.waitFor({ state: "hidden" });
+    await composer.waitFor({ state: "visible" });
+    await composer.fill("");
+    console.log(`PASS: HTML preview element pick at ${page.viewportSize().width}px`);
+    return;
+  }
+
+  await frame.locator("#press").click();
+  assert.equal(await frame.evaluate(() => document.title), "Pick test", "the page never sees a click while picking");
+  await expectComposer("@pick.html:10 ");
+  await composer.waitFor({ state: "visible" });
+  assert.equal(await pressed(), "false", "one pick ends picking");
+
+  await composer.fill("");
+  await startPicking();
+  await frame.locator("#made").click();
+  await expectComposer("@pick.html:13 ", "a script-made element names its nearest tagged ancestor");
+
+  await composer.fill("");
+  await startPicking();
+  await frame.locator("#p1").click({ modifiers: ["Shift"] });
+  await expectComposer("@pick.html:9 ");
+  assert.equal(await pressed(), "true", "Shift keeps picking");
+  await frame.locator("#first").click({ position: { x: 3, y: 3 } });
+  await expectComposer("@pick.html:9 @pick.html:8-11 ");
+  assert.equal(await pressed(), "false");
+
+  await composer.fill("");
+  await startPicking();
+  await frame.locator("#loose").click();
+  await expectComposer("@pick.html:12 ", "an implied end tag ends on the element's own line");
+
+  // Escape in the page and in Pi Web both leave picking.
+  await startPicking();
+  await frame.locator("body").press("Escape");
+  await page.waitForFunction(() => document.querySelector('#file-panel [aria-label="Pick an element"]')?.getAttribute("aria-pressed") === "false");
+  await startPicking();
+  await page.locator("body").press("Escape");
+  assert.equal(await pressed(), "false");
+
+  // Picking an ordinary link quotes its own line. It must not navigate
+  // the iframe, switch the host tab or grant access to the linked page.
+  const hostUrl = page.url();
+  const frameUrl = frame.url();
+  await expectSiblingDenied(page, frame, "#link", "pick-other.html");
+  await composer.fill("");
+  await startPicking();
+  await frame.locator("#link").click();
+  await expectComposer("@pick.html:14 ");
+  assert.ok(frame.url() === frameUrl && page.url() === hostUrl, "picking keeps both documents in place");
+  assert.equal(await frame.locator("#first").isVisible(), true);
+  assert.equal(await pressed(), "false");
+  await composer.fill("");
+
+  await panel.getByRole("button", { name: "Source", exact: true }).click();
+  assert.equal(await pick.count(), 0, "no pick key outside the preview");
+  await panel.getByRole("button", { name: "Preview", exact: true }).click();
+  await pick.waitFor({ state: "visible" });
+  assert.equal(await pressed(), "false", "the remounted page completes a fresh picker handshake");
+  await panel.getByRole("button", { name: "Hide file panel", exact: true }).click();
+  console.log(`PASS: HTML preview element pick at ${page.viewportSize().width}px`);
 }

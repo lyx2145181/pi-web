@@ -54,6 +54,7 @@ export async function POST(req: Request, { params }: Params) {
       const catalog = await refreshModelCatalogs({ providers: [provider], signal: req.signal });
       return NextResponse.json({ success: true, catalog });
     }
+    // Even an offline shared refresh may wait indefinitely on an extension.
     return NextResponse.json({ success: true });
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
