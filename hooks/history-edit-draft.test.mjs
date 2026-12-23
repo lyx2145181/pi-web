@@ -45,7 +45,9 @@ test("a pending history edit keeps the session's draft out of storage until it i
   flushStoredDrafts();
   assert.equal(storedText(), "typed");
 
-  const props = { session: { id: "E", cwd: "/project", path: "/E.jsonl", name: "E" }, newSessionCwd: null, newSessionDraftKey: null, t: (key) => key };
+  const props = { session: { id: "E", cwd: "/project", path: "/E.jsonl", name: "E" }, newSessionCwd: null, newSessionDraftKey: null, t: (key) => key,
+    chatInputRef: { current: { prepareMessageReplacement: () => () => true } },
+  };
   const hook = renderHook(useAgentSession, props);
   await settle();
   hook.flush();
@@ -74,4 +76,136 @@ test("a pending history edit keeps the session's draft out of storage until it i
   flushStoredDrafts();
   assert.equal(storedText(), "rewritten again", "a cancelled edit leaves an ordinary draft");
   again.unmount();
+});
+
+const textMessage = { role: "user", content: "text edit", timestamp: 1 };
+const imageMessage = {
+  role: "user", timestamp: 2, content: [{ type: "text", text: "image edit" }, {
+    type: "image", source: { type: "url", url: "/api/sessions/I/entries/image/user-image?blockIndex=1", media_type: "image/png", uploadBytes: 4 },
+  }],
+};
+const imageResponse = () => new Response(new Uint8Array([137, 80, 78, 71]), { headers: { "Content-Type": "image/png" } });
+
+async function mountImageEdit(t) {
+  let revision = "r";
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url === imageMessage.content[1].source.url) {
+      // Intentionally resolve even after abort, to exercise the publishing guard.
+      return new Promise((resolve) => requests.push({ resolve, signal: options.signal }));
+    }
+    if (url.startsWith("/api/sessions/I?")) return json({
+      sessionId: "I", filePath: "/I.jsonl", leafId: "image", tree: [], treeFormat: "summary", snapshotRevision: revision,
+      context: { messages: [textMessage, imageMessage], entryIds: ["text", "image"], oldestEntryId: null, hasMore: false },
+    });
+    if (url.startsWith("/api/models")) return json({ models: {}, modelList: [] });
+    return json({ running: false, state: { isStreaming: false } });
+  });
+  globalThis.FileReader = class {
+    async readAsDataURL(blob) {
+      this.result = `data:${blob.type};base64,${Buffer.from(await blob.arrayBuffer()).toString("base64")}`;
+      this.onload();
+    }
+  };
+  t.after(() => { delete globalThis.FileReader; });
+  const requests = [];
+  const accepted = [];
+  let allowPrepare = true;
+  let allowReplace = true;
+  const hook = renderHook(useAgentSession, {
+    session: { id: "I", cwd: "/project", path: "/I.jsonl", name: "I" }, newSessionCwd: null, newSessionDraftKey: null, t: (key) => key,
+    chatInputRef: { current: { prepareMessageReplacement: () => allowPrepare ? (message) => {
+      if (!allowReplace) return false;
+      accepted.push(message);
+      return true;
+    } : undefined } },
+  });
+  t.after(() => hook.unmount());
+  await settle();
+  hook.flush();
+  return {
+    hook, accepted, requests,
+    refusePrepare: () => { allowPrepare = false; },
+    refuseReplace: () => { allowReplace = false; },
+    refresh: async () => {
+      revision = "replacement";
+      hook.result.handleAgentEventRef.current({ type: "compaction_end", aborted: false, reason: "auto" });
+      await settle();
+      hook.flush();
+    },
+  };
+}
+
+test("a composer that refuses replacement does not select history for the next send", async (t) => {
+  const { hook, accepted, requests, refusePrepare } = await mountImageEdit(t);
+  refusePrepare();
+  await hook.result.handleEditContent(textMessage, "text");
+  await hook.result.handleEditContent(imageMessage, "image");
+  hook.flush();
+  assert.equal(hook.result.editEntryId, null);
+  assert.deepEqual(accepted, []);
+  assert.deepEqual(requests, []);
+});
+
+test("a failed image and a subsequently refused replacement both preserve the prior edit", async (t) => {
+  const { hook, accepted, requests, refuseReplace } = await mountImageEdit(t);
+  await hook.result.handleEditContent(textMessage, "text");
+  hook.flush();
+  const failed = hook.result.handleEditContent(imageMessage, "image");
+  requests[0].resolve(new Response(null, { status: 404 }));
+  await failed;
+  hook.flush();
+  assert.equal(hook.result.editEntryId, "text");
+  assert.ok(hook.result.notices.some((notice) => notice.message === "files.imageLoadFailed"));
+  const pending = hook.result.handleEditContent(imageMessage, "image");
+  refuseReplace(); // the composer was changed while the upload was fetching
+  requests[1].resolve(imageResponse());
+  await pending;
+  hook.flush();
+  assert.equal(hook.result.editEntryId, "text");
+  assert.deepEqual(accepted, [textMessage]);
+});
+
+test("only the current edit intent can prefill hydrated image bytes", async (t) => {
+  const { hook, accepted, requests } = await mountImageEdit(t);
+  const older = hook.result.handleEditContent(imageMessage, "image");
+  await hook.result.handleEditContent(textMessage, "text");
+  requests[0].resolve(imageResponse());
+  await older;
+  hook.flush();
+  assert.equal(requests[0].signal.aborted, true);
+  assert.equal(hook.result.editEntryId, "text");
+  assert.deepEqual(accepted, [textMessage]);
+
+  const current = hook.result.handleEditContent(imageMessage, "image");
+  requests[1].resolve(imageResponse());
+  await current;
+  hook.flush();
+  assert.equal(hook.result.editEntryId, "image");
+  assert.deepEqual(accepted[1].content[1], { type: "image", data: "iVBORw==", mimeType: "image/png" });
+});
+
+test("a replacement history window cannot accept an image edit from the old window at the same leaf", async (t) => {
+  const { hook, accepted, requests, refresh } = await mountImageEdit(t);
+  const window = hook.result.historyWindowRef.current;
+  const pending = hook.result.handleEditContent(imageMessage, "image");
+  await refresh();
+  assert.notEqual(hook.result.historyWindowRef.current, window);
+  assert.equal(hook.result.activeLeafId, "image");
+  requests[0].resolve(imageResponse());
+  await pending;
+  hook.flush();
+  assert.equal(hook.result.editEntryId, null);
+  assert.deepEqual(accepted, []);
+});
+
+test("a replacement session invalidates the pending edit even if its image fetch resolves", async (t) => {
+  const { hook, accepted, requests } = await mountImageEdit(t);
+  const pending = hook.result.handleEditContent(imageMessage, "image");
+  hook.result.handleAgentEventRef.current({ type: "session_ended", sessionId: "I" });
+  requests[0].resolve(imageResponse());
+  await pending;
+  hook.flush();
+  assert.equal(requests[0].signal.aborted, true);
+  assert.equal(hook.result.editEntryId, null);
+  assert.deepEqual(accepted, []);
 });

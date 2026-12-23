@@ -243,7 +243,7 @@ export async function checkElementPick(page, filePath) {
   if (page.viewportSize().width <= 640) {
     // A phone has no hover: a tap picks, and the panel gives way to the chat.
     await frame.locator("#p1").click();
-    await expectComposer("@pick.html:9 ");
+    await expectComposer("pick.html:9 ");
     await pick.waitFor({ state: "hidden" });
     await composer.waitFor({ state: "visible" });
     await composer.fill("");
@@ -253,28 +253,28 @@ export async function checkElementPick(page, filePath) {
 
   await frame.locator("#press").click();
   assert.equal(await frame.evaluate(() => document.title), "Pick test", "the page never sees a click while picking");
-  await expectComposer("@pick.html:10 ");
+  await expectComposer("pick.html:10 ");
   await composer.waitFor({ state: "visible" });
   assert.equal(await pressed(), "false", "one pick ends picking");
 
   await composer.fill("");
   await startPicking();
   await frame.locator("#made").click();
-  await expectComposer("@pick.html:13 ", "a script-made element names its nearest tagged ancestor");
+  await expectComposer("pick.html:13 ", "a script-made element names its nearest tagged ancestor");
 
   await composer.fill("");
   await startPicking();
   await frame.locator("#p1").click({ modifiers: ["Shift"] });
-  await expectComposer("@pick.html:9 ");
+  await expectComposer("pick.html:9 ");
   assert.equal(await pressed(), "true", "Shift keeps picking");
   await frame.locator("#first").click({ position: { x: 3, y: 3 } });
-  await expectComposer("@pick.html:9 @pick.html:8-11 ");
+  await expectComposer("pick.html:9 pick.html:8-11 ");
   assert.equal(await pressed(), "false");
 
   await composer.fill("");
   await startPicking();
   await frame.locator("#loose").click();
-  await expectComposer("@pick.html:12 ", "an implied end tag ends on the element's own line");
+  await expectComposer("pick.html:12 ", "an implied end tag ends on the element's own line");
 
   // Escape in the page and in Pi Web both leave picking.
   await startPicking();
@@ -292,7 +292,7 @@ export async function checkElementPick(page, filePath) {
   await composer.fill("");
   await startPicking();
   await frame.locator("#link").click();
-  await expectComposer("@pick.html:14 ");
+  await expectComposer("pick.html:14 ");
   assert.ok(frame.url() === frameUrl && page.url() === hostUrl, "picking keeps both documents in place");
   assert.equal(await frame.locator("#first").isVisible(), true);
   assert.equal(await pressed(), "false");

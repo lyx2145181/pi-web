@@ -146,6 +146,7 @@ function setup() {
     return json({ success: true, data: null });
   };
 
+  const chatInputRef = { current: null };
   const mount = async () => {
     const hook = renderHook(useAgentSession, {
       session: { id: "A", cwd: "/project", path: "/A.jsonl", name: "A" },
@@ -153,11 +154,12 @@ function setup() {
       newSessionDraftKey: null,
       t: (key) => key,
       onBranchDataChange: (_tree, _leaf, change) => { server.leafChange = change; },
+      chatInputRef,
     });
     const flush = async () => { await settle(); hook.flush(); };
     await flush();
     const refresh = () => hook.result.handleAgentEventRef.current({ type: "compaction_end", aborted: false, reason: "auto" });
-    return { hook, flush, refresh };
+    return { hook, chatInputRef, flush, refresh };
   };
 
   const texts = (hook) => hook.result.messages.map((m) => (typeof m.content === "string" ? m.content : m.content[0]?.text));
@@ -421,7 +423,9 @@ test("reselecting the shown branch during edit confirmation keeps the edit as a 
     await env.server.leafChange("e4");
     assert.deepEqual(env.server.navigations, []);
 
+    mounted.chatInputRef.current = { prepareMessageReplacement: () => () => true };
     hook.result.handleEditContent(user("three"), "e3");
+    mounted.chatInputRef.current = null;
     await mounted.flush();
     env.server.hold = "session";
     const send = hook.result.handleSend("three, reworded");
@@ -440,7 +444,7 @@ test("reselecting the shown branch during edit confirmation keeps the edit as a 
     assert.equal(hook.result.editEntryId, "e3");
     assert.equal(getDraft("A")?.value, "three, reworded");
   } finally {
-    mounted?.hook.result.cancelEdit();
+    mounted?.hook.result.cancelEdit?.();
     mounted?.hook.unmount();
     env.cleanup();
   }

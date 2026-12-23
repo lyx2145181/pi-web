@@ -8,8 +8,7 @@ import { findDeferredModel, findDeferredStartupModel, rememberProviderModels } f
 import {
   createProjectCommandBashExtension,
   createProjectCommandPowerShellExtension,
-  preferUserBashExtension,
-  preferUserPowerShellExtension,
+  preferUserProjectCommandExtensions,
 } from "./project-command-env";
 import { cacheSessionPath, catalogFirstMessage, getLatestModelChange, invalidateSessionListCache, invalidateSessionManagerCache, invalidateSessionPathCache, resolveSessionPath } from "./session-reader";
 import { realPathOrResolved } from "./paths";
@@ -889,9 +888,7 @@ export async function startRpcSession(
                 isBuiltInSubagentsEnabled,
               ),
             ],
-            extensionsOverride: (base) => preferUserPowerShellExtension(
-              preferUserBashExtension(preferPiWebSubagentExtension(base)),
-            ),
+            extensionsOverride: (base) => preferUserProjectCommandExtensions(preferPiWebSubagentExtension(base)),
           }),
       },
       ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),

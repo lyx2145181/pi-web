@@ -15,15 +15,18 @@ test("a stored API key succeeds without another shared runtime refresh", async (
       exports.calls.push("refresh");
       if (exports.calls.includes("store")) throw Error("refresh failed");
       return {
-        getAvailable: async () => [],
+        getAvailable: async () => { throw Error("key save must not check model availability"); },
         getProvider: () => ({ auth: { apiKey: { login: async () => ({}) } } }),
       };
     };
     exports.storeProviderCredential = async () => { exports.calls.push("store"); };
+    exports.hasAvailableModel = async () => { exports.calls.push("check-default"); return false; };
+    exports.saveProviderDefaultAfterAuth = async () => { exports.calls.push("write-default"); };
   `);
   const jiti = createJiti(import.meta.url, { alias: {
     "@/lib/model-runtime": mock,
     "@/lib/provider-credential-store": mock,
+    "@/lib/provider-default-model": mock,
     "@": process.cwd(),
   } });
   const { POST } = await jiti.import("./[provider]/route.ts");

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
@@ -8,20 +9,30 @@ import { createJiti } from "jiti";
 const root = await mkdtemp(join(tmpdir(), "pi-web-plugin-route-"));
 const agentDir = join(root, "agent");
 const cwd = join(root, "project");
-const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+const previousEnv = {
+  PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+  HOME: process.env.HOME,
+  USERPROFILE: process.env.USERPROFILE,
+};
 process.env.PI_CODING_AGENT_DIR = agentDir;
+// The SDK reads ~/.agents; keep the real home out of these writes.
+process.env.HOME = join(root, "home");
+process.env.USERPROFILE = join(root, "home");
 await mkdir(join(agentDir, "extensions"), { recursive: true });
 await mkdir(cwd);
 await writeFile(join(agentDir, "extensions", "rtk.ts"), "export default () => {};\n");
 
 const jiti = createJiti(import.meta.url, { alias: { "@": process.cwd() } });
 const { allowFileRoot } = await jiti.import("../../../lib/file-access.ts");
+const { trustProject } = await jiti.import("../../../lib/project-trust.ts");
 const { GET, POST } = await jiti.import("./route.ts");
 allowFileRoot(cwd);
 
 after(async () => {
-  if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-  else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+  for (const [key, value] of Object.entries(previousEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   await rm(root, { recursive: true, force: true });
 });
 
@@ -40,6 +51,40 @@ test("lists auto-discovered top-level extensions", async () => {
     enabled: true,
   }]);
   assert.equal(body.totals.extensions, 1);
+});
+
+test("reports the description of a standalone extension from its package.json", async () => {
+  const extensionDir = join(agentDir, "extensions", "described");
+  const path = join(extensionDir, "index.ts");
+  const manifestPath = join(extensionDir, "package.json");
+  const description = "Adds a <label> description to a local extension.";
+  await mkdir(extensionDir, { recursive: true });
+  await writeFile(manifestPath, JSON.stringify({ name: "described", private: true, description }));
+  await writeFile(path, "export default () => {};\n");
+
+  const list = () => GET(new Request(`http://localhost/api/plugins?cwd=${encodeURIComponent(cwd)}`));
+  const response = await list();
+  assert.equal(response.status, 200);
+  const extension = listedExtension(await response.json(), path);
+  assert.equal(extension?.description, description);
+  assert.equal(extension.scope, "global");
+
+  for (const enabled of [false, true]) {
+    const toggle = await postPlugins({ action: enabled ? "enable-extension" : "disable-extension", path, scope: "global" });
+    const body = await toggle.json();
+    assert.equal(toggle.status, 200, body.error);
+    const current = listedExtension(body, path);
+    assert.equal(current?.enabled, enabled);
+    assert.equal(current.description, description);
+    assert.equal(current.scope, "global");
+  }
+
+  for (const invalid of [42, "   "]) {
+    await writeFile(manifestPath, JSON.stringify({ name: "described", private: true, description: invalid }));
+    const next = await list();
+    assert.equal(next.status, 200);
+    assert.equal(Object.hasOwn(listedExtension(await next.json(), path), "description"), false);
+  }
 });
 
 test("reports the package description from package.json", async () => {
@@ -247,4 +292,130 @@ test("updating a local package stored relative to the agent dir succeeds", async
 
   assert.equal(response.status, 200, body.error);
   assert.deepEqual(await readPackages(), [stored]);
+});
+
+function listedExtension(body, path) {
+  return body.standaloneExtensions.find((extension) => extension.path === path);
+}
+
+test("switches a global standalone extension as pi config does", async () => {
+  const path = join(agentDir, "extensions", "rtk.ts");
+  await writeFile(settingsPath, JSON.stringify({
+    packages: [],
+    extensions: ["!extensions/rtk.ts", "+extensions/rtk.ts", "-extensions/other.ts", "!extensions/*.ts"],
+  }));
+
+  const disabled = await postPlugins({ action: "disable-extension", path, scope: "global" });
+  const disabledBody = await disabled.json();
+  assert.equal(disabled.status, 200, disabledBody.error);
+  // Every override of the same pattern goes; the others stay in place.
+  assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")), {
+    packages: [],
+    extensions: ["-extensions/other.ts", "!extensions/*.ts", "-extensions/rtk.ts"],
+  });
+  assert.equal(listedExtension(disabledBody, path).enabled, false);
+
+  await writeFile(settingsPath, JSON.stringify({
+    packages: [],
+    extensions: ["-extensions/other.ts", "!extensions/*.ts", `-${path}`, "-./extensions/rtk.ts"],
+  }));
+  const before = await GET(new Request(`http://localhost/api/plugins?cwd=${encodeURIComponent(cwd)}`));
+  assert.equal(listedExtension(await before.json(), path)?.enabled, false);
+
+  const enabled = await postPlugins({ action: "enable-extension", path, scope: "global" });
+  const enabledBody = await enabled.json();
+  assert.equal(enabled.status, 200, enabledBody.error);
+  assert.equal(listedExtension(enabledBody, path).enabled, true);
+  assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")), {
+    packages: [],
+    extensions: ["-extensions/other.ts", "!extensions/*.ts", "+extensions/rtk.ts"],
+  });
+});
+
+test("switches a project standalone extension in the project's settings", async () => {
+  const project = join(root, "trusted-extension-project");
+  await mkdir(join(project, ".pi", "extensions"), { recursive: true });
+  await writeFile(join(project, ".pi", "extensions", "local.ts"), "export default () => {};\n");
+  allowFileRoot(project);
+  trustProject(project, agentDir);
+  await writeFile(settingsPath, JSON.stringify({ packages: [] }));
+  const path = join(project, ".pi", "extensions", "local.ts");
+  const projectSettingsPath = join(project, ".pi", "settings.json");
+  await writeFile(projectSettingsPath, JSON.stringify({
+    extensions: ["./extensions/local.ts", `+${path}`, "-./extensions/other.ts"],
+    quietStartup: true,
+  }));
+
+  const response = await postPlugins({ action: "disable-extension", path, scope: "project" }, project);
+  const body = await response.json();
+
+  assert.equal(response.status, 200, body.error);
+  assert.deepEqual(JSON.parse(await readFile(projectSettingsPath, "utf8")), {
+    extensions: ["./extensions/local.ts", "-./extensions/other.ts", "-extensions/local.ts"],
+    quietStartup: true,
+  });
+  assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")), { packages: [] });
+  assert.equal(listedExtension(body, path).enabled, false);
+  assert.equal(listedExtension(body, path).scope, "project");
+});
+
+test("refuses a project extension switch in an untrusted folder", async () => {
+  const project = join(root, "untrusted-extension-project");
+  await mkdir(join(project, ".pi", "extensions"), { recursive: true });
+  await writeFile(join(project, ".pi", "extensions", "local.ts"), "export default () => {};\n");
+  allowFileRoot(project);
+
+  const response = await postPlugins({
+    action: "disable-extension",
+    path: join(project, ".pi", "extensions", "local.ts"),
+    scope: "project",
+  }, project);
+
+  assert.equal(response.status, 403);
+  assert.equal(existsSync(join(project, ".pi", "settings.json")), false);
+});
+
+test("refuses to switch an extension the scope does not list", async () => {
+  const settings = JSON.stringify({ packages: [], extensions: ["-extensions/other.ts"] });
+  await writeFile(settingsPath, settings);
+
+  const unknown = await postPlugins({
+    action: "disable-extension",
+    path: join(agentDir, "extensions", "missing.ts"),
+    scope: "global",
+  });
+  assert.equal(unknown.status, 404);
+  // A global extension named under the project scope is not that scope's.
+  const wrongScope = await postPlugins({
+    action: "disable-extension",
+    path: join(agentDir, "extensions", "rtk.ts"),
+    scope: "project",
+  });
+  assert.equal(wrongScope.status, 404);
+  const noPath = await postPlugins({ action: "enable-extension", scope: "global" });
+  assert.equal(noPath.status, 400);
+
+  assert.equal(await readFile(settingsPath, "utf8"), settings);
+  assert.equal(existsSync(join(cwd, ".pi", "settings.json")), false);
+});
+
+test("switching a settings-listed extension keeps the entry that lists it", async () => {
+  const outside = join(root, "listed-outside");
+  await mkdir(outside, { recursive: true });
+  const path = join(outside, "listed.ts");
+  await writeFile(path, "export default () => {};\n");
+  const entry = relative(agentDir, path);
+  await writeFile(settingsPath, JSON.stringify({ packages: [], extensions: [entry] }));
+
+  const disabled = await postPlugins({ action: "disable-extension", path, scope: "global" });
+  const disabledBody = await disabled.json();
+  assert.equal(disabled.status, 200, disabledBody.error);
+  assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")).extensions, [entry, `-${entry}`]);
+  assert.equal(listedExtension(disabledBody, path)?.enabled, false);
+
+  const enabled = await postPlugins({ action: "enable-extension", path, scope: "global" });
+  const enabledBody = await enabled.json();
+  assert.equal(enabled.status, 200, enabledBody.error);
+  assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")).extensions, [entry, `+${entry}`]);
+  assert.equal(listedExtension(enabledBody, path)?.enabled, true);
 });

@@ -100,7 +100,7 @@ import {
 } from "@/lib/session-ui-state-shared";
 import { countFaviconUnread, syncFaviconBadge } from "@/lib/favicon-badge";
 import { focusIfLost, type FocusDocument } from "@/lib/stacked-dialog";
-import { RUNNING_SESSIONS_POLL_MS, sameIdsOr, useSessionCatalog } from "@/hooks/useSessionCatalog";
+import { RUNNING_SESSIONS_POLL_MS, sameIdsOr, useInitialCatalogSelection, useSessionCatalog } from "@/hooks/useSessionCatalog";
 import { useWorktreeListing } from "@/hooks/useWorktreeListing";
 import { useCustomProjectPath } from "@/hooks/useCustomProjectPath";
 import { useDropReadMarks } from "@/hooks/useDropReadMarks";
@@ -748,11 +748,12 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
 
   // The session list and who runs (hooks/useSessionCatalog.ts).
   const {
-    allSessions, setAllSessions, loading, sessionDetailsLoaded, error,
+    allSessions, setAllSessions, listedCatalog, loading, sessionDetailsLoaded, error,
     runningSessionIds, awaitingInputSessionIds, subagentsActiveSessionIds,
     loadSessions, runningObservedAtRef, serverClockRef, currentSuppressedCompletionSessionIdsRef,
   } = useSessionCatalog({
     refreshKey,
+    initialSessionId: skipInitialProjectSelection ? null : initialSessionId,
     noteUiRevision,
     // Drop markers for deleted sessions and for hidden family members
     // (subagents, side chats), whose completion is intentionally silent
@@ -987,8 +988,9 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
   }, [onRunningSessionIdsChange, runningSessionIds]);
 
   useEffect(() => {
+    if (loading || !listedCatalog) return;
     onSessionsChange?.(allSessions);
-  }, [allSessions, onSessionsChange]);
+  }, [allSessions, listedCatalog, loading, onSessionsChange]);
 
   // The tab strip's favicon mirrors what the rows show (#1483): a persistent
   // badge after the completion sound fades, cleared the same way the blue dot is.
@@ -1103,8 +1105,6 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     }).catch(() => {});
   }, []);
 
-  const restoredRef = useRef(false);
-
   /** Resolve both display root and stable identity from server-provided data. */
   const projectFor = useCallback((cwd: string | null): ProjectSelection | null => (
     cwd ? projectForCwd(cwd, { validated: validatedProject, listing: worktreeState, sessions: allSessions }) : null
@@ -1149,28 +1149,14 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     }
   }, [selectedCwdProp]);
 
-  // Auto-select cwd and restore session from URL on first load
-  useEffect(() => {
-    if (allSessions.length === 0 || skipInitialProjectSelection) return;
-
-    if (selectedCwd === null) {
-      // If restoring a session, set cwd to match that session
-      if (initialSessionId && !restoredRef.current) {
-        restoredRef.current = true;
-        const target = allSessions.find((s) => s.id === initialSessionId);
-        if (target) {
-          setSelectedCwd(target.cwd);
-          onSelectSession(target, true);
-          return;
-        }
-        // Session not found — notify parent so it can show the placeholder
-        onInitialRestoreDone?.();
-        if (initialSessionLinked) showToast(t("sidebar.sessionNotFound"));
-      }
-      const projects = getRecentProjects(allSessions);
-      if (projects.length > 0) setSelectedCwd(projects[0].root);
-    }
-  }, [allSessions, selectedCwd, initialSessionId, initialSessionLinked, skipInitialProjectSelection, onSelectSession, onInitialRestoreDone, showToast, t]);
+  const onInitialSessionMissing = useCallback(() => {
+    onInitialRestoreDone?.();
+    if (initialSessionLinked) showToast(t("sidebar.sessionNotFound"));
+  }, [initialSessionLinked, onInitialRestoreDone, showToast, t]);
+  const restoredRef = useInitialCatalogSelection({
+    listedCatalog, loading, selectedCwd, initialSessionId, skip: skipInitialProjectSelection,
+    setSelectedCwd, onSelectSession, onMissing: onInitialSessionMissing,
+  });
 
   // Both pickers create through here: the worktree is listed at once, so
   // projectFor() keeps it in the project before the refetch lands, and

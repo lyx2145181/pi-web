@@ -30,7 +30,7 @@ import {
   AT_RESULT_LIMIT,
   buildEntriesFromFiles,
   buildAtInsertText,
-  extractAtQuery,
+  nextAtQuery,
   filterFileEntries,
   narrowPathListing,
   type AtQueryMatch,
@@ -186,7 +186,7 @@ export interface ChatInputHandle {
   /** Insert at the caret as a paragraph of its own: a blockquote must start a line. */
   insertQuote: (text: string) => void;
   insertIfEmpty: (text: string) => void;
-  replaceMessage: (message: UserMessage) => void;
+  prepareMessageReplacement: () => ((message: UserMessage) => boolean) | undefined;
   prependText: (text: string) => void;
   addImages: (files: File[]) => void;
   rekeyDraft: (previousKey: string, nextKey: string) => void;
@@ -499,6 +499,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const [argumentCaretRevision, setArgumentCaretRevision] = useState(0);
   const [slashMenuMaxHeight, setSlashMenuMaxHeight] = useState<number | null>(null);
   const [atQuery, setAtQuery] = useState<AtQueryMatch | null>(null);
+  /** The file the @ menu just inserted, until the next edit: a backspace into it reopens the menu, as in the TUI. */
+  const pickedFileRef = useRef<AtQueryMatch["folder"]>(undefined);
   const [atMenuMaxHeight, setAtMenuMaxHeight] = useState<number | null>(null);
   // # session autocomplete: like @ for files, but the completion inserts a
   // reference token whose transcript the server quotes at send time
@@ -555,6 +557,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const attachedImagesRef = useRef(attachedImages);
   const attachedReferencesRef = useRef(attachedReferences);
   const pendingImageCountRef = useRef(0);
+  const draftInputRevisionRef = useRef(0);
   valueRef.current = value;
   attachedImagesRef.current = attachedImages;
   attachedReferencesRef.current = attachedReferences;
@@ -630,29 +633,41 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         scrollTextareaCaretIntoView(ta);
       });
     },
-    replaceMessage(message: UserMessage) {
+    prepareMessageReplacement() {
       const ta = textareaRef.current;
-      const current = ta ? ta.value : value;
-      if (!canRestoreUserMessage(current, attachedImagesRef.current.length, pendingImageCountRef.current)) return;
-
-      const restoredText = getUserMessageText(message);
-      const restoredImages = draftImagesToAttachedImages(getUserMessageDraftImages(message));
-      valueRef.current = restoredText;
-      attachedImagesRef.current = restoredImages;
-      setValue(restoredText);
-      setAtQuery(null);
-      setHashQuery(null);
-      setHistoryMenuOpen(false);
-      setAttachedImages((prev) => {
-        prev.forEach(revokeImagePreview);
-        return restoredImages;
-      });
-      requestAnimationFrame(() => {
-        if (!ta) return;
-        ta.focus();
-        autoGrowTextarea(ta);
-        scrollTextareaCaretIntoView(ta);
-      });
+      const ready = () => ta?.isConnected && textareaRef.current === ta && !ta.matches(":disabled")
+        && !isComposingRef.current && attachedReferencesRef.current.length === 0
+        && canRestoreUserMessage(ta.value, attachedImagesRef.current.length, pendingImageCountRef.current);
+      if (!ta || !ready()) return;
+      const key = draftKeyRef.current;
+      const text = ta.value;
+      const valueAtClick = valueRef.current;
+      const revision = draftInputRevisionRef.current;
+      const images = attachedImagesRef.current;
+      const references = attachedReferencesRef.current;
+      return (message) => {
+        if (!ready() || draftKeyRef.current !== key || ta.value !== text || valueRef.current !== valueAtClick
+          || draftInputRevisionRef.current !== revision || attachedImagesRef.current !== images
+          || attachedReferencesRef.current !== references) return false;
+        const restoredText = getUserMessageText(message);
+        const draftImages = getUserMessageDraftImages(message);
+        if (!restoredText.trim() && draftImages.length === 0) return false;
+        const restoredImages = draftImagesToAttachedImages(draftImages);
+        valueRef.current = restoredText;
+        attachedImagesRef.current = restoredImages;
+        setValue(restoredText);
+        setAtQuery(null);
+        setHashQuery(null);
+        setHistoryMenuOpen(false);
+        setAttachedImages(restoredImages);
+        requestAnimationFrame(() => {
+          if (!ta.isConnected || draftKeyRef.current !== key) return;
+          ta.focus();
+          autoGrowTextarea(ta);
+          scrollTextareaCaretIntoView(ta);
+        });
+        return true;
+      };
     },
     prependText(text: string) {
       if (!text.trim()) return;
@@ -1040,7 +1055,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     onSend,
   }), [value, attachedImages, isStreaming, runBuiltinCommand, onSend, clearInput, onAudioUnlock]);
 
-  const slashQuery = !compact && value.startsWith("/") && !/\s/.test(value.slice(1))
+  // `/Users/` from the @ menu starts the draft with a slash while that menu goes on inside it.
+  const slashQuery = !compact && !atQuery?.folder && value.startsWith("/") && !/\s/.test(value.slice(1))
     ? value.slice(1).toLowerCase()
     : null;
 
@@ -1088,7 +1104,15 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       return;
     }
     const pos = cursor ?? text.length;
-    setAtQuery(extractAtQuery(text.slice(0, pos)));
+    const picked = pickedFileRef.current;
+    if (picked && text.slice(0, pos) === `${picked.before}${picked.inserted} `) {
+      setAtQuery(null);
+      return;
+    }
+    pickedFileRef.current = undefined;
+    setAtQuery((previous) => nextAtQuery(
+      picked ? { start: picked.before.length, query: "", quoted: false, folder: picked } : previous, text, pos,
+    ));
   }, [cwd]);
 
   const updateHashQuery = useCallback((text: string, cursor: number | null) => {
@@ -1280,7 +1304,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     const ta = textareaRef.current;
     if (!ta) return;
     const cursor = ta.selectionStart ?? ta.value.length;
-    // Completing inside a quoted token (@"my dir/… with the caret before the
+    // Completing inside a quoted token ("my dir/… with the caret before the
     // closing quote): replace that old quote too, since the insertion has one.
     const replaceEnd = cursor + (atQuery.quoted && ta.value[cursor] === '"' ? 1 : 0);
     const insert = buildAtInsertText(entry.path, entry.isDir, atQuery.quoted);
@@ -1288,7 +1312,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     replaceTextareaRange(ta, atQuery.start, replaceEnd, insert.text, insert.cursorOffset);
     // The native input event updates the controlled value. Re-derive using the
     // adjusted caret because quoted directories place it before the last quote.
-    setAtQuery(extractAtQuery(ta.value.slice(0, newPos)));
+    const before = ta.value.slice(0, atQuery.start);
+    pickedFileRef.current = entry.isDir ? undefined : { before, inserted: insert.text.trimEnd() };
+    const folder = entry.isDir ? { before, inserted: insert.text.slice(0, insert.cursorOffset) } : undefined;
+    setAtQuery(nextAtQuery(folder ? { ...atQuery, folder } : null, ta.value, newPos));
   }, [atQuery]);
 
   useEffect(() => {
@@ -2524,6 +2551,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             aria-label={compact ? t("chat.askInSideChat") : undefined}
             value={value}
             onChange={(e) => {
+              ++draftInputRevisionRef.current;
               valueRef.current = e.target.value;
               argumentCompletionSuppressedRef.current = null;
               invalidateArgumentCompletion();

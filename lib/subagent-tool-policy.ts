@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionFactory, ResourceLoader } from "@earendil-works/pi-coding-agent";
 import { isSubagentToolPolicy, selectSubagentExtensionTools, SUBAGENT_BUILTIN_TOOL_NAMES, SUBAGENT_BUILTIN_TOOLS, SUBAGENT_CONTROL_TOOL_NAMES, SUBAGENT_CONTROL_TOOLS, type SubagentToolPolicy } from "./subagents";
 import { MCP_EXTENSION_PATH } from "./mcp-command";
+import { isProjectCommandExtensionPath } from "./project-command-env";
 
 // Compatibility exports; the persisted configuration contract owns these definitions.
 export { isSubagentToolPolicy, SUBAGENT_BUILTIN_TOOL_NAMES, type SubagentToolPolicy } from "./subagents";
@@ -42,6 +43,10 @@ export function allowedSubagentTools(builtinTools: readonly string[], policy: Su
       && extension.sourceInfo?.origin === source.origin
       && extension.sourceInfo?.scope === source.scope);
     if (owners.length === 1) {
+      if (builtin && source.source === "inline" && source.scope === "temporary" && isProjectCommandExtensionPath(source.path, tool.name)) {
+        allowed.add(tool.name);
+        continue;
+      }
       owners[0].tools.set(tool.name, undefined);
       if (source.source === "builtin" && source.path.startsWith("builtin:") && admitHost?.(tool, "declare")) hostNames.add(tool.name);
     }

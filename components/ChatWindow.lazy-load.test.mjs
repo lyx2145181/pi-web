@@ -9,16 +9,17 @@ function mount({ hasEarlierMessages = true } = {}) {
   let window = 0;
   let visibleCount = 50;
   const loads = [];
-  const container = { scrollHeight: 4000, scrollTop: 0 };
+  const container = { scrollHeight: 4000, scrollTop: 0, clientHeight: 600, getBoundingClientRect: () => ({ top: 100 }) };
+  const rows = { children: [] };
   const paging = new ChatHistoryPaging(() => window);
   const loadOlderPage = (owner, sid, before) => paging.loadPage(owner, before, (onPrepend) => (
     new Promise((resolve) => loads.push({ sid, before, onPrepend, resolve }))
-  ), container);
+  ), container, rows);
   const observe = (cursor) => {
     const owner = window;
     paging.syncCursor(owner, cursor);
     return () => onHistorySentinel([{ isIntersecting: true }], {
-      container, paging, window: owner, visibleCount, hasEarlierMessages, historyCursor: cursor,
+      container, rows, paging, window: owner, visibleCount, hasEarlierMessages, historyCursor: cursor,
       sessionId: () => "a",
       setVisibleCount: (update) => { visibleCount = update(visibleCount); },
       loadOlderPage: (sid, before) => loadOlderPage(owner, sid, before),
@@ -28,10 +29,12 @@ function mount({ hasEarlierMessages = true } = {}) {
     loads, container, paging, observe,
     reachTop: observe("older"),
     replace: () => { window++; return observe("older"); },
-    scrollTo: (top) => { container.scrollTop = top; paging.track(container); },
-    layout: (height, messages = [], count = visibleCount) => {
+    scrollTo: (top) => { container.scrollTop = top; paging.track(container, rows); },
+    showRow: (entryId, top, bottom) => { rows.children = [{ dataset: { entryId }, getBoundingClientRect: () => ({ top, bottom }) }]; },
+    revealSideHistory: () => paging.revealSideHistory(window, container, rows),
+    layout: (height, messages = [], count = visibleCount, sideExpanded = false) => {
       container.scrollHeight = height;
-      paging.restore(container, count, messages);
+      paging.restore(container, count, messages, rows, sideExpanded);
     },
   };
 }
@@ -75,6 +78,34 @@ test("keeps the reader's own scrolling during an older page request and restores
   chat.layout(5600, [first, {}], 100);
   assert.equal(chat.container.scrollTop, 1520); // consumed once
   await settled();
+});
+
+test("an accepted page in an already-wide window anchors the rebuilt entry, not changes below it", async () => {
+  const chat = mount();
+  chat.showRow("initial", 95, 300);
+  chat.reachTop();
+  chat.showRow("reading", 80, 350);
+  chat.scrollTo(120);
+  const first = prepend(chat.loads[0]);
+  chat.showRow("reading", 2080, 2350);
+  chat.layout(6600, [{}, {}], 50); // the new geometry is not yet the accepted page
+  assert.equal(chat.container.scrollTop, 120);
+  chat.layout(6600, [first, {}], 50);
+  assert.equal(chat.container.scrollTop, 2120); // +2000 above, not +2600 total
+  await settled();
+});
+
+test("side history reveal keeps the first visible entry and waits for expansion to render", () => {
+  const chat = mount();
+  chat.showRow("side-answer", 115, 400);
+  chat.revealSideHistory();
+  chat.showRow("side-answer", 2115, 2400);
+  chat.layout(6000);
+  assert.equal(chat.container.scrollTop, 0);
+  chat.layout(6000, [], 50, true);
+  assert.equal(chat.container.scrollTop, 2000);
+  chat.layout(6000, [], 50, true);
+  assert.equal(chat.container.scrollTop, 2000);
 });
 
 test("a report before the next cursor renders does not fetch the landed page again", async () => {

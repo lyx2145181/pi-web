@@ -19,7 +19,7 @@ export const PI_DEFAULT_MODEL_PER_PROVIDER: Readonly<Record<string, string>> = {
   "deepseek": "deepseek-v4-pro",
   "google": "gemini-4-argon",
   "google-vertex": "gemini-4-argon",
-  "google-ai-ultra": "gemini-4-hydrogen",
+  "google-ai-ultra": "gemini-helium",
   "github-copilot": "gpt-6.1-sol",
   "openrouter": "moonshotai/kimi-k2.7-code",
   "vercel-ai-gateway": "zai/glm-5.3",
@@ -70,8 +70,7 @@ export async function hasAvailableModel(runtime: ModelRuntime): Promise<boolean>
 /**
  * The model pi's `/login` selects for `provider` when there was no model before the sign-in
  * (`completeProviderAuthentication()`): the provider's entry in pi's table, once it is
- * available. Otherwise pi selects nothing and says to use `/model`, except for Radius, whose
- * catalog varies by account: its first model.
+ * available. Otherwise pi selects nothing and says to use `/model`.
  */
 export function providerDefaultModel(
   provider: string,
@@ -79,16 +78,17 @@ export function providerDefaultModel(
 ): { provider: string; modelId: string } | null {
   const defaultId = PI_DEFAULT_MODEL_PER_PROVIDER[provider];
   if (!defaultId) return null;
-  const providerModels = available.filter((model) => model.provider === provider);
-  const model = providerModels.find((entry) => entry.id === defaultId)
-    ?? (provider === "radius" ? providerModels[0] : undefined);
-  return model ? { provider, modelId: model.id } : null;
+  return available.some((model) => model.provider === provider && model.id === defaultId)
+    ? { provider, modelId: defaultId }
+    : null;
 }
 
 // Abort the locked update without rewriting an existing preference.
 const alreadySelected = new Error("Default model already configured");
 
-/** OAuth login refreshed its own catalog. Seed only a genuinely unset default. */
+/** OAuth login refreshed its private catalog. Seed only a genuinely unset default.
+ * Account-specific recommendations remain the SDK's choice at session start.
+ */
 export async function saveProviderDefaultAfterAuth(
   runtime: ModelRuntime,
   provider: string,
@@ -96,6 +96,7 @@ export async function saveProviderDefaultAfterAuth(
 ): Promise<{ provider: string; modelId: string } | null> {
   if (hadModel) return null;
   try {
+    if (runtime.getProvider(provider)?.getDefaultModelId) return null;
     const model = providerDefaultModel(provider, await runtime.getAvailable());
     if (!model) return null;
     return await updateGlobalSettings(getGlobalSettingsPath(), (settings) => {

@@ -23,6 +23,53 @@ export function restoreScrollTop(scrollHeight: number, savedDistance: number): n
   return Math.max(0, scrollHeight - savedDistance);
 }
 
+/**
+ * Where the reader is while rows are about to land above them: the entry row at
+ * the top of the view, named by its entry id rather than its DOM node, and its
+ * offset from the view's top. A page that lands brings the turn's missing anchor
+ * and merges a leading segment into it, so React rebuilds that segment's DOM
+ * row; the entry id finds the row wherever it is. A reader at the tail (rows
+ * keep landing below them) falls back to the distance from the bottom, and so
+ * does a view with no entry row in it.
+ */
+export interface ScrollAnchor {
+  entryId: string | null;
+  offset: number;
+  distance: number;
+}
+
+/** The reader's place in the transcript, to put back once rows land above it. */
+export function captureScrollAnchor(container: ScrollContainer, rows: Element): ScrollAnchor {
+  const { scrollTop, clientHeight, scrollHeight } = container;
+  const distance = captureScrollDistance(scrollHeight, scrollTop);
+  const fromTheBottom = { entryId: null, offset: 0, distance };
+  if (isScrollAtTail(scrollTop, clientHeight, scrollHeight)) return fromTheBottom;
+  const viewportTop = container.getBoundingClientRect().top;
+  for (const row of Array.from(rows.children)) {
+    const entryId = (row as HTMLElement).dataset.entryId;
+    if (!entryId) continue;
+    const rect = row.getBoundingClientRect();
+    if (rect.top >= viewportTop + clientHeight) break;
+    if (rect.bottom > viewportTop + 1) return { entryId, offset: rect.top - viewportTop, distance };
+  }
+  return fromTheBottom;
+}
+
+/** Puts the reader back where they were: their entry row, else by the distance from the bottom. */
+export function restoreScrollAnchor(container: ScrollContainer, rows: Element, anchor: ScrollAnchor): void {
+  const row = anchor.entryId
+    ? Array.from(rows.children).find((child) => (child as HTMLElement).dataset.entryId === anchor.entryId)
+    : undefined;
+  if (row) {
+    container.scrollTop = Math.max(
+      0,
+      row.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop - anchor.offset,
+    );
+    return;
+  }
+  container.scrollTop = restoreScrollTop(container.scrollHeight, anchor.distance);
+}
+
 export function isScrollAtTail(
   scrollTop: number,
   clientHeight: number,
@@ -73,12 +120,12 @@ export function getPromptAnchorSpacerHeight(
   ));
 }
 
-type ScrollContainer = { scrollHeight: number; scrollTop: number };
-type RestoreAfter = { firstMessage: object } | { visibleCount: number };
-type ScrollAnchor = {
+type ScrollContainer = Pick<Element, "scrollHeight" | "scrollTop" | "clientHeight" | "getBoundingClientRect">;
+type RestoreAfter = { firstMessage: object } | { visibleCount: number } | { sideExpanded: true };
+type OwnedScrollAnchor = {
   window: number;
   container: ScrollContainer;
-  distance: number;
+  position: ScrollAnchor;
   after: RestoreAfter | null;
 };
 
@@ -86,7 +133,7 @@ type ScrollAnchor = {
 export class ChatHistoryPaging {
   private loading: { window: number } | null = null;
   private requested: { window: number; before: string } | null = null;
-  private anchor: ScrollAnchor | null = null;
+  private anchor: OwnedScrollAnchor | null = null;
 
   readonly getWindow: () => number;
 
@@ -122,10 +169,11 @@ export class ChatHistoryPaging {
     before: string,
     load: (onPrepend: (firstMessage: object) => void) => Promise<T>,
     container?: ScrollContainer | null,
+    rows?: Element | null,
   ): Promise<T | undefined> {
     if (!this.isCurrent(window)) return;
     const request = this.requested = { window, before };
-    const anchor = container ? this.capture(window, container, null) : null;
+    const anchor = container ? this.capture(window, container, rows, null) : null;
     let context: T | undefined;
     try {
       context = await load((firstMessage) => {
@@ -142,26 +190,36 @@ export class ChatHistoryPaging {
     }
   }
 
-  widen(window: number, container: ScrollContainer, visibleCount: number): void {
-    this.capture(window, container, { visibleCount });
+  widen(window: number, container: ScrollContainer, visibleCount: number, rows?: Element | null): void {
+    this.capture(window, container, rows, { visibleCount });
   }
 
-  private capture(window: number, container: ScrollContainer, after: RestoreAfter | null): ScrollAnchor {
-    return this.anchor = { window, container, after, distance: captureScrollDistance(container.scrollHeight, container.scrollTop) };
+  revealSideHistory(window: number, container: ScrollContainer, rows: Element | null): void {
+    this.capture(window, container, rows, { sideExpanded: true });
+  }
+
+  private capture(window: number, container: ScrollContainer, rows: Element | null | undefined, after: RestoreAfter | null): OwnedScrollAnchor {
+    return this.anchor = { window, container, after, position: this.capturePosition(container, rows) };
+  }
+
+  private capturePosition(container: ScrollContainer, rows?: Element | null): ScrollAnchor {
+    return rows ? captureScrollAnchor(container, rows) : {
+      entryId: null, offset: 0, distance: captureScrollDistance(container.scrollHeight, container.scrollTop),
+    };
   }
 
   cancelAnchor(window: number): void {
     if (this.anchor?.window === window) this.anchor = null;
   }
 
-  track(container: ScrollContainer): void {
+  track(container: ScrollContainer, rows?: Element | null): void {
     const anchor = this.anchor;
     if (anchor?.container === container && this.isCurrent(anchor.window) && !anchor.after) {
-      anchor.distance = captureScrollDistance(container.scrollHeight, container.scrollTop);
+      anchor.position = this.capturePosition(container, rows);
     }
   }
 
-  restore(container: ScrollContainer | null, visibleCount: number, messages: readonly object[]): void {
+  restore(container: ScrollContainer | null, visibleCount: number, messages: readonly object[], rows?: Element | null, sideExpanded = false): void {
     const anchor = this.anchor;
     if (!anchor) return;
     if (anchor.container !== container || !this.isCurrent(anchor.window)) {
@@ -173,15 +231,17 @@ export class ChatHistoryPaging {
     // Match the exact applied prepend, not an unrelated change in row count.
     if ("firstMessage" in after) {
       if (messages[0] !== after.firstMessage || visibleCount < messages.length) return;
-    } else if (visibleCount < after.visibleCount) return;
+    } else if ("visibleCount" in after ? visibleCount < after.visibleCount : !sideExpanded) return;
     this.anchor = null;
-    container.scrollTop = restoreScrollTop(container.scrollHeight, anchor.distance);
+    if (rows) restoreScrollAnchor(container, rows, anchor.position);
+    else container.scrollTop = restoreScrollTop(container.scrollHeight, anchor.position.distance);
   }
 }
 
 /** What the sentinel at the top of the message list acts on when it comes into view. */
 export interface HistorySentinelState {
   container: ScrollContainer;
+  rows?: Element | null;
   paging: ChatHistoryPaging;
   window: number;
   visibleCount: number;
@@ -200,7 +260,7 @@ export function onHistorySentinel(entries: readonly { isIntersecting: boolean }[
   if (!state.hasEarlierMessages) {
     // Loaded messages can render as multiple rows. Widen the window, then
     // renew the observer in case the sentinel stays in view.
-    paging.widen(window, container, getNextVisibleCount(state.visibleCount));
+    paging.widen(window, container, getNextVisibleCount(state.visibleCount), state.rows);
     state.setVisibleCount(getNextVisibleCount);
     return;
   }

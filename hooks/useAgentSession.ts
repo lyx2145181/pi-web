@@ -3,6 +3,7 @@
 import type { AgentWireEvent } from "@/lib/agent-events";
 import { useExtensionUi, type ExtensionUiDialogRequest } from "./useExtensionUi";
 import { useNoticeQueue } from "./useNoticeQueue";
+import { restoreHistoryUploads } from "@/lib/composer-images";
 import { useSessionEventStream, type EventStreamGraceCheck } from "./useSessionEventStream";
 import { useSessionModels, type NewSessionChoices, type SelectedModel, type ThinkingLevelOption } from "./useSessionModels";
 export type { NewSessionChoices, ThinkingLevelOption } from "./useSessionModels";
@@ -32,6 +33,7 @@ import {
 import { sessionViewReadUrl, snapshotOfSessionRead } from "@/lib/session-view-prefetch";
 import { clearDraft, getDraft, holdStoredDraft, parkedNewSessionDraftKey, rekeyDraft, restoreDraftSubmission, setDraft, type ChatDraft } from "@/lib/draft-store";
 import { getPreferredToolPreset, setPreferredToolPreset } from "@/lib/tool-preset-preference";
+import { workspaceKeyOf } from "@/lib/workspace-memory";
 import { CONFIGURED_TOOL_PRESET, getPresetFromToolNames, getToolNamesForPreset, type ToolEntry, type ToolPreset } from "@/lib/tool-presets";
 import type { SessionStatsInfo } from "@/lib/pi-types";
 import { mergeSessionStats, type SessionFileStats } from "@/lib/session-stats";
@@ -218,6 +220,8 @@ export interface UseAgentSessionOptions {
   /** Opens Settings on a section; a bare `/mcp` the built-in MCP extension owns opens Settings › MCP. */
   onOpenSettings?: (section: SettingsSection) => void;
   setToolPreset?: (preset: ToolPreset) => void;
+  /** The project a tool preset pick is remembered for (`workspaceKeyOf`); may still be the raw cwd for the first renders. */
+  projectKey?: string | null;
   /** A prompt was sent: the transcript anchors its message (useTranscriptScroll's `anchorPrompt`). */
   onPromptSent?: () => void;
   /** Streamed output arrived: the transcript follows it at the tail (`followLiveOutput`). */
@@ -271,7 +275,7 @@ export interface ChatInputHandle {
   setText: (text: string) => void;
   pasteText: (text: string) => void;
   insertIfEmpty: (content: string) => void;
-  replaceMessage: (message: UserMessage) => void;
+  prepareMessageReplacement: () => ((message: UserMessage) => boolean) | undefined;
   prependText: (text: string) => void;
   addImages: (files: File[]) => void;
   rekeyDraft: (previousKey: string, nextKey: string) => void;
@@ -390,7 +394,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     openExtensionUiCount, extensionDialog, waitingExtensionDialogCount, waitingCustomUis, longLivedCustomUis,
     extensionStatuses, extensionWidgets, extensionFooter, extensionHeader, webCardWaits, webCardFallbacks, webCardsRevision,
     handleExtensionUiRequest, removeExtensionDialog, extensionUiConnected, dropExtensionUiRequests, applyExtensionDisplays,
-    sendExtensionCustomInput, resizeExtensionCustomUi, answerWebCard, messageWebCard, fallBackWebCard,
+    sendExtensionCustomInput, resizeExtensionCustomUi, resizeExtensionFooter, answerWebCard, messageWebCard, fallBackWebCard,
   } = useExtensionUi({ sessionIdRef, addNotice, onAttentionNeeded, chatInputRef: opts.chatInputRef });
   // The id commands go to, as state: a fresh composer's session has one before the page's
   // `session` does (its first prompt may still be out, held by a command's custom UI).
@@ -506,10 +510,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const navigationWriteRef = useRef<Promise<boolean> | null>(null);
   const navigationIntentRef = useRef(0);
   const navigationConfirmingRef = useRef<number | null>(null);
+  const historyEditRequestRef = useRef<AbortController | null>(null);
+  const abortHistoryEditRequest = useCallback(() => {
+    historyEditRequestRef.current?.abort();
+    historyEditRequestRef.current = null;
+  }, []);
   const invalidateHistoryReads = useCallback(() => {
+    abortHistoryEditRequest();
     historyReadFloorRef.current = sessionReadSeqRef.current;
     ++historyWindowRef.current;
-  }, []);
+  }, [abortHistoryEditRequest]);
   const abandonHistory = useCallback(() => {
     ++navigationIntentRef.current;
     navigationConfirmingRef.current = null;
@@ -576,10 +586,28 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const setToolPresetState = opts.setToolPreset ?? setToolPreset;
   const existingSessionId = session?.id;
 
+  // The tool preset is remembered per project (#2204). A fresh composer's project can be known only
+  // after its first renders (a worktree's key is its cwd until the sidebar's listing answers): what
+  // was picked meanwhile is remembered for the real project too, else that project's pick is shown.
+  // An existing session shows the pick only until its own selection has loaded, so it reads it once.
+  const presetProjectKey = opts.projectKey ?? (session ? workspaceKeyOf(session) : newSessionCwd);
+  const presetProjectKeyRef = useRef(presetProjectKey);
+  const pickedToolPresetRef = useRef<ToolPreset | null>(null);
   useLayoutEffect(() => {
-    if (!existingSessionId && (!isNew || sessionIdRef.current)) return;
-    setToolPresetState(getPreferredToolPreset());
-  }, [existingSessionId, isNew, setToolPresetState]);
+    presetProjectKeyRef.current = presetProjectKey;
+    if (!presetProjectKey) return;
+    if (pickedToolPresetRef.current) {
+      setPreferredToolPreset(presetProjectKey, pickedToolPresetRef.current);
+      return;
+    }
+    // A session started, or starting, has the preset the composer showed then.
+    if (!isNew || sessionIdRef.current || ensuringNewSessionRef.current) return;
+    setToolPresetState(getPreferredToolPreset(presetProjectKey));
+  }, [isNew, presetProjectKey, setToolPresetState]);
+  useLayoutEffect(() => {
+    if (!existingSessionId || newSessionPromotedRef.current || !presetProjectKeyRef.current) return;
+    setToolPresetState(getPreferredToolPreset(presetProjectKeyRef.current));
+  }, [existingSessionId, setToolPresetState]);
 
   const composerDraftKey = session?.id ?? newSessionDraftKey ?? undefined;
 
@@ -628,12 +656,40 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setPendingHistoryEdit(session.id, entryId);
     setEditEntryId(entryId);
   }, [session?.id]);
-  const handleEditContent = useCallback((message: UserMessage, entryId: string) => {
-    if (!session?.id) return;
-    opts.chatInputRef?.current?.replaceMessage(message);
-    setEdit(entryId);
-  }, [opts.chatInputRef, session?.id, setEdit]);
-  const cancelEdit = useCallback(() => setEdit(null), [setEdit]);
+  const { t: translateHistoryEdit } = opts;
+  const handleEditContent = useCallback(async (message: UserMessage, entryId: string) => {
+    abortHistoryEditRequest();
+    const sid = session?.id;
+    const window = historyWindowRef.current;
+    const navigation = navigationIntentRef.current;
+    const run = sdkRunStartRef.current;
+    const isCurrent = () => sid && sessionHookMountedRef.current && sessionPropIdRef.current === sid
+      && sessionIdRef.current === sid && endedSessionRef.current !== sid && historyWindowRef.current === window
+      && navigationIntentRef.current === navigation && !navigationWriteRef.current && navigationConfirmingRef.current === null
+      && sdkRunStartRef.current === run && !agentRunningRef.current && !bashRunningRef.current && !isCompactingRef.current
+      && entryIdsRef.current.includes(entryId);
+    if (!isCurrent()) return;
+    const replace = opts.chatInputRef?.current?.prepareMessageReplacement();
+    if (!replace) return;
+
+    const request = new AbortController();
+    historyEditRequestRef.current = request;
+    try {
+      const hasDeferredImages = typeof message.content !== "string" && message.content.some(
+        (block) => block.type === "image" && "source" in block && typeof block.source.uploadBytes === "number",
+      );
+      const restored = hasDeferredImages ? await restoreHistoryUploads(message, request.signal) : message;
+      if (!request.signal.aborted && isCurrent() && replace(restored)) setEdit(entryId);
+    } catch {
+      if (!request.signal.aborted && isCurrent()) addNotice({ type: "error", message: translateHistoryEdit("files.imageLoadFailed") });
+    } finally {
+      if (historyEditRequestRef.current === request) historyEditRequestRef.current = null;
+    }
+  }, [abortHistoryEditRequest, addNotice, opts.chatInputRef, session?.id, setEdit, translateHistoryEdit]);
+  const cancelEdit = useCallback(() => {
+    abortHistoryEditRequest();
+    setEdit(null);
+  }, [abortHistoryEditRequest, setEdit]);
 
   const sessionStats = useMemo(() => {
     // Active time is a monotone sum over the session's entries, so of the two
@@ -888,13 +944,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     onPrepend?: (context: SessionData["context"]) => void;
   }) => {
     const generation = historyWindowRef.current;
-    const isCurrent = () => sessionHookMountedRef.current && sessionIdRef.current === sid && !options?.signal?.aborted
+    const isCurrent = () => sessionHookMountedRef.current && sessionIdRef.current === sid && endedSessionRef.current !== sid && !options?.signal?.aborted
       && !navigationWriteRef.current && historyWindowRef.current === generation
       && activeLeafIdRef.current === leafId && historyCursorRef.current === before;
     if (!before || !isCurrent()) return;
 
     try {
-      const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1" });
+      const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1", deferUploads: "1" });
       if (leafId) params.set("leafId", leafId);
       params.set("before", before);
       if (options?.tail) params.set("tail", String(options.tail));
@@ -1458,7 +1514,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (!idleMessageReadWanted(sid)) return;
     const generation = historyWindowRef.current;
     // `tail` counts user and assistant entries: 1 reads from the newest of them to the leaf.
-    const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1", tail: "1" });
+    const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1", deferUploads: "1", tail: "1" });
     const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/context?${params}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const { context, leafId } = await res.json() as { context: SessionData["context"]; leafId?: string | null };
@@ -1516,10 +1572,26 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // The owner leaves the session (a fresh composer, or the tab closes) and this view
         // unmounts; until then nothing reconnects, which would start the runtime again.
         endedSessionRef.current = sid;
+        abandonHistory();
         cancelEventStreamGrace();
         closeEvents();
         deleteSessionViewSnapshot(sid);
         onSessionEnded?.(sid);
+        return;
+      }
+      case "session_replaced": {
+        // An extension command's ctx.newSession() (#2155): the page goes to the new session as
+        // after a fork, the composer's draft with it; this session closes once the command ends.
+        const sid = sessionIdRef.current;
+        if (!sid || event.sessionId !== sid || typeof event.newSessionId !== "string" || !event.newSessionId) return;
+        endedSessionRef.current = sid;
+        abandonHistory();
+        cancelEventStreamGrace();
+        closeEvents();
+        const input = opts.chatInputRef?.current;
+        if (input) input.rekeyDraft(sid, event.newSessionId);
+        else rekeyDraft(sid, event.newSessionId);
+        onSessionForked?.(event.newSessionId);
         return;
       }
       case "connected": {
@@ -1875,10 +1947,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         removeExtensionDialog(event.id);
         break;
     }
-  }, [addNotice, applyExtensionDisplays, applyLiveState, applyLiveUsage, applyQueue, beginLiveStateRead, cancelEventStreamGrace, closeEvents, dispatch, extensionUiConnected, handleExtensionUiRequest, invalidateRunReads, loadSession, markPromptLanded, notifyPromptStage, onAgentEnd, onSessionEnded, onToolEnd, opts.chatInputRef, onStreamOutput, refreshContextUsage, removeExtensionDialog, scheduleEventStreamClose, settleUiStage]);
+  }, [abandonHistory, addNotice, applyExtensionDisplays, applyLiveState, applyLiveUsage, applyQueue, beginLiveStateRead, cancelEventStreamGrace, closeEvents, dispatch, extensionUiConnected, handleExtensionUiRequest, invalidateRunReads, loadSession, markPromptLanded, notifyPromptStage, onAgentEnd, onSessionEnded, onSessionForked, onToolEnd, opts.chatInputRef, onStreamOutput, refreshContextUsage, removeExtensionDialog, scheduleEventStreamClose, settleUiStage]);
   handleAgentEventRef.current = handleAgentEvent;
 
   const handleSend = useCallback(async (message: string, images?: AttachedImage[]) => {
+    abortHistoryEditRequest();
     const trimmedMessage = message.trim();
     if (!trimmedMessage && !images?.length) return;
     const isBashCommand = !images?.length && trimmedMessage.startsWith("!");
@@ -2051,7 +2124,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setAgentPhase(null);
       dispatch({ type: "end" });
     }
-  }, [isNew, newSessionCwd, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, waitForPromptSettlement, addNotice, releaseUnconfirmedSend, cancelEventStreamGrace, closeEvents, composerDraftKey, dispatch, reconcileAgentState, restoreSubmission, editEntryId, setEdit, translate, setPendingModel, onPromptSent]);
+  }, [abortHistoryEditRequest, isNew, newSessionCwd, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, waitForPromptSettlement, addNotice, releaseUnconfirmedSend, cancelEventStreamGrace, closeEvents, composerDraftKey, dispatch, reconcileAgentState, restoreSubmission, editEntryId, setEdit, translate, setPendingModel, onPromptSent]);
 
   const executeBash = useCallback(async (command: string, excludeFromContext: boolean) => {
     if (bashRunningRef.current) return;
@@ -2545,7 +2618,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const handleToolPresetChange = useCallback(async (preset: ToolPreset) => {
     const toolNames = getToolNamesForPreset(preset);
-    setPreferredToolPreset(preset);
+    pickedToolPresetRef.current = preset;
+    if (presetProjectKeyRef.current) setPreferredToolPreset(presetProjectKeyRef.current, preset);
     setToolPresetState(preset);
     const sid = sessionIdRef.current ?? await ensuringNewSessionRef.current;
     if (!sid) {
@@ -2778,7 +2852,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     retryInfo, contextUsage, systemPrompt, forkingEntryId,
     isCompacting, compactError, compactResult, currentModel, displayModel, modelSwitching, sessionStats, autoCompactionEnabled,
     slashCommands, slashCommandsLoading, queuedMessages,
-    notices, extensionDialog, waitingExtensionDialogCount, waitingCustomUis, longLivedCustomUis, extensionStatuses, extensionWidgets, extensionFooter, extensionHeader, respondToExtensionUi, sendExtensionCustomInput, resizeExtensionCustomUi,
+    notices, extensionDialog, waitingExtensionDialogCount, waitingCustomUis, longLivedCustomUis, extensionStatuses, extensionWidgets, extensionFooter, extensionHeader, respondToExtensionUi, sendExtensionCustomInput, resizeExtensionCustomUi, resizeExtensionFooter,
     webCardWaits, webCardFallbacks, webCardsRevision, answerWebCard, messageWebCard, fallBackWebCard, commandSessionId,
     isAutoModelSelection: isNew && newSessionModel === null,
     isAutoThinkingSelection: isNew && newSessionThinkingLevel === null,

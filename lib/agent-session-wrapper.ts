@@ -275,6 +275,7 @@ const COMMAND_RULES: Readonly<Record<string, CommandRule>> = {
   extension_ui_response: { readOnly: true },
   extension_ui_input: { readOnly: true },
   extension_ui_resize: { readOnly: true },
+  extension_footer_resize: { readOnly: true },
   custom_ui_result: { readOnly: true },
   custom_ui_message: { readOnly: true },
   fork: { copiesSession: true },
@@ -1924,6 +1925,11 @@ export class AgentSessionWrapper {
         return null;
       }
 
+      case "extension_footer_resize": {
+        this.ui.resizeExtensionFooter(command.columns);
+        return null;
+      }
+
       case "custom_ui_result": {
         this.ui.settleClaimedCustomUi(command.id, command.value);
         return null;
@@ -2576,6 +2582,7 @@ export class AgentSessionWrapper {
         const agent = this.inner.agent as { waitForIdle?: () => Promise<void> };
         await agent.waitForIdle?.();
       },
+      // A replacement can ask for UI during binding. Defer handoff until attachment and setup can both be fenced.
       newSession: async () => ({ cancelled: true }),
       fork: async () => ({ cancelled: true }),
       // Every option goes through, as pi's TUI and RPC modes pass them.

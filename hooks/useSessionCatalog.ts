@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { noteRunningPoll } from "@/lib/page-debug";
+import { getRecentProjects } from "@/lib/project-groups";
 import { createServerClock } from "@/lib/unread-markers";
 import type { SessionInfo } from "@/lib/types";
 
@@ -34,19 +35,63 @@ export function sameIdsOr(previous: Set<string>, ids: readonly string[]): Set<st
   return previous;
 }
 
+type ListedCatalog = { sessions: SessionInfo[]; summary: boolean };
+
+/** Restore or choose a project only from a server snapshot, never from local rows. */
+export function useInitialCatalogSelection({
+  listedCatalog, loading, selectedCwd, initialSessionId, skip,
+  setSelectedCwd, onSelectSession, onMissing,
+}: {
+  listedCatalog: ListedCatalog | null;
+  loading: boolean;
+  selectedCwd: string | null;
+  initialSessionId?: string | null;
+  skip?: boolean;
+  setSelectedCwd: (cwd: string) => void;
+  onSelectSession: (session: SessionInfo, initial?: boolean) => void;
+  onMissing: () => void;
+}) {
+  const restoredRef = useRef(false);
+  useEffect(() => {
+    if (loading || !listedCatalog || skip || selectedCwd !== null) return;
+
+    if (initialSessionId && !restoredRef.current) {
+      const target = listedCatalog.sessions.find((session) => session.id === initialSessionId);
+      // A bounded header scan can find the target but cannot rule it out.
+      if (!target && listedCatalog.summary) return;
+      restoredRef.current = true;
+      if (target) {
+        setSelectedCwd(target.cwd);
+        onSelectSession(target, true);
+        return;
+      }
+      onMissing();
+    }
+    const projects = getRecentProjects(listedCatalog.sessions);
+    if (projects.length > 0) setSelectedCwd(projects[0].root);
+  }, [listedCatalog, loading, selectedCwd, initialSessionId, skip, setSelectedCwd, onSelectSession, onMissing]);
+  return restoredRef;
+}
+
 export interface SessionCatalogOptions {
   /** Bumped after a change the server already invalidated the list for: the list reloads. */
   refreshKey: number | undefined;
+  /** A summary can restore this session but cannot conclusively rule it out. */
+  initialSessionId?: string | null;
   /** Pins and archive changed in another window, at this revision (useSessionUiState). */
   noteUiRevision: (revision: number | null | undefined) => void;
   /** Each list loaded, when it lands. */
   onSessionsLoaded?: (sessions: SessionInfo[]) => void;
 }
 
-export function useSessionCatalog({ refreshKey, noteUiRevision, onSessionsLoaded }: SessionCatalogOptions) {
+export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision, onSessionsLoaded }: SessionCatalogOptions) {
+  const initialSessionIdRef = useRef(initialSessionId);
+  initialSessionIdRef.current = initialSessionId;
   const onSessionsLoadedRef = useRef(onSessionsLoaded);
   onSessionsLoadedRef.current = onSessionsLoaded;
   const [allSessions, setAllSessions] = useState<SessionInfo[]>([]);
+  // Unlike allSessions, this snapshot never includes optimistic rows.
+  const [listedCatalog, setListedCatalog] = useState<ListedCatalog | null>(null);
   // Tracked in a ref only: the version is compared against the polled value to
   // decide whether the list needs reloading, and no render reads it.
   const sessionListVersionRef = useRef<number | null>(null);
@@ -97,12 +142,16 @@ export function useSessionCatalog({ refreshKey, noteUiRevision, onSessionsLoaded
         completionNotificationSuppressedSessionIds?: string[];
       };
       if (loadId !== sessionLoadIdRef.current) return false;
-      sessionListVersionRef.current = data.sessionListVersion;
-      setAllSessions(data.sessions);
-      alongside?.();
+      if (!Array.isArray(data.sessions) || !Number.isFinite(data.sessionListVersion)) {
+        throw new Error("Invalid session catalog response");
+      }
       // A summary row whose file changed since the last scan is the only one
       // without its details; the others were checked against their file's stat.
       const needsDetails = data.sessions.some((session) => session.detailsPending === true);
+      sessionListVersionRef.current = data.sessionListVersion;
+      setAllSessions(data.sessions);
+      setListedCatalog({ sessions: data.sessions, summary });
+      alongside?.();
       if (!summary || !needsDetails) setSessionDetailsLoaded(true);
       // Treat the fetched running set as an initial fallback only. Once the
       // lightweight poll is live, a slow session-list fetch cannot overwrite it.
@@ -116,9 +165,14 @@ export function useSessionCatalog({ refreshKey, noteUiRevision, onSessionsLoaded
       }
       onSessionsLoadedRef.current?.(data.sessions);
       setError(null);
-      return needsDetails;
+      const restoreId = initialSessionIdRef.current;
+      return summary && (needsDetails || Boolean(restoreId && !data.sessions.some((session) => session.id === restoreId)));
     } catch (e) {
-      if (loadId === sessionLoadIdRef.current) setError(String(e));
+      if (loadId === sessionLoadIdRef.current) {
+        // A failed full read after a summary must still retry at the same version.
+        sessionListVersionRef.current = null;
+        setError(String(e));
+      }
       return false;
     } finally {
       if (loadId === sessionLoadIdRef.current) setLoading(false);
@@ -134,12 +188,12 @@ export function useSessionCatalog({ refreshKey, noteUiRevision, onSessionsLoaded
     if (isFirst) {
       // Header/stat metadata is enough to select the URL session and paint the
       // sidebar. Hydrate exact counts, names, and first messages once the
-      // selected chat has had a chance to start loading, and only when the
-      // summary has rows a full scan still owes.
+      // selected chat has had a chance to start loading. Also load the full
+      // catalog if the bounded summary scan could not find the restore target.
       initialSummaryStartedAtRef.current = Date.now();
-      void loadSessions(true, false, true).then((needsDetails) => {
+      void loadSessions(true, false, true).then((needsFullList) => {
         initialSummaryStartedAtRef.current = null;
-        if (!active || !needsDetails) return;
+        if (!active || !needsFullList) return;
         detailsHydrationTimerRef.current = setTimeout(() => {
           detailsHydrationTimerRef.current = null;
           if (active) void loadSessions(false, true);
@@ -271,7 +325,7 @@ export function useSessionCatalog({ refreshKey, noteUiRevision, onSessionsLoaded
   }, [loadSessions, noteUiRevision]);
 
   return {
-    allSessions, setAllSessions, loading, sessionDetailsLoaded, error,
+    allSessions, setAllSessions, listedCatalog, loading, sessionDetailsLoaded, error,
     runningSessionIds, awaitingInputSessionIds, subagentsActiveSessionIds,
     loadSessions,
     /** When the running sets were last observed, on this page's clock (see the sidebar's markers). */

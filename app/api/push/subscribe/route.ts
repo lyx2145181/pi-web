@@ -22,7 +22,11 @@ function isValidSubscription(subscription: Partial<PushSubscriptionRecord> | und
 export async function POST(req: Request): Promise<Response> {
   let body: SubscribeRequestBody;
   try {
-    body = await req.json();
+    const parsed: unknown = await req.json();
+    if (typeof parsed !== "object" || parsed === null) {
+      return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+    }
+    body = parsed;
   } catch {
     return Response.json({ error: "Invalid JSON body" }, { status: 400 });
   }

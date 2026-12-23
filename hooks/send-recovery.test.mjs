@@ -107,11 +107,13 @@ async function setup({ fresh = false, context } = {}) {
     }
     return json({});
   };
+  const chatInputRef = { current: null };
   const hook = renderHook(useAgentSession, fresh
     ? { session: null, newSessionCwd: "/project", newSessionDraftKey: "new:draft", t }
     : {
         session: { id: "A", cwd: "/project", path: "/A.jsonl", name: "A" }, newSessionCwd: null, newSessionDraftKey: null, t,
         onBranchDataChange: (_tree, _leaf, change) => { server.leafChange = change; },
+        chatInputRef,
       });
   await settle();
   hook.flush();
@@ -155,7 +157,7 @@ async function setup({ fresh = false, context } = {}) {
     // A cached view would open the next test's session on this one's messages.
     for (const key of ["A", "s1"]) deleteSessionViewSnapshot(key);
   };
-  return { hook, sid, server, prompts, connect, tick, emit, answer, notices, bubble, cachedBubble, unmount, teardown };
+  return { hook, chatInputRef, sid, server, prompts, connect, tick, emit, answer, notices, bubble, cachedBubble, unmount, teardown };
 }
 
 async function withSetup(options, body) {
@@ -394,7 +396,9 @@ test("editing does not send on another branch after a newer navigation supersede
     env.server.response.resolve();
     env.server.holdSummary = { leafId: "e1", started, release };
     env.server.branchContext = { messages: [earlier], entryIds: ["e1"] };
+    env.chatInputRef.current = { prepareMessageReplacement: () => () => true };
     env.hook.result.handleEditContent(earlier, "e1");
+    env.chatInputRef.current = null;
     env.hook.flush();
     const sending = env.hook.result.handleSend("changed draft");
     await started.promise;

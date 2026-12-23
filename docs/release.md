@@ -1,6 +1,6 @@
 # Release Checklist
 
-> **Upstream only.** This checklist assumes `origin` is [agegr/pi-web](https://github.com/agegr/pi-web). Do not run these release commands against the fork. This fork retains the desktop build scripts but not the macOS or Windows release workflows. Its existing release automation is unchanged.
+> **Upstream only.** This checklist assumes `origin` is [agegr/pi-web](https://github.com/agegr/pi-web). Do not run these release commands against the fork. This fork retains the desktop build scripts and `site/` source, but does not adopt the upstream macOS, Windows, or home-page release workflows. Its existing release automation is unchanged.
 
 Upstream publishes the following artifacts for each release:
 
@@ -109,7 +109,7 @@ gh run list --workflow windows-app.yml --limit 1
 gh run watch <run-id> --exit-status
 ```
 
-The same push to `main` also redeploys the demo (`demo-pages.yml`), since the release commit changes `package.json`.
+Upstream's same push to `main` also redeploys the home page and the demo, since the release commit changes `package.json`. The [upstream Pages workflow at v0.24.1](https://github.com/agegr/pi-web/blob/v0.24.1/.github/workflows/site-pages.yml) places the static home page at the Pages root, the generated `site/scene/dist/scene.mjs` beside it as `scene.mjs`, and the exported demo at `demo/`. This describes upstream deployment, not a workflow enabled by this fork.
 
 Notes:
 
@@ -291,7 +291,7 @@ for tag in <version> <major>.<minor> latest; do
 done
 ```
 
-Check that the README's desktop download links resolve:
+Check that the desktop download links, which the README and the home page share, resolve:
 
 ```bash
 for zip in macos-arm64 macos-x64 windows-x64 windows-arm64; do
@@ -309,6 +309,7 @@ Expected:
 - npm exact version resolves and `latest` points at it (allow a few minutes, see step 3).
 - Every image tag answers `200`.
 - Every desktop download link answers `302` (a redirect to the zip), not `404`.
+- The home page (https://agegr.github.io/pi-web/) links “What's new in `v<version>`” above its title.
 - `git ls-remote --tags origin` shows no tag you did not mean to publish.
 - `main` is aligned with `origin/main`.
 - `HEAD` points at the release commit and `v<version>` tag.

@@ -10,6 +10,7 @@ import { createReadOnlyMcpPolicyExtension } from "./mcp-read-only-policy";
 import type { SubagentMcpServerRef } from "./subagents";
 import { CODEMODE_EXTENSION_PATH, MCP_EXTENSION_PATH, TOOL_SEARCH_EXTENSION_PATH } from "./mcp-command";
 import { llamaCppExtension } from "./pi-sdk-internals";
+import { createProjectCommandShellExtensions, preferUserProjectCommandExtensions } from "./project-command-env";
 
 /**
  * The shared host admission predicate. `declare` gates builtin discovery/active
@@ -138,8 +139,24 @@ export async function createSubagentSessionServices(options: CreateAgentSessionS
     },
   }) : undefined;
   const admitHost = subagentHostToolAdmission(policy, builtins?.mcpHost);
+  let shellSettings = source;
+  const shellExtensions = createProjectCommandShellExtensions({
+    cwd,
+    settings: {
+      getShellPath: () => shellSettings.getShellPath(),
+      getShellCommandPrefix: () => shellSettings.getShellCommandPrefix(),
+    },
+    tools: policy.builtinTools ?? policy.tools ?? [],
+  });
+  const extensionsOverride = options.resourceLoaderOptions?.extensionsOverride;
   options = { ...options, resourceLoaderOptions: { ...options.resourceLoaderOptions,
+    ...(shellExtensions.length ? {
+      // Restricted selections admit paths before loading; only those modules can replace the host shell.
+      extensionsOverride: (base: Parameters<typeof preferUserProjectCommandExtensions>[0]) =>
+        preferUserProjectCommandExtensions(extensionsOverride ? extensionsOverride(base) : base),
+    } : {}),
     extensionFactories: [
+      ...shellExtensions,
       // Provider-only: All extensions admits it, None/Selected never imports an unselected
       // factory. Resolve the real scoped switch on every reload, before transient clearing.
       ...(selections.extensions === true ? [{ ...llamaCppExtension, factory: async (pi: Parameters<ExtensionFactory>[0]) => {
@@ -191,6 +208,7 @@ export async function createSubagentSessionServices(options: CreateAgentSessionS
   }
 
   const settingsManager = createSubagentMemorySettings(source);
+  shellSettings = settingsManager;
   const extensionPaths: string[] = [];
   const skillPaths: string[] = [];
   let approvedSkills: SubagentResourceItem[] = [];

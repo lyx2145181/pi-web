@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { existsSync, readFileSync, statSync } from "fs";
 import { basename, dirname, extname, join, relative, sep } from "node:path";
 import {
+  CONFIG_DIR_NAME,
   DefaultPackageManager,
   getAgentDir,
   SettingsManager,
@@ -30,7 +31,7 @@ import { errorMessage } from "@/lib/errors";
 
 export const dynamic = "force-dynamic";
 
-type PluginAction = "install" | "remove" | "update" | "disable" | "enable";
+type PluginAction = "install" | "remove" | "update" | "disable" | "enable" | "disable-extension" | "enable-extension";
 
 function emptyCounts(): PluginResourceCounts {
   return { extensions: 0, skills: 0, prompts: 0, themes: 0 };
@@ -162,6 +163,64 @@ async function removePackage(
   await packageManager.remove(source, { local: scope === "project" });
   if (scope === "project") settingsManager.setProjectPackages(next);
   else settingsManager.setPackages(next);
+  await settingsManager.flush();
+  const [failed] = settingsManager.drainErrors();
+  if (failed) throw new Error(failed.path ? `${failed.path}: ${failed.error.message}` : failed.error.message);
+  return true;
+}
+
+/**
+ * Switches one standalone extension the way pi's `pi config` does
+ * (`toggleTopLevelResource()` in its config selector): the pattern is the
+ * extension's path relative to its base dir (the auto-discovery folder's, or
+ * the scope's settings folder: the agent dir or the project's `.pi`); exact
+ * overrides of that target go (plain entries and wider exclusions stay), and one
+ * `+pattern` or `-pattern` is appended to the scope's `extensions`. Only an
+ * extension the scope lists is written, never a path the request makes up.
+ * Returns false when the scope lists no such extension.
+ */
+async function setStandaloneExtensionEnabled(
+  packageManager: DefaultPackageManager,
+  settingsManager: SettingsManager,
+  { cwd, agentDir, path, scope, enabled }: {
+    cwd: string;
+    agentDir: string;
+    path: string;
+    scope: PluginScope;
+    enabled: boolean;
+  },
+): Promise<boolean> {
+  const resolved = await packageManager.resolve(async () => "skip");
+  const resource = resolved.extensions.find((item) => (
+    item.metadata.origin === "top-level"
+    && toPluginScope(item.metadata.scope) === scope
+    && item.path === path
+  ));
+  if (!resource) return false;
+  const baseDir = resource.metadata.baseDir ?? (scope === "project" ? join(cwd, CONFIG_DIR_NAME) : agentDir);
+  const pattern = resource.metadata.source === "builtin" ? resource.path : relative(baseDir, resource.path);
+  const settings = scope === "project" ? settingsManager.getProjectSettings() : settingsManager.getGlobalSettings();
+  // A plain entry is what lists a settings path; dropping it with the
+  // overrides (as the TUI's user-scope toggle does) would drop the extension
+  // itself, leaving nothing to switch back on. Only overrides go, as in pi's
+  // project-scope override (`setProjectTopLevelOverride()`).
+  // Pi accepts scope-relative and absolute exact targets, with an optional
+  // leading `./` or `.\`. Compare spellings of the SDK-listed path,
+  // not realpaths or arbitrary request paths. A leading '-' wins in the SDK
+  // even when the new '+' is appended after it.
+  const posix = (value: string) => value.split(sep).join("/");
+  const targets = new Set([posix(pattern), posix(resource.path)]);
+  const next = (settings.extensions ?? []).filter((entry) => {
+    if (!/^[!+-]/.test(entry)) return true;
+    const target = posix(entry.slice(1).replace(/^\.[/\\]/, ""));
+    // '!' supports glob exclusions; do not remove a rule that can affect
+    // other resources even when the target's filename contains glob syntax.
+    if (entry.startsWith("!") && (/^[!#]/.test(target) || /[\\*?\[\]{}()]/.test(target))) return true;
+    return !targets.has(target);
+  });
+  next.push(`${enabled ? "+" : "-"}${pattern}`);
+  if (scope === "project") settingsManager.setProjectExtensionPaths(next);
+  else settingsManager.setExtensionPaths(next);
   await settingsManager.flush();
   const [failed] = settingsManager.drainErrors();
   if (failed) throw new Error(failed.path ? `${failed.path}: ${failed.error.message}` : failed.error.message);
@@ -348,6 +407,9 @@ function collectResources(paths: ResolvedPaths): {
       kind: "extension",
       scope: toPluginScope(resource.metadata.scope),
       enabled: resource.enabled,
+      description: resource.metadata.source === "builtin"
+        ? undefined
+        : readPackageMetadata(resource.path).description?.trim() || undefined,
     }));
   totals.extensions += standaloneExtensions.filter((extension) => extension.enabled).length;
   return { countsByPackage, resourcesByPackage, standaloneExtensions, totals };
@@ -446,6 +508,8 @@ export async function GET(req: Request) {
 // POST /api/plugins body: { action, source?, scope?, cwd }
 // enable/disable also take { packages: [{ source, scope }] } in place of
 // source/scope and add per-package `results` to the response.
+// enable-extension/disable-extension take { path, scope }: a standalone
+// extension's path as the listing reports it.
 export async function POST(req: Request) {
   if (!isApiRequestAllowed(req)) {
     return NextResponse.json({ error: "Untrusted API request" }, { status: 403 });
@@ -460,6 +524,7 @@ export async function POST(req: Request) {
       source?: string;
       scope?: PluginScope;
       packages?: unknown;
+      path?: unknown;
       cwd?: string;
     };
     if (!body.cwd) return NextResponse.json({ error: "cwd required" }, { status: 400 });
@@ -526,6 +591,30 @@ export async function POST(req: Request) {
       // source as CLI input relative to the cwd (see removePackage), so a local
       // entry stored relative to its settings folder would not be found.
       if (!source || !isLocalPackageSource(source)) await packageManager.update(source);
+    } else if (body.action === "disable-extension" || body.action === "enable-extension") {
+      if (typeof body.path !== "string" || !body.path) {
+        return NextResponse.json({ error: "path required" }, { status: 400 });
+      }
+      const enabled = body.action === "enable-extension";
+      const found = await setStandaloneExtensionEnabled(packageManager, settingsManager, {
+        cwd: body.cwd,
+        agentDir,
+        path: body.path,
+        scope,
+        enabled,
+      });
+      if (!found) {
+        return NextResponse.json({ error: `No matching extension found for ${body.path}` }, { status: 404 });
+      }
+      // Confirm the effective state in the same fresh SDK listing we return.
+      // A successful settings write is not proof the override took effect.
+      const result = await readPlugins(body.cwd);
+      if (!result.standaloneExtensions.some((extension) => (
+        extension.path === body.path && extension.scope === scope && extension.enabled === enabled
+      ))) {
+        return NextResponse.json({ error: "Could not confirm the requested extension state" }, { status: 409 });
+      }
+      return NextResponse.json(result);
     } else if (body.action === "disable") {
       if (!source) return NextResponse.json({ error: "source required" }, { status: 400 });
       setPackagesDisabled(settingsManager, [source], scope, true);

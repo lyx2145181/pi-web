@@ -39,7 +39,7 @@ import { subagentToolExclusions, subagentToolPolicy } from "./subagent-tool-poli
 import { resolveShellTools } from "./powershell-settings";
 import { isBuiltInSubagentsEnabled, readSubagentSettings } from "./subagent-settings";
 import { SubagentQueue } from "./subagent-queue";
-import { addWorktree, removeWorktree } from "./worktree";
+import { addWorktree, isWorktreeRoot, removeWorktree } from "./worktree";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { writeUnflushedSession } from "./session-file-write";
@@ -660,9 +660,11 @@ function expectedSubagentModel(
  * refuses a child whose tools can write files or run commands: the child would do what the
  * pin keeps the parent from doing. Read-only profiles (explore, plan) and chat-only ones run.
  */
-function refuseWriteCapableChild(parentContext: StartSubagentRequest["parentContext"], name: string, tools: () => readonly string[]): void {
+function refuseWriteCapableChild(parentContext: StartSubagentRequest["parentContext"], name: string, tools: () => readonly string[], createsWorktree = false): void {
   const selection = readSessionToolSelection(parentContext.sessionManager.getEntries());
   if (!isReadOnlySelection(selection)) return;
+  // A new branch and checkout mutate the repository even for a read-only child.
+  if (createsWorktree) throw new Error("This session uses a read-only tool selection, so it cannot create a git worktree for an isolated subagent. Omit isolation: \"worktree\", or switch the session to a preset that allows changes.");
   // Looked up only under a read-only pin, so other parents never ask a reopened child for its tools.
   const writing = tools().filter(isWriteCapableTool);
   if (writing.length === 0) return;
@@ -894,18 +896,21 @@ export function createSubagentController(
     try {
       const profile = resolveSubagentProfile(parent.cwd, request.profile);
       if (!profile) throw new Error(`Unknown or disabled subagent profile: ${request.profile}`);
-      refuseWriteCapableChild(request.parentContext, profile.name, () => profile.tools);
-
-      const parentModelRuntime = childModelRuntime(parent);
-
       const runInBackground = request.runInBackground ?? profile.runInBackground;
       const isolation = profile.isolation === "off" ? undefined : request.isolation ?? profile.isolation;
+      refuseWriteCapableChild(request.parentContext, profile.name, () => profile.tools, isolation === "worktree");
+
+      const parentModelRuntime = childModelRuntime(parent);
       // Sized by the window of the model expected to read the copy, and refused before a worktree
       // or child session exists.
       const inputFiles = loadSubagentInputFiles(parent.cwd, request.inputFiles ?? [], subagentInputLimits(
         expectedSubagentModel(parentModelRuntime, profile, request.model, parent.inner.model),
       ));
       if (isolation === "worktree") {
+        // Match /api/worktrees: verify the root before checking out an enclosing repository.
+        if (await isWorktreeRoot(parent.cwd) !== true) {
+          throw new Error("Worktree isolation can only be used from a repository or worktree root");
+        }
         isolatedWorktree = await addWorktree(parent.cwd, `pi-web-agent-${randomUUID()}`);
       }
       const childCwd = isolatedWorktree?.path ?? parent.cwd;
