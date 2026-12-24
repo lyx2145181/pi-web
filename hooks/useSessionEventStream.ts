@@ -63,7 +63,7 @@ export interface UseSessionEventStreamOptions {
    * nothing then. A throw checks again later.
    */
   checkGraceEnd: (sid: string, isCurrent: () => boolean) => Promise<EventStreamGraceCheck>;
-  /** A released stream opened again, or a dropped one reconnected: read what it missed. */
+  /** A released stream opened again, a dropped one reconnected, or a read got no answer: read what was missed. */
   onReattached: (sid: string) => void;
   /** Registers the debug panel's reader of this page's stream and lease. */
   onDebugSnapshotReaderChange?: (reader: (() => DebugClientSession) | null) => void;
@@ -119,7 +119,7 @@ export function useSessionEventStream(options: UseSessionEventStreamOptions) {
     eventConnectionRef.current = new AgentEventConnection({
       createSource: (sid) => trackEventSource(
         "agent",
-        new EventSource(`/api/agent/${encodeURIComponent(sid)}/events?holder=${encodeURIComponent(pageId())}`),
+        new EventSource(`/api/agent/${encodeURIComponent(sid)}/events?holder=${encodeURIComponent(pageId())}&outputDeltas=1`),
         sid,
       ),
       // The wire boundary: the stream's JSON is the server's `AgentWireEvent`.
@@ -162,6 +162,11 @@ export function useSessionEventStream(options: UseSessionEventStreamOptions) {
 
   const maintainEventsConnected = useCallback((sid: string) => {
     eventConnectionRef.current!.maintain(sid);
+  }, []);
+
+  // A read of the session got no answer: read again (`onReattached`) once the stream has the server.
+  const readAgain = useCallback((sid: string) => {
+    eventConnectionRef.current!.readAgain(sid);
   }, []);
 
   // Keep the selected session's stream open even while its agent is idle. The
@@ -473,5 +478,6 @@ export function useSessionEventStream(options: UseSessionEventStreamOptions) {
     cancelEventStreamGrace,
     scheduleEventStreamClose,
     withSessionStartStream,
+    readAgain,
   };
 }

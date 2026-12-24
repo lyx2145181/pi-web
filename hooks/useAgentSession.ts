@@ -31,6 +31,8 @@ import {
   snapshotCoversLoadedEntries,
 } from "@/lib/session-view-cache";
 import { sessionViewReadUrl, snapshotOfSessionRead } from "@/lib/session-view-prefetch";
+import { fromLoadedStart, VISIBLE_PAGE_SIZE } from "@/lib/chat-lazy-load";
+import type { EntryLabels } from "@/lib/entry-labels";
 import { clearDraft, getDraft, holdStoredDraft, parkedNewSessionDraftKey, rekeyDraft, restoreDraftSubmission, setDraft, type ChatDraft } from "@/lib/draft-store";
 import { getPreferredToolPreset, setPreferredToolPreset } from "@/lib/tool-preset-preference";
 import { workspaceKeyOf } from "@/lib/workspace-memory";
@@ -41,7 +43,7 @@ import { formatSessionSummary } from "@/lib/session-stats-format";
 import { userMessageKey } from "@/lib/prompt-recovery";
 import { carryMessageKeys, messageRenderKeys, withLiveUserEntryId, type DeliveredUserMessage } from "@/lib/message-keys";
 import { createIdleMessageReads, entriesAfter } from "@/lib/idle-message-read";
-import { isHiddenCustomMessage } from "@/lib/message-display";
+import { isBlankUserMessage, isHiddenCustomMessage } from "@/lib/message-display";
 import type { DebugClientSession } from "@/lib/debug-types";
 import { peekPageId } from "@/lib/page-debug";
 import type { Translate } from "@/lib/i18n/types";
@@ -70,6 +72,8 @@ export interface SessionData {
   snapshotRevision?: string | null;
   /** "summary" when `tree` carries the body-free navigation format. */
   treeFormat?: "summary";
+  /** pi's entry labels, by the id of the entry each marks; absent when the session has none. */
+  labels?: EntryLabels;
   context: {
     messages: AgentMessage[];
     entryIds: string[];
@@ -182,6 +186,8 @@ export interface PendingBash {
 export interface AgentEndInfo {
   /** The run was stopped (Esc, Stop, another client's abort), not finished: nothing to announce. */
   aborted: boolean;
+  /** The run ended on an error (a refused key, a quota, retries used up): announced as such. */
+  failed?: boolean;
   /**
    * Subagents of this session are still at work and will report back with a run of their own:
    * the task is not done yet, so nothing to announce either (#1434).
@@ -194,7 +200,7 @@ export interface UseAgentSessionOptions {
   sessionRunning?: boolean;
   newSessionCwd: string | null;
   newSessionDraftKey: string | null;
-  /** A run ended; `aborted` when it was stopped rather than finished (pi's `agent_settled.aborted`). */
+  /** A run ended; `aborted` when it was stopped rather than finished (pi's `agent_settled.aborted`), `failed` when it ended on an error. */
   onAgentEnd?: (end: AgentEndInfo) => void;
   /** An extension's `ctx.shutdown()` ended this session's runtime, as pi quits. Its file may remain. */
   onSessionEnded?: (sessionId: string) => void;
@@ -209,7 +215,7 @@ export interface UseAgentSessionOptions {
   onSideSession?: (session: SessionInfo, prompt: string | null) => void;
   modelsRefreshKey?: number;
   chatInputRef?: React.RefObject<ChatInputHandle | null>;
-  onBranchDataChange?: (tree: SessionTreeNode[], activeLeafId: string | null, onLeafChange: (leafId: string | null) => void, locked: boolean) => void;
+  onBranchDataChange?: (tree: SessionTreeNode[], activeLeafId: string | null, onLeafChange: (leafId: string | null) => void, locked: boolean, labels: EntryLabels | undefined) => void;
   onSystemPromptChange?: (prompt: string | null) => void;
   onSystemToolsChange?: (tools: ToolEntry[] | null) => void;
   /** Registers an action that lazily starts the session and loads its prompt and tools. */
@@ -226,6 +232,8 @@ export interface UseAgentSessionOptions {
   onPromptSent?: () => void;
   /** Streamed output arrived: the transcript follows it at the tail (`followLiveOutput`). */
   onStreamOutput?: () => void;
+  /** Whether the reader has scrolled up from the tail (useTranscriptScroll's): a read then leaves the history above it loaded. */
+  isReadingHistory?: () => boolean;
   /** A fresh composer's model and reasoning picks to start with: the composer it replaces had them. */
   initialNewSessionChoices?: NewSessionChoices | null;
   /** A fresh composer reports its own model and reasoning picks, on mount and as they change. */
@@ -261,6 +269,15 @@ const BASH_STATE_RECONCILE_MS = 1_000;
 export { peekPageId };
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** How the run behind a `prompt_done` or `agent_settled` ended, as the wrapper marked it. */
+function agentEndInfo(event: { aborted?: boolean; failed?: true; subagentsActive?: true }): AgentEndInfo {
+  return {
+    aborted: event.aborted === true,
+    ...(event.failed === true ? { failed: true } : {}),
+    ...(event.subagentsActive === true ? { subagentsActive: true } : {}),
+  };
 }
 
 function readCompactResult(result: unknown, reason: string): CompactResultInfo | null {
@@ -311,7 +328,7 @@ type UnconfirmedSend = {
   /** A slash command: an extension command or template need not become that user message. */
   command: boolean;
 };
-/** `clear_queue` and `abort`: queued texts, plus the images of prompts parked behind a compaction. */
+/** `clear_queue` and `abort`: queued texts and images. */
 type RecalledPrompts = { steering?: string[]; followUp?: string[]; images?: Array<{ data: string; mimeType: string }> };
 
 type SlashCommandsResponse = {
@@ -334,7 +351,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const {
     session, newSessionCwd, newSessionDraftKey, onAgentEnd, onSessionEnded, onToolEnd, onAttentionNeeded, onSessionCreated, onSessionForked, onSideSession,
     modelsRefreshKey, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onSystemInfoLoaderChange, onSessionStatsPanelOpen,
-    onOpenSettings, onDebugSnapshotReaderChange, onPromptSent, onStreamOutput,
+    onOpenSettings, onDebugSnapshotReaderChange, onPromptSent, onStreamOutput, isReadingHistory,
   } = opts;
 
   const isNew = session === null && newSessionCwd !== null;
@@ -383,7 +400,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [agentPhase, setAgentPhase] = useState<AgentPhase>(null);
   const [slashCommands, setSlashCommands] = useState<SlashCommandInfo[]>([]);
   const [slashCommandsLoading, setSlashCommandsLoading] = useState(false);
-  const { notices, addNotice, setNoticePaused } = useNoticeQueue();
+  const { notices, addNotice, dismissNotice, setNoticePaused } = useNoticeQueue();
   const [sessionStatsOverride, setSessionStatsOverride] = useState<SessionStatsInfo | null>(null);
   const [queuedMessages, setQueuedMessages] = useState<QueuedMessages>({ steering: [], followUp: [] });
 
@@ -391,7 +408,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const extensionUiCountRef = useRef(0);
   const sessionIdRef = useRef<string | null>(session?.id ?? null);
   const {
-    openExtensionUiCount, extensionDialog, waitingExtensionDialogCount, waitingCustomUis, longLivedCustomUis,
+    openExtensionUiCount, awaitsAnswer, extensionDialog, waitingExtensionDialogCount, waitingCustomUis, longLivedCustomUis,
     extensionStatuses, extensionWidgets, extensionFooter, extensionHeader, webCardWaits, webCardFallbacks, webCardsRevision,
     handleExtensionUiRequest, removeExtensionDialog, extensionUiConnected, dropExtensionUiRequests, applyExtensionDisplays,
     sendExtensionCustomInput, resizeExtensionCustomUi, resizeExtensionFooter, answerWebCard, messageWebCard, fallBackWebCard,
@@ -534,6 +551,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   historyCursorRef.current = historyCursor;
   hasEarlierMessagesRef.current = hasEarlierMessages;
   earlierTurnCountRef.current = earlierTurnCount;
+  const isReadingHistoryRef = useRef(isReadingHistory);
+  isReadingHistoryRef.current = isReadingHistory;
   isCompactingRef.current = isCompacting;
   extensionUiCountRef.current = openExtensionUiCount;
 
@@ -564,7 +583,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const readAfterReattachRef = useRef<(sid: string) => void>(() => {});
   const {
     ensureEventsConnected, maintainEventsConnected, closeEvents,
-    cancelEventStreamGrace, scheduleEventStreamClose, withSessionStartStream,
+    cancelEventStreamGrace, scheduleEventStreamClose, withSessionStartStream, readAgain,
   } = useSessionEventStream({
     selectedSessionId: session?.id,
     idle: !agentRunning && !bashRunning && !isCompacting && openExtensionUiCount === 0,
@@ -726,24 +745,27 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const applyLiveUsage = useCallback((state: AgentStateResponse | undefined, sid: string, runId: number, requestId: number) => {
     if (!sessionHookMountedRef.current || sessionIdRef.current !== sid
-      || promptRunIdRef.current !== runId || requestId <= contextUsageAppliedIdRef.current) return;
+      || promptRunIdRef.current !== runId || requestId <= contextUsageAppliedIdRef.current) return false;
     contextUsageAppliedIdRef.current = requestId;
     if (state?.contextUsage !== undefined) setContextUsage(state.contextUsage ?? null);
     if (typeof state?.totalActiveMs === "number") setLiveTotalActiveMs({ sessionId: sid, value: state.totalActiveMs });
+    return true;
   }, []);
 
-  const refreshContextUsage = useCallback(async (sid: string) => {
+  const refreshContextUsage = useCallback(async (sid: string, options?: { model?: boolean }) => {
     const runId = promptRunIdRef.current;
     const requestId = ++contextUsageRequestIdRef.current;
+    const liveSeq = options?.model ? beginLiveStateRead() : null;
     try {
       const res = await fetch(agentStatusUrl(sid));
       if (!res.ok) return;
       const data = await res.json() as { state?: AgentStateResponse };
-      applyLiveUsage(data.state, sid, runId, requestId);
+      // The newest usage read only; a reply without a runtime knows no model and must not blank it.
+      if (applyLiveUsage(data.state, sid, runId, requestId) && liveSeq !== null && data.state) applyLiveState(liveSeq, data.state);
     } catch {
       // A later message or the running-state poll retries the usage read.
     }
-  }, [applyLiveUsage]);
+  }, [applyLiveState, applyLiveUsage, beginLiveStateRead]);
 
   const applyHistoryCursor = useCallback((context: Pick<SessionData["context"], "oldestEntryId" | "hasMore" | "turnsBefore">) => {
     // Scroll restoration can ask for the next page before React renders.
@@ -785,6 +807,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const sameRun = () => promptRunIdRef.current === runId && sdkRunStartRef.current === sdkRunStart;
     const flight = (async (): Promise<SessionLoad> => {
       let messagesLoaded = false;
+      let answered = false;
       const isCurrentSession = () => sessionHookMountedRef.current && sessionIdRef.current === sid && endedSessionRef.current !== sid;
       const isValidRead = () => isCurrentSession() && readSeq > historyReadFloorRef.current;
       const predatesRunEnd = () => readSeq <= readsBeforeRunEndRef.current;
@@ -803,7 +826,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const afterRun = !agentRunningRef.current;
       try {
         if (showLoading) setLoading(true);
-        const res = await fetch(sessionViewReadUrl(sid, options?.force));
+        // Extend the tail past new live messages so it can still overlap the loaded history.
+        const preserveHistory = !navigationConfirmingRef.current && isReadingHistoryRef.current?.();
+        const added = preserveHistory
+          ? messagesRef.current.slice(entryIdsRef.current.length).filter(({ role }) => role === "user" || role === "assistant").length
+          : 0;
+        const res = await fetch(sessionViewReadUrl(sid, options?.force, added ? VISIBLE_PAGE_SIZE + added : undefined));
         if (!isValidRead()) return { status: "stale" };
         if (predatesRunEnd()) return await recoverOvertakenRead();
         if (res.status === 404) {
@@ -826,8 +854,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           deleteSessionViewSnapshot(sid);
           return { status: "missing" };
         }
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const d = await res.json() as SessionData;
+        if (!res.ok) {
+          // Proxy failures above 500 do not establish that Pi Web answered.
+          answered = res.status <= 500;
+          throw new Error(`HTTP ${res.status}`);
+        }
+        // Headers alone do not prove the body arrived. A malformed complete
+        // body is a server answer; a failed body read is a transport failure.
+        const body = await res.text();
+        answered = true;
+        const d = JSON.parse(body) as SessionData;
         if (!isValidRead()) return { status: "stale" };
         if (predatesRunEnd() || !sameRun()) return await recoverOvertakenRead();
         if (!canPublishHistory() && lastReadContextRef.current?.seq !== historyAppliedReadRef.current) {
@@ -835,8 +871,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           return { status: "stale" };
         }
         if (canPublishHistory()) {
+          // The read is not applied until its context can be read. Otherwise a
+          // malformed successful response looks superseded to the error handler.
+          const readContext = { sid, seq: readSeq, messages: d.context.messages, entryIds: d.context.entryIds ?? [] };
           historyAppliedReadRef.current = readSeq;
-          lastReadContextRef.current = { sid, seq: readSeq, messages: d.context.messages, entryIds: d.context.entryIds ?? [] };
+          lastReadContextRef.current = readContext;
           // Freshness check: when the disk snapshot is unchanged (same opaque
           // revision), keep any history the user already paged in instead of
           // collapsing back to the fresh 50-entry window. The state hooks then
@@ -848,15 +887,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             && entryIdsRef.current.length >= (d.context.entryIds ?? []).length,
           );
           shownRevisionRef.current = d.snapshotRevision ? { sid, revision: d.snapshotRevision } : null;
-          const context = revisionUnchanged ? {
-            ...d.context,
+          const loaded = {
             messages: messagesRef.current,
             entryIds: entryIdsRef.current,
             oldestEntryId: historyCursorRef.current,
             hasMore: hasEarlierMessagesRef.current,
             turnsBefore: earlierTurnCountRef.current,
-          } : d.context;
-          const nextData = revisionUnchanged ? { ...d, context } : d;
+          };
+          const context = revisionUnchanged ? { ...d.context, ...loaded }
+            : !navigationConfirmingRef.current && isReadingHistoryRef.current?.() ? fromLoadedStart(d.context, loaded) : d.context;
+          const nextData = context === d.context ? d : { ...d, context };
           dataRef.current = nextData;
           setData(nextData);
           activeLeafIdRef.current = d.leafId;
@@ -926,7 +966,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       } catch (e) {
         if (predatesRunEnd()) return await recoverOvertakenRead();
         if (!canPublishHistory()) return { status: "stale" };
-        setError(String(e));
+        // An unreachable server says nothing about the session. Keep what is
+        // shown and reconcile on the stream's next successful connection.
+        if (!answered) readAgain(sid);
+        if (answered || (!dataRef.current && messagesRef.current.length === 0)) setError(String(e));
+        else console.error("Failed to read the session:", e);
         return { status: "error" };
       } finally {
         if (showLoading && !messagesLoaded && isCurrentSession()) setLoading(false);
@@ -935,11 +979,26 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     loadFlightsRef.current.set(readSeq, { sid, force: Boolean(options?.force), includeState, sameRun, promise: flight });
     flight.finally(() => loadFlightsRef.current.delete(readSeq));
     return flight;
-  }, [applyExtensionDisplays, applyHistoryCursor, applyLiveState, applyLiveUsage, applyQueue, applySessionRead, beginLiveStateRead, closeEvents, maintainEventsConnected, setToolPresetState]);
+  }, [applyExtensionDisplays, applyHistoryCursor, applyLiveState, applyLiveUsage, applyQueue, applySessionRead, beginLiveStateRead, closeEvents, maintainEventsConnected, readAgain, setToolPresetState]);
   loadSessionRef.current = loadSession;
+
+  const readHistorySearchPosition = useCallback(() => {
+    const sid = sessionIdRef.current;
+    if (!sid || !sessionHookMountedRef.current || endedSessionRef.current === sid
+      || navigationWriteRef.current || navigationConfirmingRef.current !== null) return;
+    const leafId = activeLeafIdRef.current;
+    const current = dataRef.current;
+    return {
+      sid, leafId, navigation: navigationIntentRef.current,
+      tree: current?.sessionId === sid && current.leafId === leafId ? current.tree : undefined,
+      window: historyWindowRef.current, entryIds: entryIdsRef.current,
+      before: historyCursorRef.current, hasMore: hasEarlierMessagesRef.current,
+    };
+  }, []);
 
   const loadContext = useCallback(async (sid: string, leafId: string | null, before: string, options?: {
     tail?: number;
+    through?: string;
     signal?: AbortSignal;
     onPrepend?: (context: SessionData["context"]) => void;
   }) => {
@@ -954,32 +1013,34 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (leafId) params.set("leafId", leafId);
       params.set("before", before);
       if (options?.tail) params.set("tail", String(options.tail));
+      if (options?.through) params.set("through", options.through);
       const url = `/api/sessions/${encodeURIComponent(sid)}/context?${params}`;
       const res = await fetch(url, { signal: options?.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const d = await res.json() as { context: SessionData["context"] };
-      if (!isCurrent()) return;
+      const { context } = await res.json() as { context: SessionData["context"] | null };
+      // A hit on another branch returns no page.
+      if (!isCurrent() || !context) return;
       // Arm the scroll anchor only after the page passes the history guard,
       // but before scheduling the render that prepends it.
-      options?.onPrepend?.(d.context);
-      applyHistoryCursor(d.context);
-      const addedEntryIds = d.context.entryIds ?? [];
+      options?.onPrepend?.(context);
+      applyHistoryCursor(context);
+      const addedEntryIds = context.entryIds ?? [];
       setData((prev) => prev?.sessionId === sid ? {
         ...prev,
         context: {
           ...prev.context,
-          messages: [...d.context.messages, ...prev.context.messages],
+          messages: [...context.messages, ...prev.context.messages],
           entryIds: [...addedEntryIds, ...prev.context.entryIds],
-          oldestEntryId: d.context.oldestEntryId,
-          hasMore: d.context.hasMore,
-          turnsBefore: d.context.turnsBefore,
+          oldestEntryId: context.oldestEntryId,
+          hasMore: context.hasMore,
+          turnsBefore: context.turnsBefore,
         },
       } : prev);
       // Older page: prepend so scroll position stays anchored. Keep the
       // refs current even if freshness resolves before the next render.
-      messagesRef.current = [...d.context.messages, ...messagesRef.current];
+      messagesRef.current = [...context.messages, ...messagesRef.current];
       entryIdsRef.current = [...addedEntryIds, ...entryIdsRef.current];
-      setMessages((prev) => [...d.context.messages, ...prev]);
+      setMessages((prev) => [...context.messages, ...prev]);
       setEntryIds((prev) => [...addedEntryIds, ...prev]);
       // Let the unmount check retain the wider window, but only extend the
       // snapshot for the same branch and revision.
@@ -992,7 +1053,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         });
       }
 
-      return d.context;
+      return context;
     } catch (e) {
       if (isCurrent()) console.error("Failed to load context:", e);
     }
@@ -1246,11 +1307,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // its bubble goes, from the view and from the session's cached view. A read of
   // a file the prompt never changed keeps the view's messages (the snapshot
   // revision is the same), so it would never drop the bubble itself.
-  const dropUnconfirmedBubble = useCallback((pending: UnconfirmedSend) => {
-    if (sessionHookMountedRef.current) setMessages((prev) => withoutMessage(prev, pending.bubble));
-    const snapshot = getSessionViewSnapshot(pending.sid);
-    if (snapshot?.messages.includes(pending.bubble)) {
-      setSessionViewSnapshot({ ...snapshot, messages: withoutMessage(snapshot.messages, pending.bubble) });
+  const dropSendBubble = useCallback((sid: string | null, bubble: AgentMessage) => {
+    if (sessionHookMountedRef.current && (!sid || sessionIdRef.current === sid)) {
+      setMessages((prev) => withoutMessage(prev, bubble));
+    }
+    const snapshot = sid && getSessionViewSnapshot(sid);
+    if (snapshot && snapshot.messages.includes(bubble)) {
+      setSessionViewSnapshot({ ...snapshot, messages: withoutMessage(snapshot.messages, bubble) });
     }
   }, []);
   const settleUnconfirmedSend = useCallback((sid: string, runId: number, readSeqBefore: number) => {
@@ -1269,11 +1332,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
     restoreSubmission(pending.message, pending.images, pending.draftKey);
     // A failed read leaves the view stale: the bubble stays with "could not confirm".
-    if (reread) dropUnconfirmedBubble(pending);
+    if (reread) dropSendBubble(pending.sid, pending.bubble);
     addNotice(reread && !pending.command && start === reread.entryIds.length
       ? { type: "error", message: translate("chat.sendNotReceived") }
       : { type: "warning", message: translate("chat.sendUnconfirmed") });
-  }, [addNotice, dropUnconfirmedBubble, restoreSubmission, translate]);
+  }, [addNotice, dropSendBubble, restoreSubmission, translate]);
+  const restoreReleasedSend = useCallback((message: string, images: AttachedImage[] | undefined, draftKey: string | undefined, parkedDraftKey: string | null) => {
+    if (parkedDraftKey) {
+      restoreDraftSubmission(parkedDraftKey, message, images?.map(({ data, mimeType }) => ({ data, mimeType })));
+    } else {
+      restoreSubmission(message, images, draftKey);
+    }
+  }, [restoreSubmission]);
   // The hook unmounts (a session switch) with a send still unconfirmed: nothing
   // here will settle it, so its text goes back unless one of the run's events
   // cleared the record. With the stream closed, a prompt that did arrive is
@@ -1286,14 +1356,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const pending = unconfirmedSendRef.current;
     unconfirmedSendRef.current = null;
     if (!pending) return;
-    if (pending.parkedDraftKey) {
-      const images = pending.images?.map(({ data, mimeType }) => ({ data, mimeType }));
-      restoreDraftSubmission(pending.parkedDraftKey, pending.message, images);
-    } else {
-      restoreSubmission(pending.message, pending.images, pending.draftKey);
-    }
-    dropUnconfirmedBubble(pending);
-  }, [dropUnconfirmedBubble, restoreSubmission]);
+    restoreReleasedSend(pending.message, pending.images, pending.draftKey, pending.parkedDraftKey);
+    dropSendBubble(pending.sid, pending.bubble);
+  }, [dropSendBubble, restoreReleasedSend]);
   const releaseUnconfirmedSendRef = useRef(releaseUnconfirmedSend);
   releaseUnconfirmedSendRef.current = releaseUnconfirmedSend;
 
@@ -1309,10 +1374,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     return wasRunning;
   }, [dispatch]);
 
-  const notifyPromptStage = useCallback((runId: number, aborted = false, subagentsActive = false) => {
+  const notifyPromptStage = useCallback((runId: number, end: AgentEndInfo = { aborted: false }) => {
     if (notifiedPromptRunIdRef.current === runId) return false;
     notifiedPromptRunIdRef.current = runId;
-    onAgentEnd?.({ aborted, ...(subagentsActive ? { subagentsActive } : {}) });
+    onAgentEnd?.(end);
     return true;
   }, [onAgentEnd]);
 
@@ -1610,8 +1675,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           setAgentPhase({ kind: "waiting_model" });
         }
         // Opening the stream is what resumes an idle-reaped session, so the
-        // mount's state read may have found no runtime and no usage to show.
-        if (sessionIdRef.current) void refreshContextUsage(sessionIdRef.current);
+        // mount's state read may have found no runtime: no usage to show, and
+        // not the model pi fell back to or a saved level the file shows as auto.
+        if (sessionIdRef.current) void refreshContextUsage(sessionIdRef.current, { model: true });
         break;
       }
       case "agent_start":
@@ -1675,7 +1741,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           scheduleEventStreamClose(sid);
         }
         if (wasRunning) {
-          onAgentEnd?.({ aborted: event.aborted === true, ...(event.subagentsActive === true ? { subagentsActive: true } : {}) });
+          onAgentEnd?.(agentEndInfo(event));
         }
         break;
       }
@@ -1686,7 +1752,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           const promptWasPending = rpcPromptPendingRef.current;
           rpcPromptPendingRef.current = false;
           optimisticUserMessageKeyRef.current = null;
-          const firstNotification = notifyPromptStage(runId, event.aborted === true, event.subagentsActive === true);
+          const firstNotification = notifyPromptStage(runId, agentEndInfo(event));
           if (!promptWasPending && !firstNotification) break;
 
           const sid = sessionIdRef.current;
@@ -1761,6 +1827,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         }
         if (isSystemMessageEvent(event)) break;
         const completed = event.message;
+        // Nothing to show, and not the prompt the bubble waits for: `/context`
+        // starts such a run while its own bubble is up (#2222).
+        if (isBlankUserMessage(completed)) break;
         if (completed.role === "user") {
           // Delivered steering/follow-up messages surface here as user
           // messages. The run's initial prompt also emits one, but handleSend
@@ -1918,7 +1987,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           setCompactResult(null);
         } else if (!event.aborted) {
           setCompactResult(readCompactResult(event.result, event.reason ?? "auto"));
-          if (sessionIdRef.current) loadSession(sessionIdRef.current);
+          if (sessionIdRef.current) {
+            loadSession(sessionIdRef.current);
+            // What is left is unknown until the next reply; the old figure is not it.
+            void refreshContextUsage(sessionIdRef.current);
+          }
         }
         break;
       case "bash_output": {
@@ -2027,6 +2100,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
     let sentSessionId: string | null = null;
     let promptRequestStarted = false;
+    const parkedDraftKey = isNew && newSessionCwd ? parkedNewSessionDraftKey(newSessionCwd) : null;
 
     try {
       if (isNew && newSessionCwd) {
@@ -2091,7 +2165,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             message,
             images,
             draftKey: composerDraftKey,
-            parkedDraftKey: isNew && newSessionCwd ? parkedNewSessionDraftKey(newSessionCwd) : null,
+            parkedDraftKey,
             lastEntryIdAtSend,
             sameTextAfterSend,
             bubble: userMsg,
@@ -2104,7 +2178,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         return;
       }
       rpcPromptPendingRef.current = false;
-      setMessages((prev) => withoutMessage(prev, userMsg));
+      dropSendBubble(sentSessionId, userMsg);
+      if (!sessionHookMountedRef.current || (sentSessionId && sessionIdRef.current !== sentSessionId)) {
+        restoreReleasedSend(message, images, composerDraftKey, parkedDraftKey);
+        return;
+      }
       // A folder that no longer exists never reached the model: the composer's
       // banner names it (translated) instead of the server's English notice.
       if (e instanceof AgentCommandError && e.missingCwd) setPromptMissingCwd(e.missingCwd);
@@ -2114,17 +2192,21 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // Rejection only describes this submission. Another tab or an event we
       // missed may still have a real run active for the same session, so keep
       // its SSE connection until server state says the wrapper is idle.
-      if (sentSessionId) {
+      if (sentSessionId && promptRequestStarted) {
         void reconcileAgentState(sentSessionId);
         return;
       }
+      // A prompt that never left the page leaves it as idle as before the send:
+      // no server proof is needed, and none comes while the server is away. The
+      // open session's stream keeps reconnecting, so a run another tab started
+      // still shows (`connected`).
       agentRunningRef.current = false;
-      closeEvents("send_failed");
+      if (!session) closeEvents("send_failed");
       setAgentRunning(false);
       setAgentPhase(null);
       dispatch({ type: "end" });
     }
-  }, [abortHistoryEditRequest, isNew, newSessionCwd, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, waitForPromptSettlement, addNotice, releaseUnconfirmedSend, cancelEventStreamGrace, closeEvents, composerDraftKey, dispatch, reconcileAgentState, restoreSubmission, editEntryId, setEdit, translate, setPendingModel, onPromptSent]);
+  }, [abortHistoryEditRequest, isNew, newSessionCwd, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, waitForPromptSettlement, addNotice, releaseUnconfirmedSend, cancelEventStreamGrace, closeEvents, composerDraftKey, dispatch, dropSendBubble, reconcileAgentState, restoreReleasedSend, restoreSubmission, editEntryId, setEdit, translate, setPendingModel, onPromptSent]);
 
   const executeBash = useCallback(async (command: string, excludeFromContext: boolean) => {
     if (bashRunningRef.current) return;
@@ -2185,7 +2267,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [agentRunning, heldBashResult, loadSession]);
 
 
-  /** Recall's and Stop's queued texts, and the images of prompts parked behind a compaction, back in the composer. */
+  /** Recall's and Stop's queued texts and images, back in the composer. */
   const restoreRecalledPrompts = useCallback((recalled: RecalledPrompts | null | undefined) => {
     const text = [...(recalled?.steering ?? []), ...(recalled?.followUp ?? [])].join("\n\n");
     if (recalled?.images?.length) restoreSubmission(text, recalled.images, composerDraftKey);
@@ -2730,6 +2812,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       totalActiveMs: cached.totalActiveMs ?? 0,
       tree: cached.summaryTree as SessionData["tree"],
       leafId: cached.leafId,
+      ...(cached.labels ? { labels: cached.labels } : {}),
       context: {
         messages: cached.messages,
         entryIds: cached.entryIds,
@@ -2795,6 +2878,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             hasMore: hasEarlierMessagesRef.current,
             turnsBefore: earlierTurnCountRef.current,
             summaryTree: currentData.tree,
+            ...(currentData.labels ? { labels: currentData.labels } : {}),
             thinkingLevel: currentData.context.thinkingLevel,
             model: currentData.context.model,
             stats: currentData.stats,
@@ -2826,8 +2910,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const branchSwitchLocked = agentRunning || bashRunning || isCompacting;
   useEffect(() => {
     if (!onBranchDataChange) return;
-    onBranchDataChange(data?.tree ?? [], activeLeafId, handleLeafChange, branchSwitchLocked);
-  }, [data?.tree, activeLeafId, handleLeafChange, branchSwitchLocked, onBranchDataChange]);
+    onBranchDataChange(data?.tree ?? [], activeLeafId, handleLeafChange, branchSwitchLocked, data?.labels);
+  }, [data?.tree, data?.labels, activeLeafId, handleLeafChange, branchSwitchLocked, onBranchDataChange]);
 
   useEffect(() => {
     if (!compactResult) return;
@@ -2852,7 +2936,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     retryInfo, contextUsage, systemPrompt, forkingEntryId,
     isCompacting, compactError, compactResult, currentModel, displayModel, modelSwitching, sessionStats, autoCompactionEnabled,
     slashCommands, slashCommandsLoading, queuedMessages,
-    notices, extensionDialog, waitingExtensionDialogCount, waitingCustomUis, longLivedCustomUis, extensionStatuses, extensionWidgets, extensionFooter, extensionHeader, respondToExtensionUi, sendExtensionCustomInput, resizeExtensionCustomUi, resizeExtensionFooter,
+    notices, awaitsAnswer, extensionDialog, waitingExtensionDialogCount, waitingCustomUis, longLivedCustomUis, extensionStatuses, extensionWidgets, extensionFooter, extensionHeader, respondToExtensionUi, sendExtensionCustomInput, resizeExtensionCustomUi, resizeExtensionFooter,
     webCardWaits, webCardFallbacks, webCardsRevision, answerWebCard, messageWebCard, fallBackWebCard, commandSessionId,
     isAutoModelSelection: isNew && newSessionModel === null,
     isAutoThinkingSelection: isNew && newSessionThinkingLevel === null,
@@ -2873,8 +2957,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // Present only while a history edit is pending.
     cancelEdit: editEntryId ? cancelEdit : undefined,
     addNotice,
+    dismissNotice,
     setNoticePaused,
-    handleToolPresetChange, handleThinkingLevelChange, handleSetDefaultModel, handleSetDefaultThinkingLevel, loadTools, loadSlashCommands, requestArgumentCompletions, loadAllModels, setActiveLeafId, setData, setMessages, loadContext,
+    handleToolPresetChange, handleThinkingLevelChange, handleSetDefaultModel, handleSetDefaultThinkingLevel, loadTools, loadSlashCommands, requestArgumentCompletions, loadAllModels, setActiveLeafId, setData, setMessages, loadContext, readHistorySearchPosition,
     dispatch, setAgentRunning, setForkingEntryId,
     bashRunning, pendingBash,
     // Subscriptions

@@ -19,9 +19,9 @@ test("AppShell dynamically loads default-closed heavy panels without static valu
 
   for (const name of LAZY_PANELS) {
     const dynamicDecl = new RegExp(
-      `const ${name} = dynamic\\(\\(\\) => import\\("\\./${name}"\\)\\.then\\(\\(mod\\) => mod\\.${name}\\), \\{ ssr: false \\}\\);`,
+      `const ${name} = dynamic\\(\\(\\) => loadPagePart\\(\\(\\) => import\\("\\./${name}"\\)\\.then\\(\\(mod\\) => mod\\.${name}\\)\\), \\{ ssr: false \\}\\);`,
     );
-    assert.match(shellSource, dynamicDecl, `${name} should be loaded via next/dynamic with ssr: false`);
+    assert.match(shellSource, dynamicDecl, `${name} should be loaded via next/dynamic with ssr: false, through loadPagePart`);
 
     const panelBoundary = new RegExp(`<PanelErrorBoundary(?: onDismiss=\\{[^}]+\\})?>\\s*<${name}\\b[\\s\\S]*?/>\\s*</PanelErrorBoundary>`);
     assert.match(shellSource, panelBoundary, `${name} should fail inside its own boundary`);

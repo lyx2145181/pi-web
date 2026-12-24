@@ -941,6 +941,8 @@ export function createSubagentController(
       });
       const { chatOnly, appendSystemPrompt, delegatedTask } = promptPlan;
       if (!chatOnly) initTheme();
+      // Only the frozen builtin selection can grant a platform shell. Approved
+      // extension tools must not be remapped into new builtin permissions.
       const builtinTools = resolveShellTools(profile.tools, settingsManager.getDefaultTools());
       const toolPolicy = subagentToolPolicy(profile);
       // Delegated creation bypasses startRpcSession; prepare before the wrapper's first bind.

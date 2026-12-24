@@ -273,6 +273,7 @@ export function useSessionModels(options: SessionModelsOptions) {
     const target = { provider, modelId };
     const previousOverride = currentModelOverride;
     modelSwitchPendingRef.current = true;
+    claimLiveStateWrite();
     setCurrentModelOverride(target);
     setModelSwitching(true);
     // A switch during a run applies from the run's next model request, as the
@@ -311,6 +312,7 @@ export function useSessionModels(options: SessionModelsOptions) {
       // The selector is usable again once the switch itself settled: a slow or
       // hung refresh must not keep it locked.
       modelSwitchPendingRef.current = false;
+      if (sessionHookMountedRef.current && sessionIdRef.current === sid) claimLiveStateWrite();
       setModelSwitching(false);
     }
     if (midRun) {
@@ -504,6 +506,7 @@ export function useSessionModels(options: SessionModelsOptions) {
       thinkingLevelOverrideRef.current = level;
       setNewSessionThinkingLevel(level);
     } else {
+      claimLiveStateWrite();
       setCurrentThinkingOverride(level);
     }
     const sid = sessionIdRef.current ?? await ensuringNewSessionRef.current;

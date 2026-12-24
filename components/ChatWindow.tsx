@@ -3,7 +3,7 @@ import type { Translate } from "@/lib/i18n/types";
 import { registerAbortHandler } from "@/hooks/useKeyboardShortcuts";
 import { getSideChatHistoryState, isHiddenRelation, SIDE_BOUNDARY_MESSAGE_TYPE } from "@/lib/session-family";
 import Image from "next/image";
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import type {
   AgentMessage,
   AssistantContentBlock,
@@ -29,6 +29,7 @@ import {
   hasAssistantAnswer,
   hasTurnRef,
   isHiddenCustomMessage,
+  isHiddenMessage,
   splitFinalAssistantBlocks,
   liveOutputPreview,
   LIVE_OUTPUT_PREVIEW_LINES,
@@ -48,14 +49,17 @@ import { DirectoryPicker } from "./DirectoryPicker";
 import { GetStarted } from "./GetStarted";
 import { lastSeenNoModels, recordModelAvailability, showsModelOnboarding } from "@/lib/model-onboarding";
 import { ChatMinimap, minimapHasRows, useMessageRefs } from "./ChatMinimap";
+import { EntryLabelMark } from "./EntryLabel";
 import { MobileMinimap } from "./MobileMinimap";
 import { QuoteSelectionPopover } from "./QuoteSelectionPopover";
 import { ExtensionHeader, ExtensionStatusBar } from "./ExtensionStatusBar";
 import { AnsiText } from "./AnsiText";
+import { CloseIcon } from "./SidebarIcons";
 import { TerminalExtraKeys, useTerminalExtraKeysVisible, useTerminalModifiers } from "./TerminalExtraKeys";
 import { CustomUiKeyInput } from "./CustomUiKeyInput";
 import { createLongLivedUiFeed, type LongLivedUiFeed } from "@/lib/long-lived-ui-feed";
 import { createChatToolbarFeed, type ChatToolbarFeed } from "@/lib/chat-toolbar-feed";
+import { labelsByMessage, type EntryLabels } from "@/lib/entry-labels";
 import { PluginUiCard, showsPluginUiCard } from "./PluginUiCard";
 import { useI18n } from "@/hooks/useI18n";
 import { phaseLabel } from "@/lib/chat-phase-label";
@@ -66,6 +70,7 @@ import { selectHasStreamingContent, selectIsStreaming, selectStreamingMessage, u
 import type { StreamingStore } from "@/lib/streaming-message";
 import { streamRateKey } from "@/lib/stream-token-rate";
 import { useDragDrop } from "@/hooks/useDragDrop";
+import { useFoldInPlace } from "@/hooks/useFoldInPlace";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useScrollbarVisibility } from "@/hooks/useScrollbarVisibility";
 import { useSkipOffscreenRows } from "@/hooks/useSkipOffscreenRows";
@@ -82,6 +87,7 @@ import {
   getPromptAnchorSpacerHeight,
   getVisibleRenderWindow,
   isScrollAtTail,
+  locateHistoryEntry,
   onHistorySentinel,
   VISIBLE_PAGE_SIZE,
 } from "@/lib/chat-lazy-load";
@@ -254,24 +260,12 @@ function getUserInputText(message: AgentMessage): string | null {
 
 function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, cost, cacheMisses, defaultExpanded = false, reveal = false, children, t }: { messageCount: number; toolCallCount: number; durationMs?: number; cost?: number; cacheMisses?: CacheMissSummary; defaultExpanded?: boolean; reveal?: boolean; children: ReactNode; t: Translate }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
-  const headerRef = useRef<HTMLDivElement>(null);
-  // Where the header stood on screen when it was clicked to fold (#2113).
-  const foldFromTopRef = useRef<number | null>(null);
+  // Open, the header sticks to the top of the transcript, so a long turn folds from
+  // wherever the reading is (#2113).
+  const { ref: headerRef, holdPlace } = useFoldInPlace<HTMLDivElement>(expanded);
   useLayoutEffect(() => {
     if (reveal) setExpanded(true);
   }, [reveal]);
-  // Open, the header sticks to the top of the transcript, so a long turn folds from
-  // wherever the reading is. Folding drops the steps above the reading position; the
-  // header is put back where it was clicked, with the answer under it, instead of
-  // leaving the scroll offset to land in whatever now sits below the turn.
-  useLayoutEffect(() => {
-    const fromTop = foldFromTopRef.current;
-    foldFromTopRef.current = null;
-    const header = headerRef.current;
-    if (fromTop === null || !header) return;
-    const container = scrollParent(header);
-    if (container) container.scrollTop += header.getBoundingClientRect().top - fromTop;
-  }, [expanded]);
   // The chevron already says this folds; the words stay in the accessible name.
   const parts = [`${messageCount} ${t(messageCount === 1 ? "chat.message" : "chat.messages")}`];
   if (toolCallCount > 0) parts.push(`${toolCallCount} ${t(toolCallCount === 1 ? "chat.toolCall" : "chat.toolCalls")}`);
@@ -288,14 +282,14 @@ function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, cost, ca
         data-process-header=""
         // A sticky box stops at its scroller's padding edge: the negative top undoes the
         // transcript's `pt-4`, so no strip of the steps shows above the stuck header.
-        style={expanded || reveal ? { position: "sticky", top: "calc(var(--spacing) * -4)", zIndex: 2, background: "var(--bg)" } : undefined}
+        style={expanded || reveal ? { position: "sticky", top: "calc(var(--spacing) * -4)", zIndex: 3, background: "var(--bg)" } : undefined}
       >
         <button
           type="button"
           aria-expanded={expanded || reveal}
           aria-label={[t("chat.processDetails"), ...parts, ...(cacheMissText ? [cacheMissText] : [])].join(" · ")}
           onClick={() => {
-            if (expanded && headerRef.current) foldFromTopRef.current = headerRef.current.getBoundingClientRect().top;
+            if (expanded) holdPlace();
             setExpanded((v) => !v);
           }}
           style={{
@@ -326,20 +320,13 @@ function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, cost, ca
         </button>
       </div>
       {(expanded || reveal) && (
-        <div style={{ marginTop: 8 }}>
+        // A code fence's header, or an open card's, stops under this group's, 24px tall.
+        <div style={{ marginTop: 8, "--stuck-top": "calc(24px - var(--spacing) * 4)", "--card-stuck-top": "calc(24px - var(--spacing) * 4)" } as CSSProperties}>
           {children}
         </div>
       )}
     </div>
   );
-}
-
-function scrollParent(element: HTMLElement): HTMLElement | null {
-  for (let parent = element.parentElement; parent; parent = parent.parentElement) {
-    const { overflowY } = getComputedStyle(parent);
-    if (overflowY === "auto" || overflowY === "scroll") return parent;
-  }
-  return null;
 }
 
 /** Whether this page has already put the caret in the main composer once (#1973). */
@@ -398,13 +385,14 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   const transcriptScrollRef = useRef<TranscriptScroll | null>(null);
   const anchorSentPrompt = useCallback(() => transcriptScrollRef.current?.anchorPrompt(), []);
   const followStreamOutput = useCallback(() => transcriptScrollRef.current?.followLiveOutput(), []);
+  const isReadingHistory = useCallback(() => transcriptScrollRef.current?.isReadingHistory() ?? false, []);
   // The page's toolbar reads this chat through one feed (lib/chat-toolbar-feed.ts): the session
   // hook's reports go into it, and AppShell subscribes to it.
   const [toolbarFeed] = useState(createChatToolbarFeed);
   const [toolbarReports] = useState(() => ({
-    onBranchDataChange: (tree: SessionTreeNode[], activeLeafId: string | null, onLeafChange: (leafId: string | null) => void, locked: boolean) => {
+    onBranchDataChange: (tree: SessionTreeNode[], activeLeafId: string | null, onLeafChange: (leafId: string | null) => void, locked: boolean, labels: EntryLabels | undefined) => {
       toolbarFeed.setActions({ changeLeaf: onLeafChange });
-      toolbarFeed.set({ branchTree: tree, branchActiveLeafId: activeLeafId, branchSwitchLocked: locked });
+      toolbarFeed.set({ branchTree: tree, branchActiveLeafId: activeLeafId, branchSwitchLocked: locked, branchLabels: labels });
     },
     onSystemPromptChange: (prompt: string | null) => toolbarFeed.set({ systemPrompt: prompt }),
     onSystemToolsChange: (tools: ToolEntry[] | null) => toolbarFeed.set({ systemTools: tools }),
@@ -418,12 +406,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   }, [toolbarFeed, onToolbarFeed]);
 
   const {
-    data, loading, error, messages, activeToolResults, toolClocks, entryIds, messageKeys, liveUserEntryIds, historyCursor, historyWindowRef, hasEarlierMessages, earlierTurnCount, streamingStore,
+    data: sessionData, loading, error, messages, activeToolResults, toolClocks, entryIds, messageKeys, liveUserEntryIds, historyCursor, historyWindowRef, hasEarlierMessages, earlierTurnCount, streamingStore,
     agentRunning, bashRunning, pendingBash, modelNames, modelList, modelsListed, modelError, missingCwd, canForkMissingCwd, modelScopeWarnings, isModelScopeActive, allModelList, modelThinkingLevels, modelThinkingLevelMaps, toolPreset, thinkingLevel,
     retryInfo, contextUsage, forkingEntryId,
     isCompacting, compactError, compactResult, displayModel: displayModelValue, modelSwitching, sessionStats,
     slashCommands, slashCommandsLoading, queuedMessages,
-    notices, extensionDialog, waitingExtensionDialogCount, waitingCustomUis, longLivedCustomUis, extensionStatuses, extensionWidgets, extensionFooter, extensionHeader, respondToExtensionUi, sendExtensionCustomInput, resizeExtensionCustomUi, resizeExtensionFooter, setNoticePaused, addNotice,
+    notices, awaitsAnswer, extensionDialog, waitingExtensionDialogCount, waitingCustomUis, longLivedCustomUis, extensionStatuses, extensionWidgets, extensionFooter, extensionHeader, respondToExtensionUi, sendExtensionCustomInput, resizeExtensionCustomUi, resizeExtensionFooter, setNoticePaused, addNotice, dismissNotice,
     webCardWaits, webCardFallbacks, webCardsRevision, answerWebCard, messageWebCard, fallBackWebCard, commandSessionId,
     isAutoModelSelection,
     isAutoThinkingSelection,
@@ -439,13 +427,14 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     handleRecallQueue,
     handleBuiltinSlashCommand,
     handleToolPresetChange, handleThinkingLevelChange, handleSetDefaultModel, handleSetDefaultThinkingLevel, loadSlashCommands, requestArgumentCompletions, loadAllModels,
-    loadContext, activeLeafId,
+    loadContext, readHistorySearchPosition,
   } = useAgentSession({
     session, sessionRunning, newSessionCwd, newSessionDraftKey, projectKey, initialNewSessionChoices, onNewSessionChoicesChange, onAgentEnd: wrappedOnAgentEnd, onSessionEnded, onToolEnd, onAttentionNeeded, onSessionCreated, onSessionForked, onSideSession,
     modelsRefreshKey, chatInputRef, onSessionStatsPanelOpen, onOpenSettings, t,
     ...toolbarReports,
     onPromptSent: anchorSentPrompt,
     onStreamOutput: followStreamOutput,
+    isReadingHistory,
   });
   const transcriptScroll = useTranscriptScroll({
     messageCount: messages.length,
@@ -613,12 +602,16 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   searchHistoryRef.current = { entryIds, historyCursor, hasEarlierMessages };
   const loadOlderPage = useCallback((window: number, sid: string, before: string, options?: {
     tail?: number;
+    through?: string;
     signal?: AbortSignal;
     container?: HTMLElement | null;
     searchEntryId?: string;
-  }) => (
-    historyPaging.loadPage(window, before, (onPrepend) => loadContext(sid, activeLeafId, before, {
+  }) => {
+    const position = readHistorySearchPosition();
+    if (!position || position.sid !== sid || position.window !== window) return Promise.resolve(undefined);
+    return historyPaging.loadPage(window, before, (onPrepend) => loadContext(sid, position.leafId, before, {
       tail: options?.tail,
+      through: options?.through,
       signal: options?.signal,
       onPrepend: (context) => {
         // A search hit has its own scroll target; only preserve position if it misses.
@@ -626,8 +619,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
           onPrepend(context.messages[0]);
         }
       },
-    }), options?.container, transcriptRowsRef.current)
-  ), [activeLeafId, historyPaging, loadContext]);
+    }), options?.container, transcriptRowsRef.current);
+  }, [historyPaging, loadContext, readHistorySearchPosition]);
   useLayoutEffect(() => {
     historyPaging.syncCursor(historyPaging.getWindow(), historyCursor);
   }, [historyPaging, historyCursor]);
@@ -749,58 +742,54 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   useEffect(() => {
     if (!searchTarget || loading) return;
     const controller = new AbortController();
-    const window = historyPaging.getWindow();
-    const locate = async () => {
-      const history = searchHistoryRef.current;
-      let found = history.entryIds.includes(searchTarget.entryId);
-      if (!found && !sessionBusy && history.hasEarlierMessages && history.historyCursor) {
-        const end = historyPaging.begin(window);
-        if (end) {
-          try {
-            // One extra page of 200 entries; deeper or other-branch hits just open the session.
-            const context = await loadOlderPage(window, searchTarget.sessionId, history.historyCursor, {
-              tail: 200,
-              signal: controller.signal,
-              container: scrollContainerRef.current,
-              searchEntryId: searchTarget.entryId,
-            });
-            found = Boolean(context?.entryIds.includes(searchTarget.entryId));
-          } finally {
-            end();
-          }
-        }
+    let releaseHistory: (() => void) | undefined;
+    void locateHistoryEntry(searchTarget.sessionId, searchTarget.entryId, readHistorySearchPosition, async ({ window, sid }, before) => {
+      const end = historyPaging.begin(window);
+      if (!end) return;
+      releaseHistory = end;
+      try {
+        return await loadOlderPage(window, sid, before, {
+          through: searchTarget.entryId,
+          signal: controller.signal,
+          container: scrollContainerRef.current,
+          searchEntryId: searchTarget.entryId,
+        });
+      } finally {
+        end();
       }
-      if (controller.signal.aborted) return;
-      if (found && historyPaging.isCurrent(window)) {
-        historyPaging.cancelAnchor(window);
-        setVisibleCount((current) => Math.max(current, (searchHistoryRef.current.entryIds.length + 200) * 2));
-        setPendingSearch({ target: searchTarget, window });
-      } else {
+    }, controller.signal).then((hit) => {
+      if (controller.signal.aborted || hit === undefined) return;
+      if (hit === null) {
         onSearchTargetHandled?.(searchTarget);
+      } else if (historyPaging.isCurrent(hit.window)) {
+        historyPaging.cancelAnchor(hit.window);
+        setVisibleCount((current) => Math.max(current, hit.entries * 2));
+        setPendingSearch({ target: searchTarget, window: hit.window });
       }
+    });
+    return () => {
+      controller.abort();
+      releaseHistory?.();
     };
-    void locate();
-    return () => controller.abort();
-  }, [searchTarget, loading, sessionBusy, historyPaging, loadOlderPage, onSearchTargetHandled, scrollContainerRef]);
+  }, [searchTarget, loading, historyPaging, loadOlderPage, onSearchTargetHandled, readHistorySearchPosition, scrollContainerRef]);
 
   useLayoutEffect(() => {
     if (!pendingSearch || pendingSearch.target !== searchTarget) return;
-    if (historyPaging.isCurrent(pendingSearch.window)) {
-      const selector = `[data-entry-id="${CSS.escape(searchTarget.entryId)}"]`;
-      const element = scrollContainerRef.current?.querySelector<HTMLElement>(searchMessage?.role === "user" ? selector : `${selector} [data-search-target]`);
-      if (element) {
-        historyPaging.cancelAnchor(pendingSearch.window);
-        // A hit inside open Process details lands below their stuck header, not under it.
-        const processHeader = element.closest("[data-process-details]")?.querySelector<HTMLElement>("[data-process-header]");
-        scrollToMessage(element, 16 + (processHeader?.offsetHeight ?? 0));
-        if (revealInheritedTarget) setShowSideContext(true);
-        element.animate([
-          { backgroundColor: "var(--bg-selected)" },
-          { backgroundColor: "transparent" },
-        ], { duration: 2500 });
-      }
-    }
     setPendingSearch(null);
+    if (!historyPaging.isCurrent(pendingSearch.window)) return;
+    const selector = `[data-entry-id="${CSS.escape(searchTarget.entryId)}"]`;
+    const element = scrollContainerRef.current?.querySelector<HTMLElement>(searchMessage?.role === "user" ? selector : `${selector} [data-search-target]`);
+    if (element) {
+      historyPaging.cancelAnchor(pendingSearch.window);
+      // A hit inside open Process details lands below their stuck header, not under it.
+      const processHeader = element.closest("[data-process-details]")?.querySelector<HTMLElement>("[data-process-header]");
+      scrollToMessage(element, 16 + (processHeader?.offsetHeight ?? 0));
+      if (revealInheritedTarget) setShowSideContext(true);
+      element.animate([
+        { backgroundColor: "var(--bg-selected)" },
+        { backgroundColor: "transparent" },
+      ], { duration: 2500 });
+    }
     onSearchTargetHandled?.(searchTarget);
   }, [historyPaging, pendingSearch, searchTarget, searchMessage, revealInheritedTarget, scrollContainerRef, scrollToMessage, onSearchTargetHandled]);
 
@@ -832,7 +821,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     observer.observe(sentinel);
     return () => { observing = false; observer.disconnect(); };
     // A replacement read can keep the cursor and leaf but gives us new data and a new owner.
-  }, [sentinel, visibleCount, historyCursor, hasEarlierMessages, sideHistory.collapsed, session, data, historyPaging, loadOlderPage, sessionIdRef, scrollContainerRef]);
+  }, [sentinel, visibleCount, historyCursor, hasEarlierMessages, sideHistory.collapsed, session, sessionData, historyPaging, loadOlderPage, sessionIdRef, scrollContainerRef]);
 
   // Keep the rendered window at least as large as what's loaded, so prepended
   // (older) pages stay visible instead of being sliced off the top. A layout
@@ -925,6 +914,13 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   // While a run goes, an extension message that opened it anchors its turn before the reply lands.
   const openTail = agentRunning || isStreaming;
   const turnAnchors = useMemo(() => getTurnAnchors(displayMessages, { openTail }), [displayMessages, openTail]);
+  // pi's entry labels on the messages they mark (lib/entry-labels.ts): a mark above each in the transcript, and on its turn in the minimap.
+  const sessionLabels = sessionData?.labels;
+  const messageLabels = useMemo(() => labelsByMessage(messages, entryIds, sessionLabels), [messages, entryIds, sessionLabels]);
+  const displayMessageLabels = useMemo(
+    () => (messageLabels && sideContextDisplayOffset > 0 ? messageLabels.slice(sideContextDisplayOffset) : messageLabels),
+    [messageLabels, sideContextDisplayOffset],
+  );
   const turnRefCount = displayMessages.reduce((count, message, idx) => count + (hasTurnRef(message, turnAnchors[idx]) ? 1 : 0), 0);
   // Stable Map identity: `messages` doesn't change during streaming updates
   // (the streaming message lives in streamingStore), so memoized MessageViews
@@ -1174,6 +1170,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       onGetArgumentCompletions={requestArgumentCompletions}
       extensionUiOpen={Boolean(extensionDialog || extensionCustomUi)}
       extensionUiWaiting={extensionUiWaiting}
+      awaitsAnswer={awaitsAnswer}
       onBuiltinCommand={handleBuiltinSlashCommand}
       soundEnabled={soundEnabled}
       onSoundToggle={onSoundToggle}
@@ -1262,7 +1259,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
             pointerEvents: "none",
           }}
         >
-          <NoticeShelf notices={notices} floating onPauseChange={setNoticePaused} />
+          <NoticeShelf notices={notices} floating onPauseChange={setNoticePaused} onClose={dismissNotice} closeLabel={t("chat.close")} />
         </div>
         {extensionDialog && (
           <ExtensionDialog key={extensionDialog.id} request={extensionDialog} waitingCount={waitingExtensionDialogCount} onRespond={respondToExtensionUi} />
@@ -1290,7 +1287,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
           style={{ visibility: pendingScrollRestore ? "hidden" : undefined }}
         >
           <div style={{ minWidth: 0, padding: `0 ${CHAT_COLUMN_PADDING}px` }}>
-            <div ref={messageContentRef} style={{ width: "100%", minWidth: 0, maxWidth: "var(--chat-content-max-width, 820px)", margin: "0 auto" }}>
+            <div ref={messageContentRef} className="chat-transcript" style={{ width: "100%", minWidth: 0, maxWidth: "var(--chat-content-max-width, 820px)", margin: "0 auto" }}>
             {/* An extension's header stands where pi's does: above the session's first message. */}
             {!hasEarlierMessages && !sideContextCollapsed && <ExtensionHeader lines={extensionHeader} />}
             {(() => {
@@ -1298,7 +1295,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
               const isAnchor = (idx: number) => idx >= displayOffset && Boolean(turnAnchors[idx - displayOffset]);
               let lastUserIdx = -1;
               for (let i = messages.length - 1; i >= displayOffset; i--) {
-                if (messages[i].role === "user") { lastUserIdx = i; break; }
+                if (messages[i].role === "user" && !isHiddenMessage(messages[i])) { lastUserIdx = i; break; }
               }
               // Anchor for live-tail detection. A compaction summary or subagent
               // completion can sit after the last user message and own the
@@ -1321,7 +1318,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                 if (idx === lastUserIdx) { (lastUserMsgRef as { current: HTMLDivElement | null }).current = el; }
               };
 
-              const renderMessage = (idx: number, options: { attachRef?: boolean; keyPrefix?: string; messageOverride?: AgentMessage; showTimestamp?: boolean; writtenFiles?: WrittenFile[]; recoverTruncation?: boolean; turnDurationMs?: number; withNotices?: boolean } = {}): ReactNode => {
+              const renderMessage = (idx: number, options: { attachRef?: boolean; keyPrefix?: string; messageOverride?: AgentMessage; showTimestamp?: boolean; writtenFiles?: WrittenFile[]; recoverTruncation?: boolean; turnDurationMs?: number; withNotices?: boolean; withLabels?: boolean } = {}): ReactNode => {
                 const msg = options.messageOverride ?? messages[idx];
                 if (msg.role === "custom" && msg.customType === SIDE_BOUNDARY_MESSAGE_TYPE) {
                   return (
@@ -1333,7 +1330,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                     />
                   );
                 }
-                if (isHiddenCustomMessage(msg)) return null;
+                if (isHiddenMessage(msg)) return null;
                 // pi's notices.* (#1265): read from the stored message, not a turn view's copy.
                 const notices = options.withNotices === false ? [] : getTranscriptNotices(messages[idx]);
                 const isVisible = hasTurnRef(msg, isAnchor(idx));
@@ -1386,10 +1383,13 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                   />
                 );
                 const noticeLines = notices.length > 0 ? <TranscriptNoticeLines key={`${keyPrefix}-notices-${messageKey}`} notices={notices} /> : null;
+                const labels = options.withLabels === false ? undefined : messageLabels?.[idx];
+                const labelMark = labels ? <EntryLabelMark key={`${keyPrefix}-labels-${messageKey}`} labels={labels} align={msg.role === "user" ? "end" : "start"} /> : null;
                 // One shape with or without notices, so lines arriving on a reload do not remount the view.
-                if (!isVisible || currentRefIdx === undefined) return <Fragment key={`${keyPrefix}-${messageKey}`}>{view}{noticeLines}</Fragment>;
+                if (!isVisible || currentRefIdx === undefined) return <Fragment key={`${keyPrefix}-${messageKey}`}>{labelMark}{view}{noticeLines}</Fragment>;
                 return (
                   <div key={`${keyPrefix}-${messageKey}`} data-entry-id={entryIds[idx]} ref={options.attachRef === false ? undefined : attachVisibleRef(idx, currentRefIdx)}>
+                    {labelMark}
                     {view}
                     {noticeLines}
                   </div>
@@ -1448,6 +1448,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                 let processToolCount = 0;
                 let processRefIdx: number | undefined;
                 let revealProcess = false;
+                // The steps' labels show above the fold, folded or not; the final message's go above its answer.
+                const processLabels: string[] = [];
 
                 for (let processIdx = userIdx + 1; processIdx <= finalAssistantIdx; processIdx++) {
                   const processMessage = messages[processIdx];
@@ -1456,13 +1458,18 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                     if (isHiddenCustomMessage(processMessage)) continue;
                     revealProcess ||= Boolean(pendingSearchScroll && pendingSearchScroll.entryId === entryIds[processIdx]);
                     processMessageCount += 1;
-                    processViews.push(renderMessage(processIdx, { attachRef: false, keyPrefix: "process" }));
+                    processLabels.push(...(messageLabels?.[processIdx] ?? []));
+                    processViews.push(renderMessage(processIdx, { attachRef: false, keyPrefix: "process", withLabels: false }));
                     continue;
                   }
-                  if (processMessage.role !== "assistant") continue;
+                  if (processMessage.role !== "assistant") {
+                    processLabels.push(...(messageLabels?.[processIdx] ?? []));
+                    continue;
+                  }
                   const message = processIdx === finalAssistantIdx ? finalViews.process : processMessage;
                   // The final message's notices go under its answer when it has one.
                   const withNotices = processIdx !== finalAssistantIdx || !finalAnswerMessage;
+                  if (withNotices) processLabels.push(...(messageLabels?.[processIdx] ?? []));
                   const blocks = getDisplayableAssistantBlocks(message);
                   if (blocks.length === 0) {
                     const notices = withNotices ? getTranscriptNotices(processMessage) : [];
@@ -1479,12 +1486,18 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                     messageOverride: message,
                     showTimestamp: false,
                     withNotices,
+                    withLabels: false,
                   }));
                 }
 
+                const processLabelMark = processLabels.length > 0
+                  ? <EntryLabelMark key={`process-labels-${messageKeys[groupStartIdx]}`} labels={processLabels} align="start" />
+                  : null;
                 // Only notice lines, from steps that show nothing else: no fold for them.
-                if (processMessageCount === 0) rendered.push(...processViews);
-                else if (processViews.length > 0) {
+                if (processMessageCount === 0) {
+                  if (processLabelMark) rendered.push(processLabelMark);
+                  rendered.push(...processViews);
+                } else if (processViews.length > 0) {
                   const answered = collapsesProcessDetails(finalAnswerMessage);
                   // The steps inside the fold: the final message's own notices and usage go under its answer.
                   const foldedMessages = messages.slice(userIdx + 1, finalAnswerMessage ? finalAssistantIdx : finalAssistantIdx + 1);
@@ -1493,6 +1506,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                       key={`process-group-${messageKeys[groupStartIdx]}`}
                       ref={processRefIdx === undefined ? undefined : (el) => { messageRefs.current[processRefIdx] = el; }}
                     >
+                      {processLabelMark}
                       {/* Re-key on answer availability: useState reads defaultExpanded only
                           on mount, so a turn first rendered without an answer (expanded)
                           would otherwise stay open once its answer shows up, e.g. when
@@ -1702,6 +1716,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
               onRevealHistory={revealHistoryForMinimap}
               turnsBefore={visibleEarlierTurnCount}
               turnAnchors={turnAnchors}
+              messageLabels={displayMessageLabels}
             />
           )}
         </div>
@@ -1718,6 +1733,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
           onRevealHistory={revealHistoryForMinimap}
           turnsBefore={visibleEarlierTurnCount}
           turnAnchors={turnAnchors}
+          messageLabels={displayMessageLabels}
         />
       )}
       {forkPickerOpen && (
@@ -1795,7 +1811,13 @@ const NOTICE_TEXT_PADDING_Y_PX = (NOTICE_MIN_HEIGHT_PX - 2 - NOTICE_LINE_BOX_PX)
 const NOTICE_MAX_HEIGHT_PX = 500;
 const NOTICE_TEXT_MAX_HEIGHT_PX = NOTICE_MAX_HEIGHT_PX - 2;
 
-function NoticeShelf({ notices, floating = false, onPauseChange }: { notices: NoticeItem[]; floating?: boolean; onPauseChange?: (id: string | null) => void }) {
+export function NoticeShelf({ notices, floating = false, onPauseChange, onClose, closeLabel }: {
+  notices: NoticeItem[];
+  floating?: boolean;
+  onPauseChange?: Dispatch<SetStateAction<string | null>>;
+  onClose: (id: string) => void;
+  closeLabel: string;
+}) {
   if (notices.length === 0) return null;
   return (
     <div
@@ -1828,17 +1850,24 @@ function NoticeShelf({ notices, floating = false, onPauseChange }: { notices: No
             : notice.type === "success"
               ? "var(--success)"
               : "var(--accent)";
+        // A notice lets go of its own hold only: the pointer may already rest on another.
+        const letGo = () => onPauseChange?.((held) => (held === notice.id ? null : held));
         return (
           <div
             key={notice.id}
             className="notice-shelf-item"
             onMouseEnter={() => onPauseChange?.(notice.id)}
+            // A click focuses the text too, but its focus holds no notice: it stays when the
+            // pointer leaves, and the notice would never go. The keyboard's does, and so does
+            // a tap where nothing hovers: a phone has no other way to keep one for reading.
             onMouseLeave={(event) => {
-              if (!event.currentTarget.contains(document.activeElement)) onPauseChange?.(null);
+              if (!event.currentTarget.querySelector(":focus-visible")) letGo();
             }}
-            onFocus={() => onPauseChange?.(notice.id)}
+            onFocus={(event) => {
+              if (event.target.matches(":focus-visible") || !window.matchMedia?.("(hover: hover)").matches) onPauseChange?.(notice.id);
+            }}
             onBlur={(event) => {
-              if (!event.currentTarget.matches(":hover")) onPauseChange?.(null);
+              if (!event.currentTarget.matches(":hover")) letGo();
             }}
             style={{
               display: "flex",
@@ -1928,6 +1957,15 @@ function NoticeShelf({ notices, floating = false, onPauseChange }: { notices: No
                 </a>
               ) : piece.text)}</Fragment>)}
             </span>
+            <button
+              type="button"
+              className="notice-shelf-close"
+              aria-label={closeLabel}
+              title={closeLabel}
+              onClick={() => onClose(notice.id)}
+            >
+              <CloseIcon size={12} />
+            </button>
           </div>
         );
       })}

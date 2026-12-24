@@ -1,3 +1,5 @@
+import type { SessionTreeNode } from "./types";
+
 export const VISIBLE_PAGE_SIZE = 50;
 export const CHAT_SCROLL_TAIL_TOLERANCE = 8;
 export const CHAT_SCROLL_REATTACH_TOLERANCE = 96;
@@ -118,6 +120,95 @@ export function getPromptAnchorSpacerHeight(
   return Math.max(0, Math.ceil(
     clampedTargetTop + clientHeight - Math.max(0, contentEnd),
   ));
+}
+
+/** A stretch of the active branch: its messages, their entry ids, and what is above it. */
+export interface HistoryWindow {
+  messages: readonly unknown[];
+  entryIds: readonly string[];
+  oldestEntryId: string | null;
+  hasMore: boolean;
+  turnsBefore: number;
+}
+
+/**
+ * A new read of the branch, starting where the loaded history starts: a reader
+ * up there keeps their place, with nothing gone or added above them. What is
+ * above an entry never changes, so the loaded part stands as it is. A read that
+ * shares no entry with it (another branch, more new messages than one read
+ * holds) stays as it came.
+ */
+export function fromLoadedStart<W extends HistoryWindow>(read: W, loaded: Pick<W, keyof HistoryWindow>): W {
+  const above = loaded.entryIds.indexOf(read.entryIds[0]);
+  const extra = read.entryIds.indexOf(loaded.entryIds[0]);
+  if (above < 0 && extra < 0) return read;
+  return {
+    ...read,
+    messages: [...loaded.messages.slice(0, Math.max(above, 0)), ...read.messages.slice(Math.max(extra, 0))],
+    entryIds: [...loaded.entryIds.slice(0, Math.max(above, 0)), ...read.entryIds.slice(Math.max(extra, 0))],
+    oldestEntryId: loaded.oldestEntryId,
+    hasMore: loaded.hasMore,
+    turnsBefore: loaded.turnsBefore,
+  };
+}
+
+interface SearchHistoryPosition {
+  sid: string;
+  leafId: string | null;
+  navigation: number;
+  window: number;
+  entryIds: readonly string[];
+  before: string | null;
+  hasMore: boolean;
+  tree?: readonly SessionTreeNode[];
+}
+
+/** A projected node's compressed IDs are its ancestors in root-to-leaf order. */
+function descendsFrom(tree: readonly SessionTreeNode[], leaf: string, ancestor: string): boolean {
+  const pending = tree.map((node) => ({ node, seenAncestor: false }));
+  while (pending.length) {
+    const { node, seenAncestor } = pending.pop()!;
+    const compressed = node.compressedEntryIds ?? [];
+    const ancestorIndex = compressed.indexOf(ancestor);
+    const leafIndex = compressed.indexOf(leaf);
+    if (leafIndex >= 0) return seenAncestor || (ancestorIndex >= 0 && ancestorIndex < leafIndex);
+    if (node.entry.id === leaf) return seenAncestor || ancestorIndex >= 0;
+    const seen = seenAncestor || ancestorIndex >= 0 || node.entry.id === ancestor;
+    for (const child of node.children) pending.push({ node: child, seenAncestor: seen });
+  }
+  return false;
+}
+
+/** Undefined means invalidated, not a miss. Only a replacement on the same branch gets one retry. */
+export async function locateHistoryEntry(
+  sid: string,
+  entryId: string,
+  readPosition: () => SearchHistoryPosition | undefined,
+  load: (position: SearchHistoryPosition, before: string) => Promise<{ entryIds: readonly string[] } | undefined>,
+  signal: AbortSignal,
+): Promise<{ window: number; entries: number } | null | undefined> {
+  const original = readPosition();
+  if (!original || original.sid !== sid) return;
+  let position = original;
+  for (let attempt = 0; attempt < 2 && !signal.aborted; attempt++) {
+    if (position.entryIds.includes(entryId)) return { window: position.window, entries: position.entryIds.length };
+    if (!position.before || !position.hasMore) return null;
+    const page = await load(position, position.before);
+    const current = readPosition();
+    if (signal.aborted || !current || current.sid !== sid || current.navigation !== original.navigation) return;
+    if (current.leafId !== position.leafId) {
+      // A changed leaf is safe only when the new authoritative path extends
+      // the old leaf. Overlapping visible history alone can be a sibling fork.
+      if (current.window === position.window || !current.leafId || !position.leafId
+        || !current.tree || !descendsFrom(current.tree, current.leafId, position.leafId)) return;
+    }
+    if (current.window === position.window) {
+      return page?.entryIds.includes(entryId) || current.entryIds.includes(entryId)
+        ? { window: current.window, entries: current.entryIds.length }
+        : null;
+    }
+    position = current;
+  }
 }
 
 type ScrollContainer = Pick<Element, "scrollHeight" | "scrollTop" | "clientHeight" | "getBoundingClientRect">;

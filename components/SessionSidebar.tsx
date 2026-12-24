@@ -748,13 +748,14 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
 
   // The session list and who runs (hooks/useSessionCatalog.ts).
   const {
-    allSessions, setAllSessions, listedCatalog, loading, sessionDetailsLoaded, error,
+    allSessions, setAllSessions, listedCatalog, loading, sessionDetailsLoaded, detailsSettled, error,
     runningSessionIds, awaitingInputSessionIds, subagentsActiveSessionIds,
     loadSessions, runningObservedAtRef, serverClockRef, currentSuppressedCompletionSessionIdsRef,
   } = useSessionCatalog({
     refreshKey,
     initialSessionId: skipInitialProjectSelection ? null : initialSessionId,
     noteUiRevision,
+    detailsAtOnce: !initialSessionId && !skipInitialProjectSelection,
     // Drop markers for deleted sessions and for hidden family members
     // (subagents, side chats), whose completion is intentionally silent
     // even if an older client marked them unread.
@@ -1154,7 +1155,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     if (initialSessionLinked) showToast(t("sidebar.sessionNotFound"));
   }, [initialSessionLinked, onInitialRestoreDone, showToast, t]);
   const restoredRef = useInitialCatalogSelection({
-    listedCatalog, loading, selectedCwd, initialSessionId, skip: skipInitialProjectSelection,
+    listedCatalog, loading, detailsSettled, selectedCwd, initialSessionId, skip: skipInitialProjectSelection,
     setSelectedCwd, onSelectSession, onMissing: onInitialSessionMissing,
   });
 

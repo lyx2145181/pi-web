@@ -54,6 +54,14 @@ and you create branch `codex/worktree-help`, the worktree is created under:
 
 `PI_WEB_WORKTREE_BASE_SUFFIX` replaces `-worktrees` with a suffix for a sibling directory, such as `_wt`. Use ASCII letters, digits, dots, underscores or hyphens, with no final dot. Blank or unsupported values (including paths such as `/wt/`) use `-worktrees`. Restart after changing it; existing worktrees stay where they are. Git still groups live worktrees wherever they are located. Pi Web can group a removed worktree by the current sibling naming convention, but that does not make its repository browsable. Old nested locations are not inferred after removal: they cannot be distinguished reliably from ordinary repository subdirectories.
 
+A value that starts with `/` puts the folder inside the repository, for a parent folder you want to keep to repositories only:
+
+```bash
+PI_WEB_WORKTREE_BASE_SUFFIX=/.worktrees pi-web
+```
+
+The worktree above is then `/Users/alex/Documents/Workspace/pi-web/.worktrees/codex-worktree-help`. Git shows `.worktrees/` as untracked in the main checkout until you ignore it, in the repository's `.gitignore`, or in `.git/info/exclude` to keep that to yourself.
+
 If the branch already exists, Pi Web adds a worktree for that branch. If it does not exist, Pi Web creates the branch from the current `HEAD`.
 
 ## Removing a Worktree

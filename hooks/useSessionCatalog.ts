@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isSignedOutResponse, loginUrlFor } from "@/lib/login-destination";
 import { noteRunningPoll } from "@/lib/page-debug";
-import { getRecentProjects } from "@/lib/project-groups";
+import { initialProjectRoot } from "@/lib/project-groups";
 import { createServerClock } from "@/lib/unread-markers";
 import type { SessionInfo } from "@/lib/types";
 
@@ -12,6 +13,8 @@ import type { SessionInfo } from "@/lib/types";
 
 export const RUNNING_SESSIONS_POLL_MS = 2500;
 const SESSION_DETAILS_HYDRATION_DELAY_MS = 750;
+// How long a tab with nothing to open waits for the details before it picks a project without them.
+const FIRST_DETAILS_WAIT_MS = 1_000;
 // How long the running poll leaves an unknown list version to the first summary (a cold disk).
 const INITIAL_SUMMARY_WAIT_MS = 15_000;
 
@@ -39,11 +42,12 @@ type ListedCatalog = { sessions: SessionInfo[]; summary: boolean };
 
 /** Restore or choose a project only from a server snapshot, never from local rows. */
 export function useInitialCatalogSelection({
-  listedCatalog, loading, selectedCwd, initialSessionId, skip,
+  listedCatalog, loading, detailsSettled, selectedCwd, initialSessionId, skip,
   setSelectedCwd, onSelectSession, onMissing,
 }: {
   listedCatalog: ListedCatalog | null;
   loading: boolean;
+  detailsSettled: boolean;
   selectedCwd: string | null;
   initialSessionId?: string | null;
   skip?: boolean;
@@ -67,9 +71,9 @@ export function useInitialCatalogSelection({
       }
       onMissing();
     }
-    const projects = getRecentProjects(listedCatalog.sessions);
-    if (projects.length > 0) setSelectedCwd(projects[0].root);
-  }, [listedCatalog, loading, selectedCwd, initialSessionId, skip, setSelectedCwd, onSelectSession, onMissing]);
+    const root = initialProjectRoot(listedCatalog.sessions, Boolean(initialSessionId) || detailsSettled);
+    if (root) setSelectedCwd(root);
+  }, [listedCatalog, loading, detailsSettled, selectedCwd, initialSessionId, skip, setSelectedCwd, onSelectSession, onMissing]);
   return restoredRef;
 }
 
@@ -82,13 +86,17 @@ export interface SessionCatalogOptions {
   noteUiRevision: (revision: number | null | undefined) => void;
   /** Each list loaded, when it lands. */
   onSessionsLoaded?: (sessions: SessionInfo[]) => void;
+  /** No session is being opened: the first details are asked for as soon as the summary lands. */
+  detailsAtOnce?: boolean;
 }
 
-export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision, onSessionsLoaded }: SessionCatalogOptions) {
+export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision, onSessionsLoaded, detailsAtOnce = false }: SessionCatalogOptions) {
   const initialSessionIdRef = useRef(initialSessionId);
   initialSessionIdRef.current = initialSessionId;
   const onSessionsLoadedRef = useRef(onSessionsLoaded);
   onSessionsLoadedRef.current = onSessionsLoaded;
+  const detailsAtOnceRef = useRef(detailsAtOnce);
+  detailsAtOnceRef.current = detailsAtOnce;
   const [allSessions, setAllSessions] = useState<SessionInfo[]>([]);
   // Unlike allSessions, this snapshot never includes optimistic rows.
   const [listedCatalog, setListedCatalog] = useState<ListedCatalog | null>(null);
@@ -106,6 +114,14 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
   // project order is first saved from the full details.
   const [sessionDetailsLoaded, setSessionDetailsLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // A slow or stuck details read must not leave a new tab without a composer.
+  const [detailsLate, setDetailsLate] = useState(false);
+  const detailsSettled = sessionDetailsLoaded || error !== null || detailsLate;
+  useEffect(() => {
+    if (!detailsAtOnce || loading || detailsSettled) return;
+    const timer = setTimeout(() => setDetailsLate(true), FIRST_DETAILS_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [detailsAtOnce, loading, detailsSettled]);
   const [runningSessionIds, setRunningSessionIds] = useState<Set<string>>(() => new Set());
   const [awaitingInputSessionIds, setAwaitingInputSessionIds] = useState<Set<string>>(() => new Set());
   // Sessions whose subagents can still report back with a run there: not done yet (#1434).
@@ -123,6 +139,7 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
   // running state; late /api/sessions responses must not overwrite it.
   const runningPollAuthoritativeRef = useRef(false);
   const detailsHydrationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const leftToSignInRef = useRef(false);
 
   // `alongside` runs in the same render as the new list, when it lands: the
   // running poll's answer, so the two never show one state each.
@@ -188,8 +205,9 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
     if (isFirst) {
       // Header/stat metadata is enough to select the URL session and paint the
       // sidebar. Hydrate exact counts, names, and first messages once the
-      // selected chat has had a chance to start loading. Also load the full
-      // catalog if the bounded summary scan could not find the restore target.
+      // selected chat has had a chance to start loading. Without a chat to
+      // load, fetch details at once so the sidebar can pick a project. A
+      // bounded summary miss also needs a full read to confirm absence.
       initialSummaryStartedAtRef.current = Date.now();
       void loadSessions(true, false, true).then((needsFullList) => {
         initialSummaryStartedAtRef.current = null;
@@ -197,7 +215,7 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
         detailsHydrationTimerRef.current = setTimeout(() => {
           detailsHydrationTimerRef.current = null;
           if (active) void loadSessions(false, true);
-        }, SESSION_DETAILS_HYDRATION_DELAY_MS);
+        }, detailsAtOnceRef.current ? 0 : SESSION_DETAILS_HYDRATION_DELAY_MS);
       });
     } else {
       // Every refreshKey bump follows a change the server already invalidated
@@ -249,7 +267,16 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
           signal: current.signal,
         });
         httpStatus = res.status;
-        if (!res.ok) return;
+        if (!res.ok) {
+          // Pi Web says this browser is signed out (the sign-in ran out, a new password, a
+          // sign-out in another tab): the login page brings it back here. Once a page, so a
+          // person who stays to keep unsaved file edits is not asked again every poll.
+          if (!leftToSignInRef.current && await isSignedOutResponse(res) && !stopped) {
+            leftToSignInRef.current = true;
+            window.location.replace(loginUrlFor(window.location));
+          }
+          return;
+        }
         outcome = "ok";
         const data = await res.json() as {
           sessionListVersion: number;
@@ -325,7 +352,7 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
   }, [loadSessions, noteUiRevision]);
 
   return {
-    allSessions, setAllSessions, listedCatalog, loading, sessionDetailsLoaded, error,
+    allSessions, setAllSessions, listedCatalog, loading, sessionDetailsLoaded, detailsSettled, error,
     runningSessionIds, awaitingInputSessionIds, subagentsActiveSessionIds,
     loadSessions,
     /** When the running sets were last observed, on this page's clock (see the sidebar's markers). */

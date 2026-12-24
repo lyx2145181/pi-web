@@ -81,7 +81,9 @@ export async function checkFontPreferences(page) {
   // Changing font metrics must refit a draft without requiring another keystroke.
   await page.keyboard.press("Escape");
   const textarea = page.locator(".chat-input-textarea");
-  await textarea.fill("iiii llll mmmm wwww sample text ".repeat(12));
+  // Narrow glyphs in the proportional font must visibly reflow in monospace.
+  // Mixed-width prose can wrap to the same line count in both fonts at 820px.
+  await textarea.fill("iiiiiiii ".repeat(42));
   await openSettings();
   await ui.fill("serif");
   const serifHeight = await textarea.evaluate((el) => el.clientHeight);
