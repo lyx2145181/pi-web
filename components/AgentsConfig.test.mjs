@@ -5,7 +5,7 @@ import { createJiti } from "jiti";
 
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { editableProfile } = await jiti.import("./AgentsConfig.tsx");
-const { profileKey, profileModelBase, withSortedTools } = await jiti.import("./agents-config-helpers.ts");
+const { extensionGrantChanges, profileKey, profileModelBase, withSortedTools } = await jiti.import("./agents-config-helpers.ts");
 const { sameSettingsDraft } = await jiti.import("../lib/settings-draft.ts");
 
 
@@ -105,7 +105,8 @@ test("uses the shared sidebar action for new profiles", () => {
 });
 
 test("sends the selected scope for saves and the source scope for deletes", () => {
-  assert.match(source, /JSON\.stringify\(\{ cwd, scope: targetScope, profile: draft, \.\.\.\(creating && cloneFrom \? \{ cloneFrom \} : \{\}\) \}\)/);
+  assert.match(source, /JSON\.stringify\(\{ cwd, scope: targetScope, profile: draft,/);
+  assert.match(source, /\.\.\.\(creating && cloneFrom \? \{ cloneFrom \} : \{\}\)/);
   assert.match(source, /JSON\.stringify\(\{ cwd, scope: selected\.scope, name: selected\.name \}\)/);
 });
 
@@ -130,8 +131,22 @@ test("persists existing profile toggles immediately without submitting unsaved f
   assert.match(source, /const toggleEnabled = async \(enabled: boolean\)/);
   assert.match(source, /method: "PATCH"/);
   assert.match(source, /JSON\.stringify\(\{ cwd, scope: selected\.scope, name: selected\.name, enabled \}\)/);
-  assert.match(source, /setDraft\(\(current\) => \(\{ \.\.\.current, enabled: saved\.enabled \}\)\)/);
+  assert.match(source, /return \{ \.\.\.current, enabled: saved\.enabled,/);
   assert.doesNotMatch(source, /method: "PATCH"[\s\S]*?profile: draft/);
+});
+
+test("a refreshed saved profile cannot turn a stale draft into a permission edit", () => {
+  const all = { owner: "first", tools: "all" };
+  const restricted = { ...all, tools: [] };
+  const manual = { owner: "manual", tools: ["read_tool"] };
+  const automatic = { owner: "automatic", tools: "all" };
+  const intent = new Map([[manual.owner, "explicit"], [automatic.owner, "default"]]);
+  assert.deepEqual(extensionGrantChanges([all, manual, automatic], [restricted], intent),
+    { extensionGrantEdits: [manual], extensionGrantDefaults: [automatic] });
+  assert.deepEqual(extensionGrantChanges([all], [restricted], new Map()),
+    { extensionGrantEdits: [], extensionGrantDefaults: [] });
+  assert.deepEqual(extensionGrantChanges([restricted], [all], new Map([[all.owner, "explicit"]])),
+    { extensionGrantEdits: [restricted], extensionGrantDefaults: [] });
 });
 
 test("reuses the ChatInput model selector with scoped models", () => {

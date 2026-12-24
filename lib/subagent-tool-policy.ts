@@ -2,15 +2,18 @@ import type { ExtensionAPI, ExtensionFactory, ResourceLoader } from "@earendil-w
 import { isSubagentToolPolicy, selectSubagentExtensionTools, SUBAGENT_BUILTIN_TOOL_NAMES, SUBAGENT_BUILTIN_TOOLS, SUBAGENT_CONTROL_TOOL_NAMES, SUBAGENT_CONTROL_TOOLS, type SubagentToolPolicy } from "./subagents";
 import { MCP_EXTENSION_PATH } from "./mcp-command";
 import { isProjectCommandExtensionPath } from "./project-command-env";
+import type { SubagentExtensionGrant } from "./subagent-extension-grants";
+import { loadedSubagentExtensionAlias, loadedSubagentExtensionEntry, subagentExtensionFileKey, subagentExtensionOwner } from "./subagent-extension-owner";
 
 // Compatibility exports; the persisted configuration contract owns these definitions.
 export { isSubagentToolPolicy, SUBAGENT_BUILTIN_TOOL_NAMES, type SubagentToolPolicy } from "./subagents";
 
-export function subagentToolPolicy(profile: { loadExtensions: boolean; extensionTools?: string[]; disallowedExtensionTools?: string[] }): SubagentToolPolicy {
+export function subagentToolPolicy(profile: { loadExtensions: boolean; extensionTools?: string[]; disallowedExtensionTools?: string[]; extensionToolGrants?: SubagentExtensionGrant[] }): SubagentToolPolicy {
   return {
     mode: !profile.loadExtensions || profile.extensionTools?.length === 0 ? "none" : profile.extensionTools !== undefined ? "selectors" : "implicitAll",
     selectors: profile.loadExtensions ? [...profile.extensionTools ?? []] : [],
     deny: [...profile.disallowedExtensionTools ?? []],
+    ...(profile.loadExtensions && profile.extensionToolGrants?.length ? { grants: structuredClone(profile.extensionToolGrants) } : {}),
   };
 }
 
@@ -25,7 +28,13 @@ type Extension = ReturnType<ResourceLoader["getExtensions"]>["extensions"][numbe
 /** Resolve selectors against the approved roster, but grant only the actual registry winner. */
 export function allowedSubagentTools(builtinTools: readonly string[], policy: SubagentToolPolicy, tools: readonly Tool[], extensions: readonly Extension[], admitHost?: SubagentHostToolAdmission): Set<string> {
   if (!isSubagentToolPolicy(policy)) return new Set();
-  const roster = extensions.map((extension) => ({ ...extension, tools: new Map<string, unknown>() }));
+  const roster = extensions.map((extension) => {
+    const entry = policy.grants?.length ? loadedSubagentExtensionEntry(extension) : undefined;
+    return { ...extension, tools: new Map<string, unknown>(), alternatePath: entry ? loadedSubagentExtensionAlias(extension) : undefined,
+      grantOwner: entry ? subagentExtensionOwner(entry, extension.sourceInfo) : undefined,
+      grantFileKey: entry ? subagentExtensionFileKey(entry) : undefined,
+    };
+  });
   const allowed = new Set<string>();
   const hostNames = new Set<string>();
   for (const tool of tools) {
@@ -53,7 +62,7 @@ export function allowedSubagentTools(builtinTools: readonly string[], policy: Su
   }
   const selectors = policy.mode === "implicitAll" ? ["ext:*"] : policy.mode === "selectors" ? policy.selectors : [];
   const externalRoster = roster.filter((extension) => extension.sourceInfo?.source !== "builtin");
-  for (const name of selectSubagentExtensionTools(externalRoster, selectors, policy.deny)) allowed.add(name);
+  for (const name of selectSubagentExtensionTools(externalRoster, selectors, policy.deny, policy.grants, (entry) => entry.grantOwner)) allowed.add(name);
   for (const name of selectSubagentExtensionTools(roster, ["ext:*"], policy.deny)) if (hostNames.has(name)) allowed.add(name);
   return allowed;
 }

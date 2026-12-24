@@ -8,6 +8,8 @@ import { matchingResourceEntries as matchingEntries, resourceMatchCandidates, re
 import { parseNpmSource } from "@/lib/npm-source";
 import { listenForStackedDialogEscape } from "@/lib/stacked-dialog";
 import { ConfigButton, ConfigEmptyState, ConfigScopeTag } from "./SettingsUi";
+import { hasDormantCustomRestriction, packageFamily } from "@/lib/subagent-extension-grants";
+import { AgentExtensionToolGrants, type AgentExtensionToolGrantsProps } from "./AgentExtensionToolGrants";
 
 export type SubagentResourceKind = "skills" | "extensions";
 
@@ -680,10 +682,11 @@ function ResourcePicker({ kind, label, value, items, catalogReady, disabled, sum
  * and profile changes. Checkboxes and the overlay are display/navigation only:
  * opening, closing, searching and retrying never touch the draft.
  */
-export function AgentResourceControls({ cwd, trustKey, profileKey, skills, extensions, disabled, onChange }: {
+export function AgentResourceControls({ cwd, trustKey, profileKey, skills, extensions, disabled, onChange, extensionAccess }: {
   cwd: string; trustKey: string; profileKey?: string | null;
   skills: SubagentResourceSelection; extensions: SubagentResourceSelection; disabled: boolean;
   onChange: (kind: SubagentResourceKind, value: SubagentResourceSelection) => void;
+  extensionAccess?: AgentExtensionToolGrantsProps;
 }) {
   const { t } = useI18n();
   const gridRef = useRef<HTMLDivElement>(null);
@@ -729,6 +732,10 @@ export function AgentResourceControls({ cwd, trustKey, profileKey, skills, exten
   const catalogReady = catalog !== null;
   const itemsFor = (kind: SubagentResourceKind) => (kind === "skills" ? catalog?.skills : catalog?.extensions) ?? [];
 
+  const extensionItems = itemsFor("extensions");
+  const selectedExtensions = extensionItems.filter((item) => isResourceItemChecked(extensions, item, extensionItems)
+    || (Array.isArray(extensions) && extensions.some((entry) => entry !== "*"
+      && matchingEntries(entry, extensionItems).some((match) => match.identity === item.identity))));
   const openKind = picker;
   const trigger = openKind === "skills" ? skillsTriggerRef.current : openKind === "extensions" ? extensionsTriggerRef.current : null;
   return (
@@ -753,6 +760,15 @@ export function AgentResourceControls({ cwd, trustKey, profileKey, skills, exten
           );
         })}
       </div>
+      {extensionAccess && <AgentExtensionToolGrants key={`${cwd}:${trustKey}:${profileKey}`} items={selectedExtensions}
+        disabled={disabled || loading || !catalogReady} {...extensionAccess} onGrant={(grant) => {
+          const family = grant.tools !== "all" ? packageFamily(grant.owner) : undefined;
+          if (!family) { extensionAccess.onGrant(grant); return; }
+          const siblings = extensionItems.flatMap(({ toolGrantOwner }) => toolGrantOwner && toolGrantOwner !== grant.owner
+            && packageFamily(toolGrantOwner) === family ? [toolGrantOwner] : []).sort();
+          const fileKey = extensionItems.find((entry) => entry.toolGrantOwner === grant.owner)?.toolGrantFileKey;
+          extensionAccess.onGrant({ ...grant, siblings, ...(fileKey ? { fileKey } : {}) });
+        }} />}
       {loading && <span role="status">{t("agents.loading")}</span>}
       {error && <div role="alert">{error} <ConfigButton size="small" onClick={() => setRetry((value) => value + 1)}>{t("agents.resource.retry")}</ConfigButton></div>}
       {diagnostics.length > 0 && <details><summary>{t("agents.resource.diagnostics", { count: diagnostics.length })}</summary>{diagnostics.map((entry, index) => <div key={index}>{entry.message}{entry.path && <code> {entry.path}</code>}</div>)}</details>}
@@ -768,7 +784,23 @@ export function AgentResourceControls({ cwd, trustKey, profileKey, skills, exten
           summaryBoundary={gridRef.current}
           trigger={trigger}
           onClose={() => setPicker(null)}
-          onChange={(next) => onChange(openKind, next)}
+          onChange={(next) => {
+            // A newly selected entry in an unrestricted profile gets a durable All rule.
+            // Do not infer new authority for legacy allowlists or replace dormant edits.
+            if (openKind === "extensions" && extensionAccess && extensionAccess.allow === undefined) {
+              for (const item of extensionItems) {
+                const owner = item.toolGrantOwner;
+                if (owner && !extensionAccess.grants.some((grant) => grant.owner === owner)
+                  && !hasDormantCustomRestriction(owner, item.toolGrantFileKey, extensionAccess.grants)
+                  && extensionItems.filter((entry) => entry.toolGrantOwner === owner).length === 1
+                  && !isResourceItemChecked(extensions, item, extensionItems)
+                  && isResourceItemChecked(next, item, extensionItems)) extensionAccess.onGrant({ owner, tools: "all",
+                    ...(packageFamily(owner) && item.toolGrantFileKey ? { fileKey: item.toolGrantFileKey } : {}),
+                  }, true);
+              }
+            }
+            onChange(openKind, next);
+          }}
         />
       )}
     </div>

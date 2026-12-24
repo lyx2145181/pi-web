@@ -1,4 +1,8 @@
 import { NextResponse } from "next/server";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { isSubagentExtensionGrants, packageFamily, type SubagentExtensionGrant } from "@/lib/subagent-extension-grants";
+import { subagentExtensionFileKey, subagentExtensionOwner } from "@/lib/subagent-extension-owner";
+import { addExplicitResources, readSubagentResourceCatalog } from "@/lib/subagent-resource-catalog";
 import { existsSync } from "fs";
 import { getAllowedFileRoots, isExistingFilePathAllowed } from "@/lib/file-access";
 import {
@@ -41,6 +45,30 @@ export async function GET(req: Request) {
   }
 }
 
+async function validateGrantChanges(cwd: string, profile: Omit<SubagentProfile, "scope" | "filePath">,
+  edits: unknown, defaults: unknown): Promise<[SubagentExtensionGrant[] | undefined, SubagentExtensionGrant[] | undefined]> {
+  if (edits !== undefined && !isSubagentExtensionGrants(edits, false)) throw new Error("Invalid extension tool grants");
+  if (defaults !== undefined && (!isSubagentExtensionGrants(defaults, false) || defaults.some((grant) => grant.tools !== "all"))) throw new Error("Invalid default extension tool grants");
+  if (![...edits ?? [], ...defaults ?? []].some((grant) => packageFamily(grant.owner))) return [edits, defaults];
+  // Freeze the server's observed entry and siblings, not client-supplied package aliases.
+  const agentDir = getAgentDir();
+  const catalog = await readSubagentResourceCatalog(cwd, agentDir);
+  if (Array.isArray(profile.extensions) && profile.extensions.every((entry) => typeof entry === "string")) {
+    addExplicitResources(catalog, { extensions: profile.extensions, skills: false }, cwd, agentDir);
+  }
+  const entries = catalog.extensions.map(({ path, metadata }) => ({ owner: subagentExtensionOwner(path, metadata), path }));
+  const bind = (grant: SubagentExtensionGrant): SubagentExtensionGrant => {
+    const family = packageFamily(grant.owner);
+    if (!family) return grant;
+    const matches = entries.filter((entry) => entry.owner === grant.owner);
+    const fileKey = matches.length === 1 ? subagentExtensionFileKey(matches[0].path) : undefined;
+    if (!fileKey) throw new Error("Extension package entry is no longer uniquely available");
+    const siblings = entries.flatMap(({ owner }) => owner && owner !== grant.owner && packageFamily(owner) === family ? [owner] : []);
+    return { owner: grant.owner, tools: grant.tools, fileKey, siblings };
+  };
+  return [edits?.map(bind), defaults?.map(bind)];
+}
+
 export async function PUT(req: Request) {
   try {
     const body = await req.json() as {
@@ -48,6 +76,8 @@ export async function PUT(req: Request) {
       scope?: unknown;
       profile?: Omit<SubagentProfile, "scope" | "filePath">;
       cloneFrom?: { scope?: unknown; name?: unknown };
+      extensionGrantEdits?: unknown;
+      extensionGrantDefaults?: unknown;
     };
     const cwd = await validateCwd(body.cwd);
     const scope = validateScope(body.scope);
@@ -56,7 +86,8 @@ export async function PUT(req: Request) {
     }
     const cloneFrom = body.cloneFrom ? listSubagentProfileSources(cwd).find((source) => source.scope === body.cloneFrom?.scope && source.name === body.cloneFrom?.name) : undefined;
     if (body.cloneFrom && !cloneFrom) throw new Error("Clone source not found");
-    return NextResponse.json({ profile: saveSubagentProfile(cwd, scope, body.profile, cloneFrom) });
+    const [edits, defaults] = await validateGrantChanges(cwd, body.profile, body.extensionGrantEdits, body.extensionGrantDefaults);
+    return NextResponse.json({ profile: saveSubagentProfile(cwd, scope, body.profile, cloneFrom, edits, defaults) });
   } catch (error) {
     const message = errorMessage(error);
     return NextResponse.json({ error: message }, { status: message === "Access denied" ? 403 : message === "Cannot clone over an existing profile" ? 409 : 400 });

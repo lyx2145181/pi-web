@@ -3,6 +3,7 @@ import { isPathWithinRoots } from "./path-security";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 import { addExplicitResources, assertResourceSettingsReadable, explicitResourcePath, readSubagentResourceCatalog, resourceIdentity, selectCatalogResources, uniqueResourceDiagnostics, type SubagentResourceItem } from "./subagent-resource-catalog";
 import type { SubagentResourceSelection } from "./subagent-resource-selection";
+import { rememberSubagentExtensionEntry } from "./subagent-extension-owner";
 import { allowedSubagentTools, createSubagentToolPolicyExtension, type SubagentHostToolAdmission, type SubagentToolPolicy } from "./subagent-tool-policy";
 import { createPiWebBuiltinExtensions, scopedBuiltinExtensionSwitches } from "./builtin-extensions";
 import type { McpHost } from "./mcp-host";
@@ -273,6 +274,7 @@ export async function createSubagentSessionServices(options: CreateAgentSessionS
       const entry = approvedExtensions.find((item) => item.identity === resourceIdentity(extension.path));
       if (!entry) continue; // inline host factories have no catalog source
       extension.sourceInfo = { ...entry.metadata, path: extension.path };
+      rememberSubagentExtensionEntry(extension, entry.path);
       for (const tool of extension.tools.values()) tool.sourceInfo = extension.sourceInfo;
       for (const command of extension.commands.values()) command.sourceInfo = extension.sourceInfo;
     }

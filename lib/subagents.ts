@@ -6,6 +6,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "pat
 import { parseFrontmatter } from "./frontmatter";
 import { profileResourceSelection, resourceSelectionEnabled, sameResourceSelection, type SubagentResourceSelection } from "./subagent-resource-selection";
 import { parseNpmSource } from "./npm-source";
+import { extensionCandidateNames, extensionNameOwners, hasDormantCustomRestriction, isSubagentExtensionGrants, type SubagentExtensionGrant, type SubagentExtensionLike } from "./subagent-extension-grants";
 import { writePrivateFileAtomicSync } from "./atomic-file";
 import { isExistingPathWithinRoots } from "./path-security";
 import { getProjectTrustStatus } from "./project-trust";
@@ -28,15 +29,17 @@ export interface SubagentToolPolicy {
   mode: "implicitAll" | "selectors" | "none";
   selectors: string[];
   deny: string[];
+  grants?: SubagentExtensionGrant[];
 }
 
 export function isSubagentToolPolicy(value: unknown): value is SubagentToolPolicy {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const policy = value as Record<string, unknown>;
   const selectors = (entries: unknown): entries is string[] => Array.isArray(entries) && entries.every((entry) => typeof entry === "string" && /^ext:.+/i.test(entry) && entry.slice(4).trim().length > 0);
-  return Object.keys(policy).every((key) => ["mode", "selectors", "deny"].includes(key))
+  return Object.keys(policy).every((key) => ["mode", "selectors", "deny", "grants"].includes(key))
     && typeof policy.mode === "string" && ["implicitAll", "selectors", "none"].includes(policy.mode)
     && selectors(policy.selectors) && selectors(policy.deny)
+    && (!("grants" in policy) || isSubagentExtensionGrants(policy.grants))
     && (policy.mode === "selectors" || policy.selectors.length === 0);
 }
 
@@ -63,6 +66,7 @@ export interface SubagentProfile {
   extensionTools?: string[];
   /** Raw `ext:` deny selectors, resolved against the loaded extensions at spawn time. */
   disallowedExtensionTools?: string[];
+  extensionToolGrants?: SubagentExtensionGrant[];
   loadSkills: boolean;
   loadExtensions: boolean;
   codeMode?: boolean;
@@ -288,6 +292,11 @@ function parseExtensionToolSelectors(value: unknown): string[] {
   return [...new Set(rawToolValues(value).filter((tool) => tool.toLowerCase().startsWith("ext:")))];
 }
 
+function hasNoLegacyExtensionTools(stored: Record<string, unknown>): boolean {
+  return stored.extension_tools_default === "none" || (stored.extension_tools_default !== "all"
+    && rawToolValues(stored.tools).some((tool) => tool.toLowerCase() === "none"));
+}
+
 /** Read existing frontmatter without allowing malformed metadata to be overwritten. */
 function readStoredFrontmatter(filePath: string): Record<string, unknown> {
   if (!existsSync(filePath)) return {};
@@ -343,8 +352,11 @@ function parseProfileFile(filePath: string, scope: SubagentScope): SubagentProfi
     // Keep raw allow intent: cancelling every explicit selector must never become All.
     // Alias-aware deny precedence is resolved against the loaded roster at execution time.
     const disallowedExtensionTools = parseExtensionToolSelectors(data?.disallowed_tools);
+    const grants = data?.extension_tool_grants;
+    const validGrants = isSubagentExtensionGrants(grants);
+    if (grants !== undefined && !validGrants) disallowedExtensionTools.push("ext:*");
     const extensionTools = parseExtensionToolSelectors(data?.tools);
-    const explicitNone = rawToolValues(data?.tools).some((tool) => tool.toLowerCase() === "none");
+    const explicitNone = hasNoLegacyExtensionTools(data ?? {});
     return {
       name,
       displayName: stringValue(data?.display_name) ?? name,
@@ -353,6 +365,7 @@ function parseProfileFile(filePath: string, scope: SubagentScope): SubagentProfi
       tools: tools.filter((tool) => !disallowedTools.has(tool)),
       ...(extensionTools.length > 0 || explicitNone ? { extensionTools: explicitNone ? [] : extensionTools } : {}),
       ...(disallowedExtensionTools.length > 0 ? { disallowedExtensionTools } : {}),
+      ...(validGrants ? { extensionToolGrants: grants } : {}),
       skills: profileResourceSelection(data?.skills, data?.load_skills),
       extensions: profileResourceSelection(data?.extensions, data?.load_extensions, extensionTools.length > 0),
       loadSkills: resourceSelectionEnabled(profileResourceSelection(data?.skills, data?.load_skills)),
@@ -479,7 +492,15 @@ export function saveSubagentProfile(
   scope: SubagentWritableScope,
   profile: Omit<SubagentProfile, "scope" | "filePath">,
   cloneFrom?: Pick<SubagentProfile, "filePath">,
+  extensionGrantEdits?: unknown,
+  extensionGrantDefaults?: unknown,
 ): SubagentProfile {
+  if (extensionGrantEdits !== undefined && !isSubagentExtensionGrants(extensionGrantEdits)) {
+    throw new Error("extensionGrantEdits must be exact extension tool grants");
+  }
+  if (extensionGrantDefaults !== undefined && (!isSubagentExtensionGrants(extensionGrantDefaults) || extensionGrantDefaults.some((grant) => grant.tools !== "all"))) {
+    throw new Error("extensionGrantDefaults must be All grants");
+  }
   const name = assertProfileName(profile.name);
   const tools = [...new Set(profile.tools.filter((tool) => BUILTIN_TOOLS.has(tool)))];
   const extensionTools = [...new Set(profile.extensionTools ?? [])];
@@ -513,12 +534,28 @@ export function saveSubagentProfile(
   }
   const filePath = join(dir, `${name}.md`);
   if (cloneFrom && existsSync(filePath)) throw new Error("Cannot clone over an existing profile");
+  if (cloneFrom?.filePath && !existsSync(cloneFrom.filePath)) throw new Error("Clone source not found");
   const stored = readStoredFrontmatter(cloneFrom?.filePath ?? filePath);
+  // Existing/duplicated profiles take legacy selectors from their current source.
+  // A stale browser draft must not resurrect an allow rule removed from that file.
+  const newLegacySelectors = cloneFrom || existsSync(filePath) ? [] : extensionTools;
+  const storedGrants = stored.extension_tool_grants;
+  if (storedGrants !== undefined && !isSubagentExtensionGrants(storedGrants)) throw new Error("Invalid stored extension tool grants");
+  const grants = new Map((storedGrants ?? []).map((grant) => [grant.owner, grant]));
+  for (const grant of extensionGrantEdits ?? []) grants.set(grant.owner, grant);
+  const legacyNone = hasNoLegacyExtensionTools(stored);
+  if (!legacyNone && !parseExtensionToolSelectors(stored.tools).length && !newLegacySelectors.length) {
+    for (const grant of extensionGrantDefaults ?? []) {
+      if (!grants.has(grant.owner) && !hasDormantCustomRestriction(grant.owner, grant.fileKey ?? grant.owner, [...grants.values()])) {
+        grants.set(grant.owner, grant);
+      }
+    }
+  }
   if (cloneFrom?.filePath && stored.name !== undefined) stored.name = name;
   const managed: Record<string, unknown> = {
     description,
     display_name: displayName,
-    tools: composeToolsField([...tools, ...extensionTools], stored.tools),
+    tools: composeToolsField([...tools, ...newLegacySelectors], stored.tools),
     load_skills: loadSkills,
     load_extensions: loadExtensions,
     code_mode: profile.codeMode ?? booleanValue(stored.code_mode, false),
@@ -530,6 +567,12 @@ export function saveSubagentProfile(
     run_in_background: profile.runInBackground,
     prompt_mode: promptMode,
   };
+  if (grants.size) managed.extension_tool_grants = [...grants.values()];
+  // `tools: none` also means no *builtin* tools. Keep the two defaults independent on saves.
+  const writesBuiltinNone = managed.tools === "none";
+  if (legacyNone !== writesBuiltinNone) managed.extension_tools_default = legacyNone ? "none" : "all";
+  // Delete managed values from the carry-through record when they are no longer needed.
+  delete stored.extension_tools_default;
   managed.skills = saveResourceAlias(stored, "skills", profile.skills, loadSkills);
   managed.extensions = saveResourceAlias(stored, "extensions", profile.extensions, loadExtensions);
   if (model) managed.model = model;
@@ -558,7 +601,9 @@ export function saveSubagentProfile(
     description,
     systemPrompt,
     tools,
-    ...(extensionTools.length > 0 ? { extensionTools } : {}),
+    extensionTools: legacyNone ? [] : parseExtensionToolSelectors(managed.tools).length ? parseExtensionToolSelectors(managed.tools) : undefined,
+    extensionToolGrants: grants.size ? [...grants.values()] : undefined,
+    disallowedExtensionTools: parseExtensionToolSelectors(stored.disallowed_tools),
     loadSkills,
     loadExtensions,
     ...(model ? { model } : { model: undefined }),
@@ -630,7 +675,8 @@ export function readSubagentSessionResources(
       || !Array.isArray(snapshot.appendSystemPrompt) || !snapshot.appendSystemPrompt.every((item) => typeof item === "string")
       || !Array.isArray(snapshot.builtinTools) || !snapshot.builtinTools.every((item) => typeof item === "string" && SUBAGENT_BUILTIN_TOOLS.has(item))
       || !isSubagentToolPolicy(snapshot.toolPolicy)
-      || (!loadExtensions && snapshot.toolPolicy.mode !== "none")
+      || (snapshot.version === 2 && "grants" in snapshot.toolPolicy)
+      || (!loadExtensions && (snapshot.toolPolicy.mode !== "none" || !!snapshot.toolPolicy.grants?.length))
       || (snapshot.exactSystemPrompt !== undefined && typeof snapshot.exactSystemPrompt !== "string")) return null;
     return {
       ...(snapshot.version === 3
@@ -732,153 +778,8 @@ export function subagentToolOptions(resources: { tools: readonly string[]; allEx
   };
 }
 
-interface SubagentExtensionLike {
-  path: string;
-  sourceInfo?: { source?: string; origin?: string };
-  tools: Map<string, unknown>;
-}
-
-/**
- * Normalize one `ext:` selector to its body: a trailing slash and a trailing star-segment
- * are dropped, so `ext:name`, `ext:name/` and `ext:name/*` are one selector. Shared by the
- * allow list and the deny list so the two cannot disagree on what a selector means.
- */
-function normalizeExtensionSelector(selector: string): string {
-  const body = selector.slice(4).trim().replace(/\/+$/, "");
-  return body.endsWith("/*") ? body.slice(0, -2) : body;
-}
-
-function extensionPathParts(extension: SubagentExtensionLike): { parentDir: string; baseName: string } {
-  const segments = extension.path.replaceAll("\\", "/").split("/");
-  return {
-    parentDir: segments.at(-2) ?? extension.path,
-    baseName: (segments.at(-1) ?? "").replace(/\.[^.]+$/, ""),
-  };
-}
-
-/**
- * The source a file belongs to. Only package resources have a real identity in
- * `sourceInfo.source`; top-level ones all carry the shared constant `"local"` (settings
- * entry) or `"auto"` (auto-discovered), so they fall back to their own path — otherwise
- * every unrelated local extension would look like one unit to the name gate below.
- */
-function extensionSourceKey(extension: SubagentExtensionLike): string {
-  const info = extension.sourceInfo;
-  const source = info?.source?.trim();
-  return source && info?.origin === "package" ? source : extension.path;
-}
-
-/**
- * Every spelling an `ext:<name>` selector could use for one extension: the file's parent
- * directory, its basename, and — for package resources only — the npm source name and that
- * name without its scope (a pinned `npm:@scope/pkg@1.2.3` contributes `@scope/pkg`, not the
- * pin). `"local"` / `"auto"` are deliberately never candidates: they are shared constants,
- * so accepting them would turn `ext:local` into "every local extension".
- */
-function extensionCandidateNames(extension: SubagentExtensionLike): string[] {
-  const { parentDir, baseName } = extensionPathParts(extension);
-  const names = [parentDir, baseName];
-  const info = extension.sourceInfo;
-  if (info?.origin === "package") {
-    const source = (info.source ?? "").trim();
-    const packageName = parseNpmSource(source)?.name ?? source;
-    names.push(packageName, packageName.replace(/^@[^/]+\//, ""));
-  }
-  return [...new Set(names.map((name) => name.toLowerCase()).filter(Boolean))];
-}
-
-/**
- * Map each candidate name to the set of sources that can offer it. A name claimed by more
- * than one source is not addressable: `index.ts`, a shared `extensions/` directory and two
- * packages collapsing to the same unscoped name (`@a/tool`, `@b/tool`) are all common, and
- * a selector for one of them would otherwise grant tools from unrelated extensions. Several
- * files of the `same` source may share a name — they are one unit, not a collision.
- */
-function extensionNameOwners(extensions: readonly SubagentExtensionLike[]): Map<string, Set<string>> {
-  const owners = new Map<string, Set<string>>();
-  for (const extension of extensions) {
-    const owner = extensionSourceKey(extension);
-    for (const name of extensionCandidateNames(extension)) {
-      const claimed = owners.get(name) ?? new Set<string>();
-      claimed.add(owner);
-      owners.set(name, claimed);
-    }
-  }
-  return owners;
-}
-
-interface ExtensionSelectorMatch {
-  name: string;
-  toolName?: string;
-}
-
-/**
- * Resolve one selector against the addressable names found across `every` loaded extension,
- * keeping the longest match, and return the tool name it asked for (if any). Resolving names
- * per extension instead would let `ext:@scope/pkg` bind to the shorter, unrelated name
- * `@scope` offered by a different extension. Extension names are case-insensitive; tool
- * names are matched exactly as authored.
- */
-function resolveExtensionSelector(
-  selector: string,
-  addressableNames: Iterable<string>,
-): ExtensionSelectorMatch | null {
-  const lower = selector.toLowerCase();
-  let best: string | undefined;
-  for (const name of addressableNames) {
-    if (lower !== name && !lower.startsWith(`${name}/`)) continue;
-    if (best === undefined || name.length > best.length) best = name;
-  }
-  if (best === undefined) return null;
-  const toolName = lower === best ? undefined : selector.slice(best.length + 1) || undefined;
-  return { name: best, ...(toolName === undefined ? {} : { toolName }) };
-}
-
-export function selectSubagentExtensionTools(
-  extensions: Iterable<SubagentExtensionLike>,
-  selectors: readonly string[],
-  deniedSelectors: readonly string[] = [],
-): string[] {
-  const normalizeAll = (values: readonly string[]) => values
-    .filter((selector) => selector.toLowerCase().startsWith("ext:"))
-    .map((selector) => normalizeExtensionSelector(selector))
-    .filter(Boolean);
-  const wanted = normalizeAll(selectors);
-  const denied = normalizeAll(deniedSelectors);
-  if (wanted.length === 0) return [];
-  const loaded = [...extensions];
-  const owners = extensionNameOwners(loaded);
-  const addressable = new Set([...owners].filter(([, claimed]) => claimed.size === 1).map(([name]) => name));
-  const everyExtension = wanted.includes("*");
-  const denyEveryExtension = denied.includes("*");
-  // Allow and deny are resolved with the *same* candidate names, so a deny written with one
-  // alias (`ext:codegraph`) also covers a grant written with another (`ext:@scope/pkg/tool`).
-  const resolveAll = (values: readonly string[]) => values.flatMap((selector) => {
-    if (selector === "*") return [];
-    const match = resolveExtensionSelector(selector, addressable);
-    return match === null ? [] : [match];
-  });
-  const matches = resolveAll(wanted);
-  const denials = resolveAll(denied);
-
-  const selected: string[] = [];
-  for (const extension of loaded) {
-    const toolNames = [...extension.tools.keys()];
-    const owned = new Set(extensionCandidateNames(extension).filter((name) => addressable.has(name)));
-    const ownedMatches = matches.filter((match) => owned.has(match.name));
-    if (!everyExtension && ownedMatches.length === 0) continue;
-    const ownedDenials = denials.filter((match) => owned.has(match.name));
-    const covers = (match: ExtensionSelectorMatch, toolName: string) => (
-      match.toolName === undefined || match.toolName === toolName
-    );
-    selected.push(...toolNames.filter((toolName) => {
-      const granted = everyExtension || ownedMatches.some((match) => covers(match, toolName));
-      if (!granted || denyEveryExtension) return false;
-      return !ownedDenials.some((match) => covers(match, toolName));
-    }));
-  }
-  return [...new Set(selected)];
-}
+// Compatibility exports for existing callers and selector fixtures.
+export { selectSubagentExtensionTools } from "./subagent-extension-grants";
 
 /** An installed package's root and the source its settings entry names. */
 export interface SubagentPackageRoot {

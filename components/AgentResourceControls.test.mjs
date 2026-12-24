@@ -650,7 +650,7 @@ test("the picker wires the tested lifecycle helpers and never writes a draft on 
   assert.match(source, /isResourcePickerOutside\(doc\.activeElement, panel, anchor\)/);
   assert.match(source, /observeResourcePickerVisibility\(window, trigger, \(\) => onCloseRef\.current\(\)\)/);
   assert.match(source, /triggerRef=\{kind === "skills" \? skillsTriggerRef : extensionsTriggerRef\}/);
-  assert.match(source, /onChange=\{\(next\) => onChange\(openKind, next\)\}/);
+  assert.match(source, /onChange=\{\(next\) => \{[\s\S]*?onChange\(openKind, next\);/);
   assert.doesNotMatch(source, /onChange\("skills"|onChange\("extensions"/);
   assert.doesNotMatch(source, /role="menu"|role="menuitem"/);
 });

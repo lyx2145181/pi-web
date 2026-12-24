@@ -1,9 +1,10 @@
 import { DefaultPackageManager, SettingsManager, loadSkills, type PathMetadata, type ResourceDiagnostic } from "@earendil-works/pi-coding-agent";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { satisfies, validRange } from "semver";
 import { parseNpmSource } from "./npm-source";
+import { subagentExtensionFileKey, subagentExtensionOwner } from "./subagent-extension-owner";
 import type { SubagentResourceSelection } from "./subagent-resource-selection";
 
 export interface SubagentResourceItem {
@@ -15,7 +16,35 @@ export interface SubagentResourceItem {
   metadata: PathMetadata;
   enabled: boolean;
   description?: string;
+  toolGrantOwner?: string;
+  toolGrantFileKey?: string;
+  toolNameHints?: string[];
 }
+// Suggestions only, not a declaration parser. Helpers, imports, and late registrations
+// can add tools that are not visible here. This path must never execute an extension.
+function staticToolNameHints(path: string): string[] {
+  const maxBytes = 128 * 1024;
+  try {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      if (!fstatSync(fd).isFile()) return [];
+      const buffer = Buffer.alloc(maxBytes);
+      const text = buffer.toString("utf8", 0, readSync(fd, buffer, 0, maxBytes, 0));
+      const matches = text.matchAll(/\.registerTool\s*\(\s*\{\s*["']?name["']?\s*:\s*(["'])([A-Za-z0-9_-]+)\1/g);
+      return [...new Set(Array.from(matches, (match) => match[2]))];
+    } finally { closeSync(fd); }
+  } catch { return []; }
+}
+
+export function withExtensionToolHints(catalog: SubagentResourceCatalog): SubagentResourceCatalog {
+  return { ...catalog, extensions: catalog.extensions.map((item) => ({
+    ...item,
+    toolGrantOwner: subagentExtensionOwner(item.path, item.metadata),
+    toolGrantFileKey: subagentExtensionFileKey(item.path),
+    toolNameHints: staticToolNameHints(item.identity),
+  })) };
+}
+
 export interface SubagentResourceCatalog {
   skills: SubagentResourceItem[];
   extensions: SubagentResourceItem[];

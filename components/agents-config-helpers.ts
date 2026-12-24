@@ -1,5 +1,7 @@
 import { isThinkingLevel } from "@/lib/thinking-levels";
 import type { SubagentProfile } from "@/lib/subagents";
+import type { SubagentExtensionGrant } from "@/lib/subagent-extension-grants";
+import { sameSettingsDraft } from "@/lib/settings-draft";
 
 // Settings › Agents' pure helpers, apart from the component so tests import them.
 
@@ -20,6 +22,22 @@ export function profileModelBase(reference: string, isListed: (reference: string
   const colon = reference.lastIndexOf(":");
   const level = reference.slice(colon + 1);
   return colon > 0 && isThinkingLevel(level) ? reference.slice(0, colon) : reference;
+}
+
+/** A changed response baseline does not imply the operator edited a grant. */
+export function extensionGrantChanges(
+  draft: SubagentExtensionGrant[] | undefined,
+  saved: SubagentExtensionGrant[] | undefined,
+  intent: ReadonlyMap<string, "default" | "explicit">,
+): { extensionGrantEdits: SubagentExtensionGrant[]; extensionGrantDefaults: SubagentExtensionGrant[] } {
+  const extensionGrantEdits: SubagentExtensionGrant[] = [];
+  const extensionGrantDefaults: SubagentExtensionGrant[] = [];
+  for (const grant of draft ?? []) {
+    const kind = intent.get(grant.owner);
+    if (!kind || sameSettingsDraft(grant, saved?.find((entry) => entry.owner === grant.owner))) continue;
+    (kind === "default" ? extensionGrantDefaults : extensionGrantEdits).push(grant);
+  }
+  return { extensionGrantEdits, extensionGrantDefaults };
 }
 
 export function profileKey(profile: Pick<SubagentProfile, "scope" | "name">): string {

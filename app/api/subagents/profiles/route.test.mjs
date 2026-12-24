@@ -118,6 +118,47 @@ test("profile PUT and PATCH keep local skill/extension selection and foreign fie
   assert.equal(parseFrontmatter(text).data.load_skills, false);
 });
 
+test("explicit owner edits merge without replacing dormant grants, legacy rules or denies", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "extension-grant-route-")); allowFileRoot(cwd);
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const path = join(cwd, ".pi", "agents", "api-test-agent.md");
+  await mkdir(join(cwd, ".pi", "agents"), { recursive: true });
+  await writeFile(path, "---\ntools: none, ext:plugin/old_tool\ndisallowed_tools: ext:plugin/denied\nextensions: plugin\nforeign: keep\n---\nPrompt");
+  const all = { owner: JSON.stringify(["file", join(cwd, "owner-1.ts")]), tools: "all" };
+  const empty = { owner: JSON.stringify(["file", join(cwd, "owner-2.ts")]), tools: [] };
+  const put = (extra = {}, overrides = {}) => PUT(jsonRequest("PUT", { cwd, scope: "project", profile: profile(overrides), ...extra }));
+  const list = async (name = "api-test-agent") => (await (await GET(new Request(`http://localhost/api/subagents/profiles?cwd=${encodeURIComponent(cwd)}`))).json()).profiles.find((item) => item.name === name);
+  assert.equal((await put({ extensionGrantEdits: [all, empty] })).status, 200);
+  assert.equal((await put({}, { extensions: false })).status, 200);
+  assert.equal((await put({}, { extensions: ["plugin"], tools: ["read"] })).status, 200);
+  let saved = await list();
+  assert.deepEqual(saved.extensionToolGrants, [all, empty]);
+  assert.deepEqual(saved.extensionTools, [], "old tools:none intent survives changing builtins");
+  assert.deepEqual(saved.disallowedExtensionTools, ["ext:plugin/denied"]);
+  const stale = { extensionTools: ["ext:plugin/deleted_rule"] };
+  assert.equal((await put({ cloneFrom: { scope: "project", name: saved.name } }, { ...stale, name: "grant-copy" })).status, 200);
+  assert.deepEqual((await list("grant-copy")).extensionToolGrants, [all, empty]);
+  const copyFile = await readFile(join(cwd, ".pi", "agents", "grant-copy.md"), "utf8");
+  assert.doesNotMatch(copyFile, /deleted_rule/);
+  assert.equal((await put({}, stale)).status, 200);
+  assert.doesNotMatch(await readFile(path, "utf8"), /deleted_rule/);
+  assert.equal((await put({ extensionGrantEdits: [{ ...all, tools: ["old_tool"] }] })).status, 200);
+  saved = await list();
+  assert.deepEqual(saved.extensionToolGrants, [{ ...all, tools: ["old_tool"] }, empty]);
+  // A stale draft's automatic All is not an explicit edit and cannot undo a current restriction.
+  assert.equal((await put({ extensionGrantDefaults: [all, { ...empty, tools: "all" }] })).status, 200);
+  assert.deepEqual((await list()).extensionToolGrants, saved.extensionToolGrants);
+  const other = { ...all, owner: JSON.stringify(["file", join(cwd, "unassigned.ts")]) };
+  assert.equal((await put({ extensionGrantDefaults: [other], cloneFrom: { scope: "project", name: saved.name } }, { name: "stale-copy" })).status, 200);
+  assert.deepEqual((await list("stale-copy")).extensionToolGrants, saved.extensionToolGrants);
+  const before = await readFile(path, "utf8");
+  assert.match(before, /foreign: keep/);
+  for (const extensionGrantEdits of [[all, all], [{ ...all, tools: ["*"] }], [{ owner: " ", tools: [] }], null]) {
+    assert.equal((await put({ extensionGrantEdits })).status, 400);
+    assert.equal(await readFile(path, "utf8"), before);
+  }
+});
+
 test("profile PUT rejects malformed skill selections instead of widening them", async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "skill-route-invalid-"));
   allowFileRoot(cwd);

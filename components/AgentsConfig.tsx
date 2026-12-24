@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useId, useMemo, useState, type CSSProperties, type MouseEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import type { ProjectTrustStatus, SubagentProfilesResponse, SubagentSettingsResponse } from "@/lib/api-types";
@@ -8,7 +8,7 @@ import { sendAgentCommand } from "@/lib/agent-client";
 import { displayPathWithin, shortenPath } from "@/lib/display-path";
 import type { ModelsData } from "@/lib/models-cache";
 import { THINKING_LEVELS } from "@/lib/thinking-levels";
-import { profileKey, profileModelBase, withSortedTools, type EditableProfile } from "./agents-config-helpers";
+import { extensionGrantChanges, profileKey, profileModelBase, withSortedTools, type EditableProfile } from "./agents-config-helpers";
 import { isSubagentProfileOverridden } from "@/lib/subagent-profile-precedence";
 import type { SubagentProfile, SubagentScope, SubagentWritableScope } from "@/lib/subagents";
 import {
@@ -105,6 +105,7 @@ export function editableProfile(profile: SubagentProfile): EditableProfile {
     extensions: profile.extensions === undefined ? profile.loadExtensions : Array.isArray(profile.extensions) ? [...profile.extensions] : profile.extensions,
     extensionTools: profile.extensionTools ? [...profile.extensionTools] : undefined,
     disallowedExtensionTools: profile.disallowedExtensionTools ? [...profile.disallowedExtensionTools] : undefined,
+    extensionToolGrants: profile.extensionToolGrants ? structuredClone(profile.extensionToolGrants) : undefined,
     color: profile.color,
     isolation: profile.isolation,
     persistSession: profile.persistSession,
@@ -185,6 +186,9 @@ export function AgentsConfig({
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(() => getLastSettingsSelection("agents", cwd));
   const [draft, setDraft] = useState<EditableProfile>(EMPTY_PROFILE);
+  // Only user actions on the permission controls can write a grant. Refreshing
+  // the saved profile (e.g. on enabled PATCH) never turns a stale draft into an edit.
+  const grantIntent = useRef(new Map<string, "default" | "explicit">());
   /** The create form's first draft: an untouched New profile closes without a prompt. */
   const [createBaseline, setCreateBaseline] = useState({ profile: EMPTY_PROFILE, scope: "global" as SubagentWritableScope });
   const [mode, setMode] = useState<EditorMode>("view");
@@ -242,6 +246,7 @@ export function AgentsConfig({
         ?? null;
       setSelectedKey(chosen ? profileKey(chosen) : null);
       if (chosen) {
+        grantIntent.current.clear();
         setDraft(editableProfile(chosen));
         setMode(isWritableScope(chosen.scope) ? "edit" : "view");
         if (isWritableScope(chosen.scope)) setTargetScope(chosen.scope);
@@ -324,6 +329,7 @@ export function AgentsConfig({
     }
     setCloneFrom(null);
     setSelectedKey(profileKey(profile));
+    grantIntent.current.clear();
     setDraft(editableProfile(profile));
     setMode(isWritableScope(profile.scope) ? "edit" : "view");
     if (isWritableScope(profile.scope)) setTargetScope(profile.scope);
@@ -341,6 +347,7 @@ export function AgentsConfig({
     while (profiles.some((profile) => profile.name === name)) name = `custom-agent-${suffix++}`;
     const created = { ...EMPTY_PROFILE, name, displayName: name };
     setSelectedKey(null);
+    grantIntent.current.clear();
     setDraft(created);
     setCreateBaseline({ profile: created, scope: "global" });
     setMode("create");
@@ -359,6 +366,7 @@ export function AgentsConfig({
     };
     setCloneFrom({ name: selected.name, scope: selected.scope });
     setSelectedKey(null);
+    grantIntent.current.clear();
     setDraft(duplicated);
     setCreateBaseline({ profile: duplicated, scope: duplicateScope });
     setMode("create");
@@ -370,11 +378,15 @@ export function AgentsConfig({
     setSaving(true);
     setError(null);
     setSavedOk(false);
+    const grantChanges = extensionGrantChanges(draft.extensionToolGrants, savedDraft?.extensionToolGrants, grantIntent.current);
     try {
       const response = await fetch("/api/subagents/profiles", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd, scope: targetScope, profile: draft, ...(creating && cloneFrom ? { cloneFrom } : {}) }),
+        body: JSON.stringify({ cwd, scope: targetScope, profile: draft,
+          ...grantChanges,
+          ...(creating && cloneFrom ? { cloneFrom } : {}),
+        }),
       });
       const data = await readJsonOrThrow<{ profile?: SubagentProfile }>(response);
       if (!data.profile) throw new Error(`HTTP ${response.status}`);
@@ -456,7 +468,15 @@ export function AgentsConfig({
       if (!data.profile) throw new Error(`HTTP ${response.status}`);
       const saved = data.profile;
       setProfiles((current) => current.map((profile) => profileKey(profile) === profileKey(saved) ? saved : profile));
-      setDraft((current) => ({ ...current, enabled: saved.enabled }));
+      const intent = new Map(grantIntent.current);
+      setDraft((current) => {
+        const grants = new Map(saved.extensionToolGrants?.map((grant) => [grant.owner, grant]));
+        for (const grant of current.extensionToolGrants ?? []) if (intent.has(grant.owner)) grants.set(grant.owner, grant);
+        return { ...current, enabled: saved.enabled, extensionTools: saved.extensionTools,
+          disallowedExtensionTools: saved.disallowedExtensionTools,
+          extensionToolGrants: grants.size ? [...grants.values()] : undefined,
+        };
+      });
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
@@ -660,6 +680,17 @@ export function AgentsConfig({
 
                   <Field label={t("agents.resources")}>
                     <AgentResourceControls
+                      extensionAccess={{
+                        grants: draft.extensionToolGrants ?? [],
+                        allow: draft.extensionTools,
+                        deny: draft.disallowedExtensionTools,
+                        onGrant: (grant, defaultOnly) => {
+                          grantIntent.current.set(grant.owner, defaultOnly ? "default" : "explicit");
+                          setDraft((current) => ({ ...current, extensionToolGrants: [
+                            ...current.extensionToolGrants?.filter((entry) => entry.owner !== grant.owner) ?? [], grant,
+                          ] }));
+                        },
+                      }}
                       cwd={cwd} trustKey={trustKey}
                       profileKey={selectedKey ?? "create"}
                       skills={draft.skills ?? draft.loadSkills}

@@ -2164,6 +2164,76 @@
   flex-shrink: 0;
 }
 
+.agents-extension-grants {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.agents-extension-grant {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0 9px;
+  overflow-wrap: anywhere;
+}
+
+.agents-extension-grant > summary {
+  cursor: pointer;
+  padding-block: 7px;
+}
+
+.agents-extension-grant > summary > span + span {
+  margin-inline-start: 8px;
+  color: var(--text-dim);
+}
+
+.agents-extension-grant fieldset {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 0 8px;
+  border: 0;
+  margin: 0;
+}
+
+.agents-extension-grant small {
+  display: block;
+  color: var(--text-dim);
+}
+
+.agents-extension-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding-block: 4px;
+}
+
+.agents-extension-choice input {
+  flex-shrink: 0;
+  margin-block-start: 3px;
+}
+
+.agents-extension-tool-list {
+  max-height: 16rem;
+  overflow: auto;
+}
+
+.agents-extension-tool-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.agents-extension-tool-add input {
+  flex: 1 1 10rem;
+  min-width: 0;
+  padding: 4px 7px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--text);
+}
+
 .agents-resources {
   display: flex;
   flex-direction: column;

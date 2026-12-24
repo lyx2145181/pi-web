@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { existsSync } from "node:fs";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { getAllowedFileRoots, isExistingFilePathAllowed } from "@/lib/file-access";
-import { readSubagentResourceCatalog } from "@/lib/subagent-resource-catalog";
+import { readSubagentResourceCatalog, withExtensionToolHints } from "@/lib/subagent-resource-catalog";
 
 export const dynamic = "force-dynamic";
 
@@ -12,7 +12,7 @@ export async function GET(req: Request) {
     const cwd = new URL(req.url).searchParams.get("cwd");
     if (!cwd || !existsSync(cwd)) throw new Error("Valid cwd required");
     if (!isExistingFilePathAllowed(cwd, await getAllowedFileRoots())) return NextResponse.json({ error: "Access denied" }, { status: 403 });
-    return NextResponse.json(await readSubagentResourceCatalog(cwd, getAgentDir()));
+    return NextResponse.json(withExtensionToolHints(await readSubagentResourceCatalog(cwd, getAgentDir())));
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 400 });
   }

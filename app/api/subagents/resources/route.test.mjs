@@ -66,6 +66,24 @@ test("resource GET never executes an untrusted project's npmCommand during globa
   const hostCalls = await readFile(hostLog, "utf8"); assert.match(hostCalls, /root/); assert.doesNotMatch(hostCalls, /install|view|update/);
 });
 
+test("package Custom binds the catalog file even when PUT omits the client hint", async () => {
+  const cwd = join(sandbox, "package-grants");
+  const pkg = join(cwd, ".pi", "pkg");
+  const entry = join(pkg, "extensions", "demo.ts");
+  await mkdir(join(pkg, "extensions"), { recursive: true }); allowFileRoot(cwd);
+  await writeFile(join(cwd, ".pi", "settings.json"), JSON.stringify({ packages: ["./pkg"] }));
+  await writeFile(entry, "throw Error('must not execute'); export default () => {};");
+  const response = await GET(request(cwd));
+  const found = (await response.json()).extensions.find((item) => item.path === entry);
+  assert.equal(found.metadata.origin, "package");
+  const profile = { name: "pkg-role", displayName: "Package", description: "Fixture", systemPrompt: "Fixture", tools: ["read"], loadExtensions: true, extensions: [entry], enabled: true };
+  for (const fileKey of [undefined, JSON.stringify(["file", join(pkg, "wrong.ts")])]) {
+    const result = await profiles.PUT(profileRequest("PUT", { cwd, scope: "project", profile, extensionGrantEdits: [{ owner: found.toolGrantOwner, tools: [], fileKey }] }));
+    assert.equal(result.status, 200);
+    assert.equal((await result.json()).profile.extensionToolGrants[0].fileKey, found.toolGrantFileKey);
+  }
+});
+
 test("builtin clone rejects an occupied target with 409 without changing any bytes", async () => {
   const cwd = join(sandbox, "builtin-clone"); await mkdir(cwd); allowFileRoot(cwd);
   const listing = await profiles.GET(new Request(`http://localhost/api/subagents/profiles?cwd=${encodeURIComponent(cwd)}`));
