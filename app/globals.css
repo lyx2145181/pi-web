@@ -1181,8 +1181,9 @@ html[data-keyboard-open] .terminal-extra-keys {
   inset-inline: 0;
   bottom: 100%;
   z-index: 25;
-  max-height: min(70vh, var(--widget-room, 70vh));
-  max-height: min(70dvh, var(--widget-room, 70dvh));
+  /* Keep the reading area stable even for short or incrementally updated widgets. */
+  height: min(70vh, var(--widget-room, 70vh));
+  height: min(70dvh, var(--widget-room, 70dvh));
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;

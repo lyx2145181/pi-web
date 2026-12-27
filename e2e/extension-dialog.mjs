@@ -265,9 +265,13 @@ export async function checkExtensionDialogs(page, artifacts, width) {
       return rect.top >= 0 && rect.height > innerHeight / 2 && el.scrollTop > 0
         && el.innerText.endsWith("Step 119") && el.contains(document.elementFromPoint(rect.left + 20, rect.bottom - 20));
     }));
+    const readingArea = await panel.boundingBox();
     await page.screenshot({ path: join(artifacts, `widget-${width}.png`) });
     await short.click();
     assert.equal(await panel.innerText(), "first\nsecond");
+    assert.deepEqual(await panel.boundingBox(), readingArea, "Short widgets keep the full reading area");
+    assert.equal(await panel.evaluate(el => el.scrollTop), 0);
+    await page.screenshot({ path: join(artifacts, `widget-short-${width}.png`) });
     assert.equal(await panel.getAttribute("aria-labelledby"), await short.getAttribute("id"));
     await page.keyboard.press("Escape");
     await panel.waitFor({ state: "hidden" });
@@ -276,7 +280,7 @@ export async function checkExtensionDialogs(page, artifacts, width) {
     await plan.click();
     await panel.waitFor({ state: "hidden" });
     await short.click();
-    await composer.click();
+    await page.mouse.click(readingArea.x + 15, readingArea.y - 12);
     await panel.waitFor({ state: "hidden" });
     assert.deepEqual(await composer.boundingBox(), beforeOpen);
     await plan.click();
