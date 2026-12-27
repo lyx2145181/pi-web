@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
 import { createJiti } from "jiti";
 
@@ -55,16 +58,32 @@ process.env.PI_CODING_AGENT_DIR = agentDir;
 const jiti = createJiti(import.meta.url, {
   alias: { "@": process.cwd() }, interopDefault: true, moduleCache: false,
 });
+// Intercept the old CLI export path, including its promisified call.
+const started = [];
+const originalExecFile = childProcess.execFile;
+const execFileAsync = promisify(originalExecFile);
+childProcess.execFile = Object.assign(function (...args) {
+  started.push(args[0]);
+  return originalExecFile.apply(this, args);
+}, {
+  [promisify.custom]: (...args) => {
+    started.push(args[0]);
+    return execFileAsync(...args);
+  },
+});
+syncBuiltinESMExports();
 const { GET } = await jiti.import("./[id]/export/route.ts");
 const { cacheSessionPath, invalidateSessionPathCache } = await jiti.import("../../../lib/session-reader.ts");
 
 test.after(async () => {
+  childProcess.execFile = originalExecFile;
+  syncBuiltinESMExports();
   if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
   await rm(agentDir, { recursive: true, force: true });
 });
 
-async function fixture(t, deep = false) {
+async function fixture(t, { deep = false, text = "完整历史测试" } = {}) {
   const id = randomUUID();
   const timestamp = "2026-01-01T00:00:00.000Z";
   const entries = [{ type: "session", version: 3, id, timestamp, cwd: agentDir }];
@@ -76,7 +95,7 @@ async function fixture(t, deep = false) {
       parentId = entryId;
     }
   }
-  entries.push({ type: "message", id: "user1", parentId, timestamp, message: { role: "user", content: "完整历史测试", timestamp: 1 } });
+  entries.push({ type: "message", id: "user1", parentId, timestamp, message: { role: "user", content: text, timestamp: 1 } });
   entries.push({ type: "message", id: "assistant1", parentId: "user1", timestamp, message: {
     role: "assistant", content: [{ type: "text", text: "Export fixture reply" }],
     api: "openai-responses", provider: "fixture", model: "fixture", stopReason: "stop", timestamp: 2,
@@ -110,12 +129,27 @@ for (const inline of [false, true]) {
 }
 
 test("real export route accepts a deep history with the installed SDK", async (t) => {
-  const { id, path, before } = await fixture(t, true);
+  const { id, path, before } = await fixture(t, { deep: true });
   const response = await GET(new Request(`http://localhost/api/sessions/${id}/export?inline=1`), { params: Promise.resolve({ id }) });
   const html = await response.text();
   assert.equal(response.status, 200, html.slice(0, 300));
   assert.match(html, /<!DOCTYPE html>/i);
   assert.equal(await readFile(path, "utf8"), before);
+});
+
+test("small and 5 MiB sessions export without starting a CLI process", async (t) => {
+  for (const text of ["hello export", "x".repeat(5 * 1024 * 1024)]) {
+    const { id } = await fixture(t, { text });
+    const response = await GET(new Request(`http://localhost/api/sessions/${id}/export`), { params: Promise.resolve({ id }) });
+    const html = await response.text();
+    assert.equal(response.status, 200, html.slice(0, 500));
+    const encoded = html.match(/<script id="session-data"[^>]*>([^<]*)<\/script>/)?.[1];
+    assert.ok(encoded, "expected embedded session data");
+    const data = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+    assert.equal(data.header.id, id);
+    assert.ok(data.entries[0].message.content === text, "exported user message must match the fixture");
+  }
+  assert.deepEqual(started, []);
 });
 
 test("missing history remains a 404 JSON refusal", async () => {

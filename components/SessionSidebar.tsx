@@ -103,6 +103,7 @@ import { focusIfLost, type FocusDocument } from "@/lib/stacked-dialog";
 import { RUNNING_SESSIONS_POLL_MS, sameIdsOr, useInitialCatalogSelection, useSessionCatalog } from "@/hooks/useSessionCatalog";
 import { useWorktreeListing } from "@/hooks/useWorktreeListing";
 import { useCustomProjectPath } from "@/hooks/useCustomProjectPath";
+import { NEW_SESSION_SHORTCUT } from "@/hooks/useKeyboardShortcuts";
 import { useDropReadMarks } from "@/hooks/useDropReadMarks";
 import {
   applyUnreadMarksStorageEvent,
@@ -144,6 +145,7 @@ import {
   FolderPlusIcon,
   FileIcon,
   MessageIcon,
+  CopyIcon,
   MoreIcon,
   ForkIcon,
   OpenInNewTabIcon,
@@ -158,6 +160,7 @@ import {
   TrashIcon,
   UploadIcon,
 } from "./SidebarIcons";
+import { copyText } from "@/lib/clipboard";
 import { errorMessage } from "@/lib/errors";
 
 interface FileManagerAvailability {
@@ -338,8 +341,8 @@ type SessionRow = Extract<SidebarRow, { kind: "session" }>;
  */
 type SidebarMenuState =
   | { kind: "row"; row: SessionRow; anchor: SidebarMenuAnchor; opener: HTMLElement | null }
-  | { kind: "group"; project: SidebarProject; openedAt: number; anchor: SidebarMenuAnchor; opener: HTMLElement; askDelete?: boolean }
-  | { kind: "archive-group"; project: SidebarProject; anchor: SidebarMenuAnchor; opener: HTMLElement; askDelete?: boolean }
+  | { kind: "group"; project: SidebarProject; openedAt: number; anchor: SidebarMenuAnchor; opener: HTMLElement | null; askDelete?: boolean }
+  | { kind: "archive-group"; project: SidebarProject; anchor: SidebarMenuAnchor; opener: HTMLElement | null; askDelete?: boolean }
   | { kind: "archive"; anchor: SidebarMenuAnchor; opener: HTMLElement; openedAt: number; askDelete?: ArchiveDeleteScope }
   /** The files' Upload key: files, or a folder with its subfolders. */
   | { kind: "upload"; anchor: SidebarMenuAnchor; opener: HTMLElement };
@@ -370,6 +373,7 @@ const SIDEBAR_HEADER_HEIGHT = 36;
 const MENU_ICONS: Record<SidebarMenuIcon, ReactNode> = {
   "open-new-tab": <OpenInNewTabIcon />,
   message: <MessageIcon />,
+  copy: <CopyIcon />,
   pin: <PinIcon />,
   "pin-off": <PinOffIcon />,
   pencil: <PencilIcon />,
@@ -563,7 +567,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
   const [sessionSearchQuery, setSessionSearchQuery] = useState("");
   const [changesCount, setChangesCount] = useState(0);
   const [changesCollapsed, setChangesCollapsed] = useState(true);
-  const [showIgnoredFiles, setShowIgnoredFiles] = useState(false);
+  const [showIgnoredFiles, setShowIgnoredFiles] = useState(() => loadShowIgnoredFiles());
   const [explorerRefreshDone, setExplorerRefreshDone] = useState(false);
   const [fileManager, setFileManager] = useState<FileManagerAvailability | null>(null);
   // This browser's unread markers, each dated on the server's clock (lib/unread-markers.ts).
@@ -586,14 +590,15 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
   // shown alone. Both layouts render the same elements in the same order,
   // only attributes and a few rows of their own differ, so a switch (the
   // setting, the phone breakpoint) never remounts the explorer, the tree or
-  // the picker. The tab, the folded section, the group choices and the
-  // pinned section start as the server renders them and are restored from
-  // browser storage after hydration; the layout's choice is read the same
-  // way (useFilesPlacement's server snapshot).
+  // the picker. The tab, the folds and the list's mode are read from browser
+  // storage by the first render, which is the browser's own (the server sends
+  // the page empty, app/page.tsx): put back by a mount effect they would come
+  // late, after the list on a slow load, since React runs what a mount effect
+  // sets there at its idle priority.
   const filesPlacement = useFilesPlacement();
   const stacked = !isMobile && filesPlacement === "below";
-  const [sidebarTab, setSidebarTab] = useState<SidebarTab>("sessions");
-  const [filesCollapsed, setFilesCollapsed] = useState(false);
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>(() => loadSidebarTab());
+  const [filesCollapsed, setFilesCollapsed] = useState(() => loadFilesCollapsed());
   const sessionsTabRef = useRef<HTMLButtonElement>(null);
   const filesTabRef = useRef<HTMLButtonElement>(null);
   const sessionsPanelRef = useRef<HTMLDivElement>(null);
@@ -603,19 +608,16 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
   // open for the page after they stopped being current (keepOutgoingGroupOpen;
   // never saved), how many families "show more" has revealed per group
   // (SHOW_MORE_STEP a click), the pinned section, the archive view.
-  const [groupExpansion, setGroupExpansion] = useState<Readonly<Record<string, boolean>>>({});
+  const [groupExpansion, setGroupExpansion] = useState<Readonly<Record<string, boolean>>>(() => loadGroupExpansion());
   const [keptOpenGroups, setKeptOpenGroups] = useState<ReadonlySet<string>>(() => new Set());
   const [moreShown, setMoreShown] = useState<Readonly<Record<string, number>>>({});
-  const [pinnedCollapsed, setPinnedCollapsed] = useState(false);
+  const [pinnedCollapsed, setPinnedCollapsed] = useState(() => loadPinnedCollapsed());
   // The list by project (groups) or by date across projects, and the date
   // sections folded there; both per browser.
-  const [listMode, setListMode] = useState<SidebarListMode>("projects");
-  const [recentCollapsed, setRecentCollapsed] = useState<readonly RecentSection[]>([]);
-  // True once the mount effect below has put the browser's folds back: set
-  // in the same batch, so a render that has it has them too.
-  const [sidebarPrefsRestored, setSidebarPrefsRestored] = useState(false);
+  const [listMode, setListMode] = useState<SidebarListMode>(() => loadListMode());
+  const [recentCollapsed, setRecentCollapsed] = useState<readonly RecentSection[]>(() => loadRecentCollapsed());
   // The archive view's folded projects, per browser (lib/sidebar-prefs.ts).
-  const [archiveCollapsed, setArchiveCollapsed] = useState<readonly string[]>([]);
+  const [archiveCollapsed, setArchiveCollapsed] = useState<readonly string[]>(() => loadArchiveCollapsed());
   const [archiveView, setArchiveViewState] = useState(false);
   // The fold and the archive view move (hooks/useSidebarMotion.ts): only
   // when the user folds or goes in or out, never on a restore, a drag, keys,
@@ -710,8 +712,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     focusAfterCommitRef.current = null;
     if (target) focusIfLost(document, target());
   }, [focusRequest]);
-  // The picker gives focus back to its opener; a group's "+", hidden once the
-  // pointer has left its row, gives it to the row's toggle, as the group's menu does.
+  // The picker gives focus back to its opener, as a menu does.
   const focusOpenerAfterCommit = useCallback((target: () => HTMLElement | null) => {
     focusAfterCommit(() => menuFocusReturnTarget(target()));
   }, [focusAfterCommit]);
@@ -890,27 +891,9 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     return () => observer.disconnect();
   }, [reclampFilesHeight, stacked]);
 
-  // Browser storage is unavailable during server rendering. Restore the
-  // sidebar preferences after hydration: read in a state initializer, a saved
-  // Files tab would make the first client render differ from the server's
-  // HTML (a hydration error, and the server markup thrown away). The group
-  // choices load before the retired keys go: the old ones move to v2 then.
-  useEffect(() => {
-    const tab = loadSidebarTab();
-    if (tab !== "sessions") setSidebarTab(tab);
-    const groups = loadGroupExpansion();
-    if (Object.keys(groups).length > 0) setGroupExpansion(groups);
-    if (loadPinnedCollapsed()) setPinnedCollapsed(true);
-    if (loadListMode() === "recent") setListMode("recent");
-    const recentFolds = loadRecentCollapsed();
-    if (recentFolds.length > 0) setRecentCollapsed(recentFolds);
-    const archiveFolds = loadArchiveCollapsed();
-    if (archiveFolds.length > 0) setArchiveCollapsed(archiveFolds);
-    if (loadFilesCollapsed()) setFilesCollapsed(true);
-    if (loadShowIgnoredFiles()) setShowIgnoredFiles(true);
-    setSidebarPrefsRestored(true);
-    forgetRetiredSidebarKeys();
-  }, []);
+  // After the first render has read the group choices: the retired key's go
+  // to v2 there.
+  useEffect(() => forgetRetiredSidebarKeys(), []);
 
   // Only the server can raise a file-manager window, and only when the browser
   // runs on that same machine. Ask it once so the button can pick the right
@@ -1892,7 +1875,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     }
     const sessionId = openRevealRef.current;
     // What the tree waits for before it shows rows (treeLoading below), the folds, the tree on the page.
-    if (!sessionId || loading || !uiStateLoaded || !sidebarPrefsRestored || !mainTreeShown) return;
+    if (!sessionId || loading || !uiStateLoaded || !mainTreeShown) return;
     openRevealRef.current = null;
     const focus = openRevealFocusRef.current;
     openRevealFocusRef.current = null;
@@ -1931,7 +1914,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
       block: "nearest",
       ...(focus?.sessionId === sessionId ? { takeFocusFrom: focus.takeFocusFrom } : {}),
     });
-  }, [selectedSessionId, allSessions, uiState, runningSessionIds, shownGroupExpansion, groupExpansion, pinnedCollapsed, listMode, recentList, recentCollapsed, loading, uiStateLoaded, sidebarPrefsRestored, mainTreeShown, saveGroupChoices]);
+  }, [selectedSessionId, allSessions, uiState, runningSessionIds, shownGroupExpansion, groupExpansion, pinnedCollapsed, listMode, recentList, recentCollapsed, loading, uiStateLoaded, mainTreeShown, saveGroupChoices]);
 
   // Fork (the row menu's F): the server copies the family's current branch
   // into a new session beside it (POST /api/sessions/[id]/fork) and leaves
@@ -2032,6 +2015,12 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     switch (id) {
       case "open-new-tab": openFamilyInNewTab(family); break;
       case "insert-into-chat": onInsertSessionReference?.(family.root); break;
+      case "copy-id":
+        void copyText(family.root.id).then(
+          () => showToast(t("session.copied")),
+          (error) => showToast(errorMessage(error)),
+        );
+        break;
       case "pin": setFamilyPinned(family, true); break;
       case "unpin": setFamilyPinned(family, false); break;
       case "rename": startRename(family); break;
@@ -2047,6 +2036,22 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
   const openRowMenu = useCallback((row: SessionRow, anchor: SidebarMenuAnchor, opener: HTMLElement | null) => {
     if (row.status.transient) return;
     setMenu({ kind: "row", row, anchor, opener });
+  }, []);
+
+  // Where a right-click's menu opens, and its opener.
+  const contextMenuPlace = useCallback((event: ReactMouseEvent): { anchor: SidebarMenuAnchor; opener: HTMLElement | null } => {
+    const rowElement = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+    // The keyboard's context-menu key reports no pointer position.
+    const anchor: SidebarMenuAnchor = event.clientX === 0 && event.clientY === 0 && rowElement
+      ? buttonAnchor(rowElement, "start")
+      : { kind: "point", x: event.clientX, y: event.clientY };
+    // Focus goes back into the row it came from (the keyboard case). An
+    // element elsewhere (the composer) is not made the menu's opener, whose
+    // next click the menu would take as "close"; it gets focus back after.
+    const active = document.activeElement;
+    const inRow = active instanceof HTMLElement && rowElement !== null && rowElement.contains(active);
+    contextMenuFocusRef.current = !inRow && active instanceof HTMLElement && active !== document.body ? active : null;
+    return { anchor, opener: inRow ? active : null };
   }, []);
 
   // Right-click: an extension listening for the downstream event (a pi-web
@@ -2071,19 +2076,9 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     }
     if (session.transient) return;
     event.preventDefault();
-    const rowElement = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
-    // The keyboard's context-menu key reports no pointer position.
-    const anchor: SidebarMenuAnchor = event.clientX === 0 && event.clientY === 0 && rowElement
-      ? buttonAnchor(rowElement, "start")
-      : { kind: "point", x: event.clientX, y: event.clientY };
-    // Focus goes back into the row it came from (the keyboard case). An
-    // element elsewhere (the composer) is not made the menu's opener, whose
-    // next click the menu would take as "close"; it gets focus back after.
-    const active = document.activeElement;
-    const inRow = active instanceof HTMLElement && rowElement !== null && rowElement.contains(active);
-    contextMenuFocusRef.current = !inRow && active instanceof HTMLElement && active !== document.body ? active : null;
-    openRowMenu(row, anchor, inRow ? active : null);
-  }, [confirmDeleteRootId, loadSessions, openRowMenu, renamingRootId]);
+    const { anchor, opener } = contextMenuPlace(event);
+    openRowMenu(row, anchor, opener);
+  }, [confirmDeleteRootId, contextMenuPlace, loadSessions, openRowMenu, renamingRootId]);
 
   const treeSelectionInput = useMemo(() => ({
     sessions: allSessions,
@@ -2097,9 +2092,17 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
   // A first-paint summary may still have file mtimes instead of message times.
   // Wait for saved flags too, so a bulk archive cannot replace an unseen archive.
   const canBulkArchive = sessionDetailsLoaded && uiStateSynced && !error;
-  const handleGroupMenu = useCallback((project: SidebarProject, opener: HTMLElement) => {
-    setMenu({ kind: "group", project, openedAt: Date.now(), anchor: buttonAnchor(opener, "end"), opener });
+  const openGroupMenu = useCallback((project: SidebarProject, anchor: SidebarMenuAnchor, opener: HTMLElement | null) => {
+    setMenu({ kind: "group", project, openedAt: Date.now(), anchor, opener });
   }, []);
+  const handleGroupMenu = useCallback((project: SidebarProject, opener: HTMLElement) => {
+    openGroupMenu(project, buttonAnchor(opener, "end"), opener);
+  }, [openGroupMenu]);
+  const handleGroupContextMenu = useCallback((project: SidebarProject, event: ReactMouseEvent) => {
+    event.preventDefault();
+    const { anchor, opener } = contextMenuPlace(event);
+    openGroupMenu(project, anchor, opener);
+  }, [contextMenuPlace, openGroupMenu]);
 
   // A project's "Delete all sessions…" (and the archive's deletes): the menu
   // turns into its question, focus on Cancel (the sheet's on a phone), so
@@ -2165,6 +2168,10 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
   const handleArchiveGroupMenu = useCallback((project: SidebarProject, opener: HTMLElement) => {
     setMenu({ kind: "archive-group", project, anchor: buttonAnchor(opener, "end"), opener });
   }, []);
+  const handleArchiveGroupContextMenu = useCallback((project: SidebarProject, event: ReactMouseEvent) => {
+    event.preventDefault();
+    setMenu({ kind: "archive-group", project, ...contextMenuPlace(event) });
+  }, [contextMenuPlace]);
 
   const openArchiveMenu = useCallback((opener: HTMLElement) => {
     const openedAt = Date.now();
@@ -2436,7 +2443,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     }, t);
     if (menu.askDelete) {
       menuBody = deleteQuestionBody(
-        projectDeleteQuestion(project, deletable, t),
+        projectDeleteQuestion(project, deletable, all.length, t),
         () => deleteAllProjectSessions(project),
         () => askProjectDelete(project.key, false),
       );
@@ -2545,6 +2552,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     },
     onGroupNew: handleGroupNew,
     onGroupMenu: handleGroupMenu,
+    onGroupContextMenu: handleGroupContextMenu,
     onPinEmptyGroup: (project: SidebarProject) => {
       void applyUiState({ action: "pin-project", projectKey: project.key, root: project.root, pinned: true });
       // The button goes with the pin: its group's header takes the focus.
@@ -2552,6 +2560,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     },
     onToggleArchiveGroup: handleToggleArchiveGroup,
     onArchiveGroupMenu: handleArchiveGroupMenu,
+    onArchiveGroupContextMenu: handleArchiveGroupContextMenu,
     onOpenOtherProject: handleOpenOtherProject,
     onOpenArchive: () => openArchiveView(),
     // The archive view has no group rows: only the main tree's can be dragged.
@@ -2764,8 +2773,11 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
           onClick={(event) => handleNewSession(event.currentTarget)}
           disabled={!newSessionCwd}
           title={newSessionCwd
-            ? t(newSessionCwdGone ? "sidebar.newSessionFolderGone" : "sidebar.newSessionTitle", { path: newSessionCwd })
+            ? newSessionCwdGone
+              ? t("sidebar.newSessionFolderGone", { path: newSessionCwd })
+              : `${t("sidebar.newSessionTitle", { path: newSessionCwd })} (${NEW_SESSION_SHORTCUT})`
             : t("sidebar.selectProject")}
+          aria-keyshortcuts="Control+Alt+N"
         >
           <PlusIcon size={12} />
           <span className="sidebar-new-label">{t("sidebar.new")}</span>

@@ -5,7 +5,12 @@ export const extensionSource = `export default function (pi) {
   pi.registerCommand("e2e-dialog", {
     handler: async (mode, ctx) => {
       let result;
-      if (mode === "timeout") {
+      if (mode === "widgets" || mode === "clear-widgets") {
+        const show = mode === "widgets";
+        ctx.ui.setWidget("Short", show ? ["first", "second"] : undefined);
+        ctx.ui.setWidget("Plan", show ? Array.from({ length: 120 }, (_, i) => "Step " + i) : undefined, { placement: "belowEditor" });
+        result = "done";
+      } else if (mode === "timeout") {
         await ctx.ui.select("E2E timeout", ["Wait"], { timeout: 4000 });
         result = await ctx.ui.input("E2E after timeout");
       } else if (mode === "select") {
@@ -238,6 +243,58 @@ export async function checkExtensionDialogs(page, artifacts, width) {
     await finish("editor-text", "false");
     assert.equal(await composer.inputValue(), "E2E one two", "An empty pasteToEditor leaves a selection in place");
     await composer.fill("");
+    const widgets = async (mode) => {
+      await composer.fill(`/e2e-dialog ${mode}`);
+      await page.getByRole("button", { name: "Send", exact: true }).click();
+      await finish(mode, "done");
+    };
+    await widgets("widgets");
+    const plan = page.locator("button.extension-widget-trigger").filter({ hasText: "Plan" });
+    const short = page.locator("button.extension-widget-trigger").filter({ hasText: "Short" });
+    const panel = page.locator(".extension-widget-panel");
+    await plan.waitFor();
+    assert.equal(await panel.count(), 0);
+    const beforeOpen = await composer.boundingBox();
+    await plan.click();
+    await panel.waitFor();
+    assert.deepEqual(await composer.boundingBox(), beforeOpen);
+    assert.equal(await panel.getAttribute("aria-labelledby"), await plan.getAttribute("id"));
+    assert.ok(await panel.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      el.scrollTop = el.scrollHeight;
+      return rect.top >= 0 && rect.height > innerHeight / 2 && el.scrollTop > 0
+        && el.innerText.endsWith("Step 119") && el.contains(document.elementFromPoint(rect.left + 20, rect.bottom - 20));
+    }));
+    await page.screenshot({ path: join(artifacts, `widget-${width}.png`) });
+    await short.click();
+    assert.equal(await panel.innerText(), "first\nsecond");
+    assert.equal(await panel.getAttribute("aria-labelledby"), await short.getAttribute("id"));
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "hidden" });
+    assert.ok(await short.evaluate(el => el === document.activeElement));
+    await plan.click();
+    await plan.click();
+    await panel.waitFor({ state: "hidden" });
+    await short.click();
+    await composer.click();
+    await panel.waitFor({ state: "hidden" });
+    assert.deepEqual(await composer.boundingBox(), beforeOpen);
+    await plan.click();
+    await composer.focus();
+    await panel.waitFor({ state: "hidden" });
+    if (width >= 1000) {
+      const debug = page.locator('[data-top-panel-button="debug"]:visible');
+      await debug.click();
+      await short.click();
+      await panel.waitFor();
+      await page.keyboard.press("Escape");
+      await panel.waitFor({ state: "hidden" });
+      assert.equal(await debug.getAttribute("aria-pressed"), "true");
+      await debug.click();
+    }
+    await widgets("clear-widgets");
+    await plan.waitFor({ state: "hidden" });
+    console.log(`PASS: ${width}px floating widgets, scrolling, switching and dismissal`);
     console.log(`PASS: ${width}px extension keyboard navigation, cancel, draft preservation, server expiry, and editor text`);
   } finally {
     page.off("request", onRequest);

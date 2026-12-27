@@ -1,11 +1,12 @@
 "use client";
 
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useBackToClose } from "@/hooks/useBackToClose";
 import { useI18n } from "@/hooks/useI18n";
+import { createTopPanelEscapeListener, isPressOutside } from "@/lib/top-panel-dismiss";
 import { AnsiText } from "@/components/AnsiText";
 import type { ExtensionWidgetItem } from "@/lib/types";
 
-export const DEFAULT_EXPANDED_WIDGET_LINES = 3;
 export const WIDGET_UPDATE_IDLE_MS = 1100;
 
 export function formatExtensionWidgetContent(lines: string[]): string {
@@ -32,13 +33,6 @@ export function getUpdatedExtensionWidgetKeys(
   }).filter((key): key is string => key !== null);
 }
 
-function getDefaultExpandedWidgetKey(widgets: ExtensionWidgetItem[]): string | null {
-  return widgets.find((widget) => {
-    const lineCount = widget.lines.length;
-    return lineCount > 1 && lineCount <= DEFAULT_EXPANDED_WIDGET_LINES;
-  })?.key ?? null;
-}
-
 export function getNextExpandedWidgetKey(
   currentKey: string | null,
   requestedKey: string,
@@ -55,9 +49,10 @@ export function ExtensionWidgets({ widgets, children }: { widgets: ExtensionWidg
   const idPrefix = useId();
   const previousContentsRef = useRef<Map<string, string[]> | null>(null);
   const updateClearTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
-  const [expandedWidgetKey, setExpandedWidgetKey] = useState<string | null>(
-    () => getDefaultExpandedWidgetKey(widgets),
-  );
+  // A floating widget covers the composer, so even short ones open only on request.
+  const [expandedWidgetKey, setExpandedWidgetKey] = useState<string | null>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const triggersRef = useRef<HTMLDivElement>(null);
   const [updatingWidgetKeys, setUpdatingWidgetKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -106,13 +101,57 @@ export function ExtensionWidgets({ widgets, children }: { widgets: ExtensionWidg
     updateClearTimersRef.current.clear();
   }, []);
 
-  if (widgets.length === 0) return null;
-
   const expandedWidget = widgets.find((widget) => (
     widget.key === expandedWidgetKey
     && widget.lines.length > 0
   ));
 
+  const openKey = expandedWidget?.key;
+  useBackToClose(openKey !== undefined, () => setExpandedWidgetKey(null));
+  useEffect(() => {
+    const panel = panelRef.current;
+    if (!panel) {
+      setExpandedWidgetKey(null);
+      return;
+    }
+    // A split chat or tall custom footer can leave less room than the viewport cap.
+    const chat = panel.closest(".chat-content");
+    const shelf = panel.parentElement;
+    const bounds = chat && shelf && typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(() => {
+          const room = shelf.getBoundingClientRect().top - chat.getBoundingClientRect().top;
+          panel.style.setProperty("--widget-room", `${Math.max(0, room)}px`);
+        })
+      : null;
+    if (chat && shelf && bounds) {
+      bounds.observe(chat);
+      bounds.observe(shelf);
+    }
+    panel.focus({ preventScroll: true });
+    const escape = createTopPanelEscapeListener(document, () => panel, (restoreFocus) => {
+      if (restoreFocus) triggersRef.current?.querySelector<HTMLButtonElement>('[aria-expanded="true"]')?.focus();
+      setExpandedWidgetKey(null);
+    });
+    const outside = (event: Event) => {
+      if (isPressOutside(event, panel) && isPressOutside(event, triggersRef.current)) {
+        setExpandedWidgetKey(null);
+      }
+    };
+    // Take Escape before a pinned Debug panel's document listener. Moving focus
+    // back to the composer must reveal it, even without a pointer press.
+    document.addEventListener("keydown", escape, true);
+    document.addEventListener("focusin", outside, true);
+    document.addEventListener("pointerdown", outside, true);
+    return () => {
+      bounds?.disconnect();
+      document.removeEventListener("keydown", escape, true);
+      document.removeEventListener("focusin", outside, true);
+      document.removeEventListener("pointerdown", outside, true);
+    };
+  }, [openKey]);
+
+  if (widgets.length === 0) return null;
+  const expandedIndex = expandedWidget ? widgets.indexOf(expandedWidget) : -1;
   const toggleWidget = (widget: ExtensionWidgetItem) => {
     setExpandedWidgetKey((current) => getNextExpandedWidgetKey(current, widget.key));
   };
@@ -120,29 +159,21 @@ export function ExtensionWidgets({ widgets, children }: { widgets: ExtensionWidg
   return (
     <>
       {expandedWidget && (
-        <div className="extension-widget-panels">
-          {(() => {
-            const widget = expandedWidget;
-            const index = widgets.indexOf(widget);
-            const triggerId = `${idPrefix}-trigger-${index}`;
-            const panelId = `${idPrefix}-panel-${index}`;
-            return (
-              <section
-                key={widget.key}
-                id={panelId}
-                className="extension-widget-panel"
-                aria-labelledby={triggerId}
-              >
-                <pre className="extension-widget-content">
-                  <AnsiText text={formatExtensionWidgetContent(widget.lines)} cells />
-                </pre>
-              </section>
-            );
-          })()}
-        </div>
+        <section
+          key={expandedWidget.key}
+          ref={panelRef}
+          id={`${idPrefix}-panel-${expandedIndex}`}
+          className="extension-widget-panel"
+          aria-labelledby={`${idPrefix}-trigger-${expandedIndex}`}
+          tabIndex={0}
+        >
+          <pre className="extension-widget-content">
+            <AnsiText text={formatExtensionWidgetContent(expandedWidget.lines)} cells />
+          </pre>
+        </section>
       )}
       <div className="extension-status-row">
-        <div className="extension-widget-triggers" aria-label={t("chat.extensionWidgets")}>
+        <div ref={triggersRef} className="extension-widget-triggers" aria-label={t("chat.extensionWidgets")}>
           {widgets.map((widget, index) => {
             const expandable = widget.lines.length > 0;
             const expanded = expandable && widget.key === expandedWidget?.key;
@@ -187,7 +218,7 @@ export function ExtensionWidgets({ widgets, children }: { widgets: ExtensionWidg
                 id={triggerId}
                 type="button"
                 className={`extension-widget-trigger${expanded ? " is-expanded" : ""}${updating ? " is-updating" : ""}`}
-                aria-controls={panelId}
+                aria-controls={expanded ? panelId : undefined}
                 aria-expanded={expanded}
                 aria-label={`${placementLabel}: ${widget.key}, ${lineCountLabel}`}
                 title={`${widget.key} - ${placementLabel} - ${expanded ? t("i18n.collapse") : t("i18n.expand")}`}

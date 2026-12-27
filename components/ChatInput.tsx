@@ -40,6 +40,7 @@ import {
 import { isOutsideCwdPathQuery, lastPathSeparator } from "@/lib/at-path";
 import { useDebouncedQuery } from "@/hooks/useDebouncedQuery";
 import { extractHashQuery, filterSessionEntries, HASH_RESULT_LIMIT, type HashQueryMatch } from "@/lib/session-fuzzy";
+import { readListedSessions } from "@/lib/listed-sessions";
 import { canAddSessionReference, referenceTitle, withSessionReferences, type SessionReferenceTarget } from "@/lib/session-reference-target";
 import { formatShortRelativeTime } from "@/lib/i18n/format";
 import { getMarkdownListContinuation, getMarkdownListIndentEdit } from "@/lib/markdown-list-continuation";
@@ -58,6 +59,7 @@ import { SelectorRow } from "./SelectorRow";
 import { ModelSelector, type ModelSelectorOption } from "./ModelSelector";
 import { showCompletionMenu, subscribeUpwardMenuMaxHeight } from "@/lib/composer-menus";
 import { composerKeyAction } from "@/lib/composer-keys";
+import { isInterruptKey } from "@/lib/interrupt-key";
 import { pasteIntoComposer } from "@/lib/composer-paste";
 import { builtinCommandFocusEffect, queueDraft, runLockedBuiltinCommand, sendDraft } from "@/lib/composer-send";
 import { useTokenMenu } from "@/hooks/useTokenMenu";
@@ -97,6 +99,8 @@ export { filterModelOptions } from "./ModelSelector";
 interface Props {
   onSend: (message: string, images?: AttachedImage[]) => void;
   onAbort: () => void;
+  /** PageUp and PageDown scroll the transcript above; absent where none shows. */
+  onScrollTranscript?: (direction: "up" | "down") => void;
   onSteer?: (message: string, images?: AttachedImage[]) => void;
   /** Sends the draft to a new side chat instead of the running agent. */
   onSideChat?: (message: string) => void;
@@ -458,7 +462,7 @@ function paletteCardStyle(active: boolean): React.CSSProperties {
 // Memoized: its props hold still while a reply streams or a tool runs, and the
 // chat around it re-renders through both.
 export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatInput({
-  onSend, onAbort, onSteer, onSideChat, onFollowUp, isStreaming, model, isAutoModelSelection, modelNames, modelList, modelError, missingCwd, onForkMissingCwd, modelScopeWarnings, allModelList, onLoadAllModels, onModelChange, modelSwitching,
+  onSend, onAbort, onScrollTranscript, onSteer, onSideChat, onFollowUp, isStreaming, model, isAutoModelSelection, modelNames, modelList, modelError, missingCwd, onForkMissingCwd, modelScopeWarnings, allModelList, onLoadAllModels, onModelChange, modelSwitching,
   defaultModel, onSetDefaultModel,
   onCompact, onAbortCompaction, isCompacting, compactError, onDismissCompactError, compactResult, toolPreset, onToolPresetChange,
   thinkingLevel, isAutoThinkingSelection = false, onThinkingLevelChange, availableThinkingLevels, thinkingLevelMap,
@@ -1252,16 +1256,13 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
   // Load from the token, not the visible rows: a pasted #query needs the
   // catalogue before it can have a match. Esc still dismisses that token.
+  // Each opening takes the sidebar's list as it is then.
   useEffect(() => {
-    if (!hashTokenOpen || hashSessions !== null || hashFetchingRef.current) return;
+    if (!hashTokenOpen || hashFetchingRef.current) return;
     hashFetchingRef.current = true;
     setHashLoading(true);
-    fetch("/api/sessions")
-      .then((res) => {
-        if (!res.ok) throw new Error(`sessions fetch failed: ${res.status}`);
-        return res.json() as Promise<{ sessions?: SessionInfo[] }>;
-      })
-      .then((data) => setHashSessions(data.sessions ?? []))
+    readListedSessions()
+      .then(setHashSessions)
       .catch(() => {
         // Leave the menu empty; the next open retries.
       })
@@ -1269,7 +1270,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         hashFetchingRef.current = false;
         setHashLoading(false);
       });
-  }, [hashTokenOpen, hashSessions]);
+  }, [hashTokenOpen]);
 
   const applyHashCompletion = useCallback((session: SessionInfo) => {
     if (!hashQuery) return;
@@ -1573,6 +1574,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         altKey: e.altKey,
         ctrlKey: e.ctrlKey,
         metaKey: e.metaKey,
+        isInterrupt: isInterruptKey(nativeEvent),
         isComposing: isComposingRef.current || nativeEvent.isComposing || nativeEvent.keyCode === 229,
       }, {
         now: Date.now(),
@@ -1585,6 +1587,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         canSteer: Boolean(onSteer),
         canFollowUp: Boolean(onFollowUp),
         canAbort: Boolean(onAbort),
+        canScrollTranscript: Boolean(onScrollTranscript),
+        draftScrolls: () => Boolean(textarea?.value && textarea.scrollHeight > textarea.clientHeight),
         argumentCompletionOwnsEscape: () => {
           const target = textarea && getArgumentCompletionTarget(textarea.value, textarea.selectionStart);
           const commandHasCompleter = target && onGetArgumentCompletions
@@ -1691,6 +1695,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         case "applyHash":
           void applyHashCompletion(hashMatches[action.index]);
           return;
+        case "scrollTranscript":
+          onScrollTranscript?.(action.direction);
+          return;
         case "abort":
           onAbort?.();
           return;
@@ -1702,7 +1709,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
           return;
       }
     },
-    [isMobile, enterSendMode, isStreaming, onSteer, onFollowUp, onAbort, extensionUiOpen, extensionUiWaiting, argumentCompletions, argumentCompletionIndex, applyArgumentCompletion, onGetArgumentCompletions, slashCommands, invalidateArgumentCompletion, slashMenuOpen, slashQuery, displayedSlashCommands, slashActiveIndex, applySlashCommand, sendQueued, handleSend, getNextSlashIndex, atMenuOpen, atQuery, atMatches, atActiveIndex, applyAtCompletion, hashMenuOpen, hashQuery, hashMatches, hashActiveIndex, applyHashCompletion, historyMenuOpen, inputHistory, historyActiveIndex, applyHistoryInput, value, closeSlashMenu, closeAtMenu, closeHashMenu, setSlashActiveIndex, setAtActiveIndex, setHashActiveIndex]
+    [isMobile, enterSendMode, isStreaming, onSteer, onFollowUp, onAbort, onScrollTranscript, extensionUiOpen, extensionUiWaiting, argumentCompletions, argumentCompletionIndex, applyArgumentCompletion, onGetArgumentCompletions, slashCommands, invalidateArgumentCompletion, slashMenuOpen, slashQuery, displayedSlashCommands, slashActiveIndex, applySlashCommand, sendQueued, handleSend, getNextSlashIndex, atMenuOpen, atQuery, atMatches, atActiveIndex, applyAtCompletion, hashMenuOpen, hashQuery, hashMatches, hashActiveIndex, applyHashCompletion, historyMenuOpen, inputHistory, historyActiveIndex, applyHistoryInput, value, closeSlashMenu, closeAtMenu, closeHashMenu, setSlashActiveIndex, setAtActiveIndex, setHashActiveIndex]
   );
 
   const handleInput = useCallback(() => {
@@ -1715,13 +1722,14 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const handlePaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => pasteIntoComposer(e, {
     compact,
     processImageFiles,
+    onAttachFiles,
     pendingPasteRef,
     valueRef,
     setValue,
     setHistoryMenuOpen,
     updateAtQuery,
     updateHashQuery,
-  }), [compact, processImageFiles, updateAtQuery, updateHashQuery]);
+  }), [compact, processImageFiles, onAttachFiles, updateAtQuery, updateHashQuery]);
 
   useEffect(() => {
     if (slashQuery === null) {
@@ -2810,10 +2818,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 e.currentTarget.style.color = attachedImages.length ? "var(--accent)" : "var(--text-muted)";
               }}
             >
-              <svg width={isMobile ? 18 : 15} height={isMobile ? 18 : 15} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-                <circle cx="8.5" cy="8.5" r="1.5" />
-                <polyline points="21 15 16 10 5 21" />
+              <svg width={isMobile ? 18 : 15} height={isMobile ? 18 : 15} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
               </svg>
             </button>
             {/* Model selector - visible always, busy while a switch is pending; a switch during a run applies from its next request */}

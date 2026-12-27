@@ -255,9 +255,17 @@ function renameEntry(entry: ManagedEntry, target: string): string {
   return target;
 }
 
-export async function deleteEntry(source: string, allowedRoots: Set<string>): Promise<void> {
+/**
+ * `asFile`: the user was asked about a file. Git lists a repository inside
+ * this one, and a submodule, as one changed path like a file's: deleting that
+ * would take the whole folder with it.
+ */
+export async function deleteEntry(source: string, allowedRoots: Set<string>, asFile = false): Promise<void> {
   const entry = resolveManagedEntry(source, allowedRoots);
   const directoryEntry = entry.stat.isDirectory();
+  if (asFile && directoryEntry) {
+    throw new FileManageError(409, "This is a folder. Delete it from the file tree.");
+  }
   if (!directoryEntry && !entry.stat.isSymbolicLink()) {
     await fs.promises.rm(entry.path);
     return;

@@ -8,6 +8,7 @@ import { EXPANDABLE_TITLE_STYLE, ExpandableBlock } from "./ExpandableBlock";
 import { splitSessionReferences } from "@/lib/session-reference-block";
 import { ImagePreview } from "./ImagePreview";
 import { ThinkingIcon } from "./ThinkingIcon";
+import { FileText } from "./HighlightedText";
 import { copyText } from "@/lib/clipboard";
 import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
@@ -292,6 +293,9 @@ const MESSAGE_ACTION_STYLE: React.CSSProperties = {
   cursor: "pointer",
   fontSize: 11, fontWeight: 400,
   whiteSpace: "nowrap",
+  // A selection that runs past the message leaves the label out (#2334).
+  userSelect: "none",
+  WebkitUserSelect: "none",
 };
 
 /** A message's Copy action, the same on user, assistant and extension messages. */
@@ -491,6 +495,7 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forkEntryI
     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
       {imageBlocks.map((img, i) => {
         const src = imageSrc(img);
+        if (!src) return null;
         return (
           <ImagePreview key={i} src={src}>
             {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -565,6 +570,7 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forkEntryI
               opacity: (hovered || forking || canCancelEdit) ? 1 : 0,
               pointerEvents: (hovered || forking || canCancelEdit) ? "auto" : "none",
               transition: "opacity 0.12s",
+              userSelect: "none", WebkitUserSelect: "none",
             }}>
               {canEdit && !canCancelEdit && (
                 <button
@@ -1216,6 +1222,9 @@ function ToolCallBlock({ block, result, notRun, duration, startedAt, clock, onOp
   };
   const writtenFileText = getWrittenFileText(block);
   const inputStr = writtenFileText ?? getToolCallInputText(block);
+  // A read's text and a write's take their file's colors, as in pi's TUI; an error does not.
+  const filePath = toolFilePath(block);
+  const readPath = block.toolName === "read" && !result?.isError ? filePath : null;
   const isStreamingInput = block.rawInput !== undefined;
   const isEditTool = isEditToolName(block.toolName);
   const resultDiff = result && !result.isError ? getResultDiff(result) : null;
@@ -1402,7 +1411,11 @@ function ToolCallBlock({ block, result, notRun, duration, startedAt, clock, onOp
               wordBreak: "break-all",
             }}
           >
-            {codemode ? codemode.code.replace(/\r/g, "").trimEnd() : inputStr}
+            {codemode
+              ? codemode.code.replace(/\r/g, "").trimEnd()
+              : writtenFileText !== null && filePath !== null
+                ? <FileText text={writtenFileText} path={filePath} />
+                : inputStr}
           </pre>
         )
       )}
@@ -1467,6 +1480,7 @@ function ToolCallBlock({ block, result, notRun, duration, startedAt, clock, onOp
           isEmpty={resultIsEmpty}
           isError={isError}
           pending={pending}
+          filePath={readPath}
         />
       )}
       </>)}
@@ -1892,12 +1906,14 @@ function ResultImages({ images, isError }: { images: ImageContent[]; isError: bo
   );
 }
 
-function PairedResult({ text, isEmpty, isError, pending = false }: {
+function PairedResult({ text, isEmpty, isError, pending = false, filePath = null }: {
   text: string;
   isEmpty: boolean;
   isError: boolean;
   /** A shell's live output, before the call's final result. */
   pending?: boolean;
+  /** The file whose text this is, for its colors. */
+  filePath?: string | null;
 }) {
   const { t } = useI18n();
   return (
@@ -1923,7 +1939,7 @@ function PairedResult({ text, isEmpty, isError, pending = false }: {
           opacity: isEmpty ? 0.6 : 1,
         }}
       >
-        {isEmpty ? t("i18n.noOutput") : text}
+        {isEmpty ? t("i18n.noOutput") : filePath !== null ? <FileText text={text} path={filePath} /> : text}
       </pre>
     </div>
   );
@@ -2261,6 +2277,12 @@ function getWrittenFileText(block: ToolCallContent): string | null {
   const { content } = block.input;
   if (typeof content !== "string" || content === "") return null;
   return Object.keys(block.input).every((key) => WRITE_VIEW_KEYS.has(key)) ? content : null;
+}
+
+/** The file a call names, as pi's `read` and `write` take it. */
+function toolFilePath(block: ToolCallContent): string | null {
+  const path = block.input?.file_path ?? block.input?.path;
+  return typeof path === "string" && path !== "" ? path : null;
 }
 
 const TOOL_FIELD_LABEL: CSSProperties = {

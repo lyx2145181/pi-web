@@ -201,18 +201,16 @@ test("marks the shelf only when it has a command button", () => {
   assert.match(withCommand, /class="extension-status-shelf has-status has-commands"/);
 });
 
-test("with widgets, the triggers and the status line share one scrolling row below the panel", () => {
+test("with widgets, the triggers and the status line share one scrolling row", () => {
   const html = renderStatusBar({
     statuses: [{ key: "status", text: "connected" }],
     widgets: [{ key: "usage", lines: ["a", "b"], placement: "aboveEditor" }],
   });
-  const panel = html.indexOf("extension-widget-panels");
   const row = html.indexOf('class="extension-status-row"');
   const triggers = html.indexOf("extension-widget-triggers");
   const line = html.indexOf("extension-status-line");
 
-  // The expanded panel stays outside the row, so it does not scroll sideways with it.
-  assert.ok(panel !== -1 && panel < row, "panel comes before the row");
+  assert.doesNotMatch(html, /extension-widget-panel/);
   assert.ok(row < triggers && triggers < line, "row holds the triggers, then the status line");
   assert.equal(html.match(/class="extension-status-row"/g)?.length, 1);
 });

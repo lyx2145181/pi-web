@@ -9,7 +9,6 @@ const jiti = createJiti(import.meta.url, {
 const React = await jiti.import("react");
 const { renderToStaticMarkup } = await jiti.import("react-dom/server");
 const {
-  DEFAULT_EXPANDED_WIDGET_LINES,
   ExtensionWidgets,
   formatExtensionWidgetContent,
   getNextExpandedWidgetKey,
@@ -28,27 +27,17 @@ function renderWidgets(props) {
   );
 }
 
-test("renders short extension widgets without a truncation marker", () => {
+test("short widgets wait for a click instead of covering the composer on mount", () => {
   const html = renderWidgets({
-    widgets: [{ key: "short", lines: ["first", "second"], placement: "aboveEditor" }],
+    widgets: [
+      { key: "first", lines: ["one", "two"], placement: "aboveEditor" },
+      { key: "second", lines: ["three", "four", "five"], placement: "belowEditor" },
+    ],
   });
-
-  assert.match(html, /first\nsecond/);
-  assert.doesNotMatch(html, /widget truncated/);
-  assert.match(html, /aria-expanded="true"/);
+  assert.equal((html.match(/aria-expanded="false"/g) ?? []).length, 2);
+  assert.doesNotMatch(html, /<section|<pre|aria-controls/);
   assert.match(html, /data-direction="up"/);
-  assert.doesNotMatch(html, /[\u2191\u2193]/);
-});
-
-test("names an expanded widget only on its trigger, like pi draws no title over a widget", () => {
-  const html = renderWidgets({
-    widgets: [{ key: "release-progress", lines: ["first", "second"], placement: "aboveEditor" }],
-  });
-
-  const panel = html.match(/<section[^>]*>[\s\S]*?<\/section>/)?.[0] ?? "";
-  assert.match(panel, /aria-labelledby="[^"]*trigger-0"/);
-  assert.doesNotMatch(panel, /release-progress/);
-  assert.equal(html.match(/>release-progress</g)?.length, 1);
+  assert.match(html, /data-direction="down"/);
 });
 
 test("collapses long widgets by default", () => {
@@ -60,7 +49,6 @@ test("collapses long widgets by default", () => {
     widgets: [{ key: "long", lines, placement: "belowEditor" }],
   });
 
-  assert.ok(lines.length > DEFAULT_EXPANDED_WIDGET_LINES);
   assert.match(html, /aria-expanded="false"/);
   assert.match(html, /data-direction="down"/);
   assert.doesNotMatch(html, /<pre/);
@@ -79,33 +67,6 @@ test("keeps all widget lines available for the scrollable expanded panel", () =>
   assert.match(content, /line-10/);
   assert.match(content, /line-12/);
   assert.doesNotMatch(content, /widget truncated/);
-});
-
-test("keeps compact widgets expanded by default", () => {
-  const lines = Array.from(
-    { length: DEFAULT_EXPANDED_WIDGET_LINES },
-    (_, index) => `line-${index + 1}`,
-  );
-  const html = renderWidgets({
-    widgets: [{ key: "compact", lines, placement: "aboveEditor" }],
-  });
-
-  assert.match(html, /aria-expanded="true"/);
-  assert.match(html, /<pre/);
-});
-
-test("expands at most one compact widget", () => {
-  const html = renderWidgets({
-    widgets: [
-      { key: "first", lines: ["one", "two"], placement: "aboveEditor" },
-      { key: "second", lines: ["three", "four"], placement: "belowEditor" },
-    ],
-  });
-
-  assert.equal((html.match(/aria-expanded="true"/g) ?? []).length, 1);
-  assert.equal((html.match(/<section/g) ?? []).length, 1);
-  assert.match(html, /aria-labelledby="[^"]*trigger-0"/);
-  assert.doesNotMatch(html, /aria-labelledby="[^"]*trigger-1"/);
 });
 
 test("switching widgets closes the previously expanded widget", () => {

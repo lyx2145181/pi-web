@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { keepListedSessions } from "@/lib/listed-sessions";
 import { isSignedOutResponse, loginUrlFor } from "@/lib/login-destination";
 import { noteRunningPoll } from "@/lib/page-debug";
 import { initialProjectRoot } from "@/lib/project-groups";
@@ -168,6 +169,7 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
       sessionListVersionRef.current = data.sessionListVersion;
       setAllSessions(data.sessions);
       setListedCatalog({ sessions: data.sessions, summary });
+      keepListedSessions(data.sessions);
       alongside?.();
       if (!summary || !needsDetails) setSessionDetailsLoaded(true);
       // Treat the fetched running set as an initial fallback only. Once the
@@ -195,6 +197,9 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
       if (loadId === sessionLoadIdRef.current) setLoading(false);
     }
   }, []);
+
+  // Nobody keeps the list current once the sidebar is gone.
+  useEffect(() => () => keepListedSessions(null), []);
 
   const initialLoadDone = useRef(false);
   useEffect(() => {
