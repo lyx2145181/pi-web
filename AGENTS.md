@@ -1,5 +1,13 @@
 # Pi Web - Development Notes
 
+## 个人分支与升级惯例（用户说「升级 Pi Web」时执行）
+
+- `main` 是唯一日常主干，包含个人定制，跟踪 `origin/main`（`lyx2145181/pi-web`）。`upstream` 仍为 `https://github.com/agegr/pi-web.git`，只读，不推送。不要再把 `main` 当上游镜像，不从旧 `ui-custom`、`daily` 或历史升级分支开始。主工作树用于管理 `main`；生产工作树运行从 `main` 发布的固定提交，允许 detached HEAD，不在生产树施工。用 `git worktree list` 和 systemd 查实际路径，不靠目录版本号猜。
+- 先核对工作区、远端、生产提交与构建。`git fetch upstream --tags` 后默认选择最新稳定发布标签，固定提交；明确指定版本时以指定版本为准。查上次合入的上游标签，分别审阅个人差异与上游增量。若线上与主干不一致，先核实待发布变更，不丢失或夹带工作。
+- 从最新本地 `main` 建独立 `upgrade/vX.Y.Z` 工作树，独立依赖、构建和测试环境。用 `git merge --no-commit --no-ff` 合入固定上游提交；验证前不移动主干或改变日常服务。以保留个人功能为前提尽量完整跟进上游，逐处处理冲突并核查自动合并，不能整文件偏向一方。特别保留通知订阅、子代理逐扩展权限、侧聊限制、单文件预览边界和通用 Widget 等高浮层；不恢复上游发布工作流。遇到不可兼得的业务取舍再询问。
+- 在候选树执行 `npm ci`、类型检查、lint、`npm test`、Pi Buddy 独立安装与测试、正式构建、`E2E_SERVER_MODE=start npm run test:e2e`，核对个人功能与上游新增能力交界。Widget 改动须验证桌面和手机上短长内容同高、滚动、关闭和输入框位置。记录跳过项，检查 Git 差异、冲突标记与独立复核结果。
+- 验证通过才固化候选，确认 `main` 未漂移，在主树 `git merge --ff-only <候选提交>`；不改写历史。发布使用该主干提交的已验证产物，不在运行目录覆盖 `.next`。按下方权限与空闲保护切换，工作目录和 `ExecStartPre` 构建检查必须一致，保留其他服务配置。核查实际进程目录、版本、首页、运行状态与会话列表，失败回退旧产物。维护任务已安排不等于切换成功，须查看结果。未获授权时，报告待执行的提交、推送或切换，不自行删除历史分支、工作树或回退版本。
+
 ## Personal production runtime and isolated development
 
 The user `pi-web.service` owns port 30141 and runs in production mode (`npm run start:lan`) from existing build artifacts. Inspect `systemctl --user show pi-web.service -p WorkingDirectory` and that checkout's `.next/BUILD_ID` to identify the live checkout and build; a chat's cwd, Git branch or worktree selection does not switch the deployment. Never start a dev server, rebuild or replace dependencies in the live checkout while the service runs. Development and validation require a separate checkout, independent dependencies and `.next`, a private test HOME/agent directory, verified free loopback ports and bounded resource use; the upstream Quick Start and dev troubleshooting below must use that separate checkout and its own port, never the shared 30141. Preserve the original Pi configuration, credentials, sessions and browser environment; version changes do not authorize their migration. Shared-service changes and deployment require an explicit user request and an idle-session guard. Attached independent background processes must be checked before stopping the service: refuse the cutover unless their shutdown is also explicitly approved, and never restart them automatically. Commit and push only when explicitly requested.
