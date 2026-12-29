@@ -33,7 +33,7 @@ import {
 import { sessionViewReadUrl, snapshotOfSessionRead } from "@/lib/session-view-prefetch";
 import { fromLoadedStart, VISIBLE_PAGE_SIZE } from "@/lib/chat-lazy-load";
 import type { EntryLabels } from "@/lib/entry-labels";
-import { clearDraft, getDraft, holdStoredDraft, parkedNewSessionDraftKey, rekeyDraft, restoreDraftSubmission, setDraft, type ChatDraft } from "@/lib/draft-store";
+import { clearDraft, getDraft, holdStoredDraft, parkedNewSessionDraftKey, rekeyDraft, restoreDraftSubmission, routeDraftKey, setDraft, type ChatDraft } from "@/lib/draft-store";
 import { getPreferredToolPreset, setPreferredToolPreset } from "@/lib/tool-preset-preference";
 import { workspaceKeyOf } from "@/lib/workspace-memory";
 import { CONFIGURED_TOOL_PRESET, getPresetFromToolNames, getToolNamesForPreset, type ToolEntry, type ToolPreset } from "@/lib/tool-presets";
@@ -62,7 +62,10 @@ import {
   createStreamingStore,
 } from "@/lib/streaming-message";
 
+import type { BranchAction, BranchBook } from "@/lib/branch-routes";
+
 export interface SessionData {
+  branchBook?: BranchBook;
   sessionId: string;
   filePath: string;
   totalActiveMs: number;
@@ -363,6 +366,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const initialChoices = isNew ? opts.initialNewSessionChoices ?? null : null;
 
   const [data, setData] = useState<SessionData | null>(null);
+  const [liveEditBranch, setLiveEditBranch] = useState<{ sid: string; id: string; afterRead: number } | null>(null);
   const [loading, setLoading] = useState(!isNew);
   const [error, setError] = useState<string | null>(null);
   const [activeLeafId, setActiveLeafId] = useState<string | null>(null);
@@ -454,6 +458,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const optimisticUserMessageRef = useRef<AgentMessage | null>(null);
   // The last user message_end shown, until the wrapper's user_message_entry names its entry.
   const deliveredUserMessageRef = useRef<DeliveredUserMessage | null>(null);
+  const editSubmissionRef = useRef<string | undefined>(undefined);
   // The run whose prompt the server is known to have got: one of its events
   // (agent_start, prompt_done, queue_update, its user message) arrived, maybe
   // before its request failed. Later ones clear the unconfirmed record itself.
@@ -633,7 +638,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setToolPresetState(getPreferredToolPreset(presetProjectKeyRef.current));
   }, [existingSessionId, setToolPresetState]);
 
-  const composerDraftKey = session?.id ?? newSessionDraftKey ?? undefined;
+  const sessionDataReady = data !== null && data.sessionId === session?.id;
+  const expectedBranchId = liveEditBranch && liveEditBranch.sid === session?.id
+    ? liveEditBranch.id
+    : sessionDataReady ? data.branchBook?.current : undefined;
+  const composerDraftKey = session?.id ? routeDraftKey(session.id, expectedBranchId) : newSessionDraftKey ?? undefined;
+  const branchPending = useRef(false);
+  const [branchChanging, setBranchChanging] = useState(false);
 
   const resolveComposerDraftKey = useCallback((key: string | undefined) => {
     if (!key) return undefined;
@@ -670,16 +681,23 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   // Editing a past message only prefills the composer; the branch moves when it is sent,
   // so cancelling or reloading never hides the rest of the conversation.
-  const [editEntryId, setEditEntryId] = useState(() => {
-    const sid = session?.id;
-    if (sid && !getDraft(sid)) setPendingHistoryEdit(sid, null);
-    return (sid && pendingHistoryEdits.get(sid)) || null;
-  });
+  const [edit, setEditState] = useState<{ key: string; entryId: string | null } | null>(null);
+  const readyEditDraftKey = sessionDataReady && !loading ? composerDraftKey : undefined;
+  const editEntryId = edit && edit.key === readyEditDraftKey ? edit.entryId : null;
+  useLayoutEffect(() => {
+    if (!readyEditDraftKey) return;
+    // Restore only when entering a loaded route. An empty draft invalidates its
+    // parked target; typing a fresh draft later must not bring the target back.
+    const pendingEntryId = pendingHistoryEdits.get(readyEditDraftKey);
+    const entryId = pendingEntryId && getDraft(readyEditDraftKey) ? pendingEntryId : null;
+    if (pendingEntryId && !entryId) setPendingHistoryEdit(readyEditDraftKey, null);
+    setEditState({ key: readyEditDraftKey, entryId });
+  }, [readyEditDraftKey]);
   const setEdit = useCallback((entryId: string | null) => {
-    if (!session?.id) return;
-    setPendingHistoryEdit(session.id, entryId);
-    setEditEntryId(entryId);
-  }, [session?.id]);
+    if (!composerDraftKey) return;
+    setPendingHistoryEdit(composerDraftKey, entryId);
+    setEditState({ key: composerDraftKey, entryId });
+  }, [composerDraftKey]);
   const { t: translateHistoryEdit } = opts;
   const handleEditContent = useCallback(async (message: UserMessage, entryId: string) => {
     abortHistoryEditRequest();
@@ -881,6 +899,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           const readContext = { sid, seq: readSeq, messages: d.context.messages, entryIds: d.context.entryIds ?? [] };
           historyAppliedReadRef.current = readSeq;
           lastReadContextRef.current = readContext;
+          // An already outstanding summary can predate the edit's saved entry.
+          setLiveEditBranch((branch) => branch && branch.sid === sid && readSeq > branch.afterRead ? null : branch);
           // Freshness check: when the disk snapshot is unchanged (same opaque
           // revision), keep any history the user already paged in instead of
           // collapsing back to the fresh 50-entry window. The state hooks then
@@ -1375,6 +1395,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const settleUiStage = useCallback(() => {
     const wasRunning = agentRunningRef.current;
+    editSubmissionRef.current = undefined;
     agentRunningRef.current = false;
     setAgentRunning(false);
     setAgentPhase(null);
@@ -1673,8 +1694,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         cancelEventStreamGrace();
         closeEvents();
         const input = opts.chatInputRef?.current;
-        if (input) input.rekeyDraft(sid, event.newSessionId);
-        else rekeyDraft(sid, event.newSessionId);
+        const from = routeDraftKey(sid, dataRef.current?.branchBook?.current);
+        if (input) input.rekeyDraft(from, event.newSessionId);
+        else rekeyDraft(from, event.newSessionId);
         onSessionForked?.(event.newSessionId);
         return;
       }
@@ -1840,6 +1862,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const shown = delivered?.messages.at(-1);
         const sid = sessionIdRef.current;
         if (delivered && sid && shown?.role === "user" && event.timestamp === delivered.timestamp) {
+          // The event is broadcast, but only the page that submitted this edit
+          // adopts its route. The first off-tip entry need not be this user entry.
+          const { branchId, editSubmissionId } = event;
+          if (editSubmissionId && editSubmissionId === editSubmissionRef.current && branchId) {
+            editSubmissionRef.current = undefined;
+            setLiveEditBranch({ sid, id: branchId, afterRead: sessionReadSeqRef.current });
+          }
           const loadable = withImageUrls(shown, sid, event.entryId);
           if (loadable !== shown) {
             delivered = { ...delivered, messages: [...delivered.messages, loadable] };
@@ -2076,6 +2105,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     abortHistoryEditRequest();
     const trimmedMessage = message.trim();
     if (!trimmedMessage && !images?.length) return;
+    if (branchPending.current) {
+      restoreSubmission(message, images, composerDraftKey);
+      return;
+    }
     const isBashCommand = !images?.length && trimmedMessage.startsWith("!");
     // A `!` command may run beside a run, as in pi's TUI; one at a time.
     if (bashRunningRef.current || (agentRunningRef.current && !isBashCommand)) {
@@ -2150,6 +2183,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       optimisticUserMessageRef.current = null;
     };
     const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
+    // Broadcast deliveries can be transformed by extensions or originate
+    // in another tab. Correlate edits by submission, not displayed text.
+    const editSubmissionId = editEntryId ? crypto.getRandomValues(new Uint32Array(4)).join("-") : undefined;
     let sentSessionId: string | null = null;
     let promptRequestStarted = false;
     const parkedDraftKey = isNew && newSessionCwd ? parkedNewSessionDraftKey(newSessionCwd) : null;
@@ -2188,12 +2224,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         sentSessionId = session.id;
         await ensureEventsConnected(session.id);
         promptRequestStarted = true;
+        editSubmissionRef.current = editSubmissionId;
         const queuedAck = await sendAgentCommand<{ queued?: boolean }>(session.id, {
           type: "prompt",
+          ...(editSubmissionId ? { editSubmissionId } : expectedBranchId !== undefined ? { expectedBranchId } : {}),
           message,
           ...(piImages?.length ? { images: piImages } : {}),
         });
-        if (queuedAck?.queued) dropOptimisticUserMessage();
+        if (queuedAck?.queued) {
+          if (editSubmissionRef.current === editSubmissionId) editSubmissionRef.current = undefined;
+          dropOptimisticUserMessage();
+        }
       } else {
         throw new Error("No active session for the prompt");
       }
@@ -2230,6 +2271,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         return;
       }
       rpcPromptPendingRef.current = false;
+      if (editSubmissionRef.current === editSubmissionId) editSubmissionRef.current = undefined;
       dropSendBubble(sentSessionId, userMsg);
       if (!sessionHookMountedRef.current || (sentSessionId && sessionIdRef.current !== sentSessionId)) {
         restoreReleasedSend(message, images, composerDraftKey, parkedDraftKey);
@@ -2259,7 +2301,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setAgentPhase(null);
       dispatch({ type: "end" });
     }
-  }, [abortHistoryEditRequest, isNew, newSessionCwd, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, waitForPromptSettlement, addNotice, releaseUnconfirmedSend, cancelEventStreamGrace, closeEvents, composerDraftKey, dispatch, dropSendBubble, reconcileAgentState, restoreReleasedSend, restoreSubmission, editEntryId, setEdit, translate, setPendingModel, onPromptSent]);
+  }, [abortHistoryEditRequest, isNew, newSessionCwd, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, waitForPromptSettlement, addNotice, releaseUnconfirmedSend, cancelEventStreamGrace, closeEvents, composerDraftKey, dispatch, dropSendBubble, expectedBranchId, reconcileAgentState, restoreReleasedSend, restoreSubmission, editEntryId, setEdit, translate, setPendingModel, onPromptSent]);
 
   const executeBash = useCallback(async (command: string, excludeFromContext: boolean) => {
     if (bashRunningRef.current) return;
@@ -2358,13 +2400,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (!sid) return;
     setForkingEntryId(entryId);
     try {
-      const result = await sendAgentCommand<{ cancelled?: boolean; newSessionId?: string }>(sid, {
+      const result = await sendAgentCommand<{ cancelled?: boolean; newSessionId?: string; newBranchId?: string }>(sid, {
         type: "fork",
         entryId,
       });
       const { cancelled, newSessionId } = result ?? {};
       if (!cancelled && newSessionId) {
-        if (draft) setDraft(newSessionId, draft);
+        if (draft) setDraft(routeDraftKey(newSessionId, result?.newBranchId), draft);
         onSessionForked?.(newSessionId);
       }
     } catch (e) {
@@ -2396,8 +2438,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         return translate(key, params);
       }
       const input = opts.chatInputRef?.current;
-      if (input) input.rekeyDraft(sid, data.sessionId);
-      else rekeyDraft(sid, data.sessionId);
+      const route = dataRef.current?.branchBook?.current;
+      const from = routeDraftKey(sid, route);
+      const to = routeDraftKey(data.sessionId, route);
+      if (input) input.rekeyDraft(from, to);
+      else rekeyDraft(from, to);
       onSessionForked?.(data.sessionId, data.session);
       return null;
     } catch (e) {
@@ -2407,7 +2452,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const canForkMissingCwd = Boolean(missingCwd) && !isNew && Boolean(session?.id)
     && session?.relation?.kind !== "subagent" && session?.relation?.kind !== "side";
 
-  const handleNavigate = useCallback(async (entryId: string): Promise<boolean> => {
+  const handleNavigate = useCallback(async (entryId: string, action?: BranchAction): Promise<boolean> => {
+    let confirmedLeaf: string | undefined;
+    const organize = action && action.kind !== "create" && action.kind !== "switch";
     const sid = sessionIdRef.current;
     if (!sid || bashRunningRef.current || agentRunningRef.current || isCompactingRef.current) return false;
     const isCurrent = () => sessionHookMountedRef.current && sessionIdRef.current === sid;
@@ -2421,13 +2468,30 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (previous) await previous;
       if (!isCurrent() || bashRunningRef.current || agentRunningRef.current || isCompactingRef.current) return false;
       try {
+        if (action) {
+          const result = await sendAgentCommand<{ leafId: string }>(sid, {
+            type: "branch_action", action, expectedLeafId: entryId,
+          });
+          confirmedLeaf = result?.leafId;
+          if (confirmedLeaf && action.kind === "create" && !action.entryId && isLatest()) {
+            // The composer button moves its unsent question; historical forks
+            // and ordinary switches leave the source draft where it was.
+            const from = routeDraftKey(sid, dataRef.current?.branchBook?.current);
+            const to = routeDraftKey(sid, confirmedLeaf);
+            const input = opts.chatInputRef?.current;
+            if (input) input.rekeyDraft(from, to);
+            else rekeyDraft(from, to);
+          }
+          return !!confirmedLeaf;
+        }
         const result = await sendAgentCommand<{ cancelled?: boolean }>(sid, {
           type: "navigate_tree",
           targetId: entryId,
         });
         return result?.cancelled !== true;
       } catch (e) {
-        console.error("Failed to navigate:", e);
+        if (action && isCurrent()) addNotice({ type: "error", message: e instanceof Error ? e.message : String(e) });
+        else console.error("Failed to navigate:", e);
         return false;
       }
     })();
@@ -2438,7 +2502,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (!isLatest()) return false;
     // Reconcile even on cancellation/refusal: a prior queued write may have
     // succeeded, or the transport may have lost the result after it committed.
-    navigationConfirmingRef.current = intent;
+    if (!organize) navigationConfirmingRef.current = intent;
     try {
       let result = await loadSession(sid, false, false, { fresh: true });
       if (result.status === "error" && isLatest()) {
@@ -2446,11 +2510,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       // A newer navigation can start and finish during this read. An edit may
       // send its prompt only if its own navigation is still the user's choice.
-      return accepted && result.status === "loaded" && isLatest();
+      return accepted && result.status === "loaded" && isLatest()
+        && (!action || activeLeafIdRef.current === confirmedLeaf);
     } finally {
       if (navigationConfirmingRef.current === intent) navigationConfirmingRef.current = null;
     }
-  }, [invalidateHistoryReads, loadSession]);
+  }, [addNotice, invalidateHistoryReads, loadSession, opts.chatInputRef]);
   handleNavigateRef.current = handleNavigate;
 
   const handleLeafChange = useCallback(async (leafId: string | null) => {
@@ -2693,6 +2758,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         type: "prompt",
         message,
         streamingBehavior: behavior,
+        ...(expectedBranchId !== undefined ? { expectedBranchId } : {}),
         ...(piImages?.length ? { images: piImages } : {}),
       });
     } catch (e) {
@@ -2708,7 +2774,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (isPromptRejectedError(e)) addNotice({ type: "error", message: e.message });
       else addUnconfirmedSendNotice();
     }
-  }, [addNotice, addUnconfirmedSendNotice, composerDraftKey, editEntryId, restoreSubmission]);
+  }, [addNotice, addUnconfirmedSendNotice, composerDraftKey, editEntryId, expectedBranchId, restoreSubmission]);
 
   const handleSteer = useCallback(async (message: string, images?: AttachedImage[]) => {
     await sendStreamingPrompt(message, "steer", images);
@@ -2865,6 +2931,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       totalActiveMs: cached.totalActiveMs ?? 0,
       tree: cached.summaryTree as SessionData["tree"],
       leafId: cached.leafId,
+      branchBook: cached.branchBook,
       ...(cached.labels ? { labels: cached.labels } : {}),
       context: {
         messages: cached.messages,
@@ -2931,6 +2998,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             hasMore: hasEarlierMessagesRef.current,
             turnsBefore: earlierTurnCountRef.current,
             summaryTree: currentData.tree,
+            branchBook: currentData.branchBook,
             ...(currentData.labels ? { labels: currentData.labels } : {}),
             thinkingLevel: currentData.context.thinkingLevel,
             model: currentData.context.model,
@@ -2960,7 +3028,23 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     return () => onSystemInfoLoaderChange?.(null);
   }, [loadSystemInfo, onSystemInfoLoaderChange]);
 
-  const branchSwitchLocked = agentRunning || bashRunning || isCompacting;
+  const branchSwitchLocked = agentRunning || bashRunning || isCompacting || branchChanging || !!editEntryId;
+  const handleBranchAction = useCallback(async (action: BranchAction) => {
+    if (!activeLeafId || branchSwitchLocked || branchPending.current || navigationWriteRef.current ||
+      navigationConfirmingRef.current || rpcPromptPendingRef.current || activeLeafIdRef.current !== activeLeafId) return false;
+    if (action.kind === "switch" && data?.branchBook?.current === action.id) return true;
+    branchPending.current = true;
+    setBranchChanging(true);
+    try {
+      const appended = appendedLeafRef.current;
+      const expected = appended?.base === activeLeafId && appended.lastEntryId === entryIdsRef.current.at(-1)
+        ? appended.leafId : activeLeafId;
+      return await handleNavigate(expected, action);
+    } finally {
+      branchPending.current = false;
+      setBranchChanging(false);
+    }
+  }, [activeLeafId, branchSwitchLocked, data?.branchBook, handleNavigate]);
   useEffect(() => {
     if (!onBranchDataChange) return;
     onBranchDataChange(data?.tree ?? [], activeLeafId, handleLeafChange, branchSwitchLocked, data?.labels);
@@ -3002,6 +3086,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     sessionIdRef, agentRunningRef,
     // Actions
     handleSend, handleAbort, startSideChat, handleFork, forkIntoCwd, handleNavigate, handleModelChange,
+    composerDraftKey, branchSwitchLocked, branchChanging, handleBranchAction,
     handleCompact, handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction,
     dismissCompactError,
     handleRecallQueue,

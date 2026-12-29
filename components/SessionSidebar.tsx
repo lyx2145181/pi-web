@@ -4,7 +4,7 @@ import type { MessageKey } from "@/lib/i18n/types";
 import { useEffect, useImperativeHandle, useLayoutEffect, useState, useCallback, useMemo, useRef, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type Ref, type RefObject, type UIEvent as ReactUIEvent } from "react";
 import type { SessionInfo } from "@/lib/types";
 import { listSessionFamilies, type SessionFamily, isHiddenRelation } from "@/lib/session-family";
-import { clearDraft } from "@/lib/draft-store";
+import { clearSessionDrafts } from "@/lib/draft-store";
 import { dispatchSessionRowContextMenu } from "@/lib/session-row-context-menu";
 import { newSessionDeepLink, sessionDeepLink } from "@/lib/session-links";
 import { SELECT_WAIT_MS, cancelHoverPrefetch, prefetchSessionView, prefetchSessionViewOnHover, selectWhenSessionViewReady } from "@/lib/session-view-prefetch";
@@ -2123,7 +2123,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     try {
       const outcome = await deleteProjectSessions(ids, fetch);
       for (const id of outcome.deleted) {
-        clearDraft(id);
+        clearSessionDrafts(id);
         onSessionDeleted?.(id);
       }
       // A group goes with its last session (in the tree, unless it is

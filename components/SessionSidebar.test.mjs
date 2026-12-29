@@ -113,10 +113,13 @@ test("subagents fold into their main session row, which carries their running, u
 
 test("a deleted family's stored drafts go with it, only once the server deleted it", async () => {
   const { deleteSessionFamily } = await jiti.import("../lib/sidebar-actions.ts");
-  const { clearDraft, getDraft, setDraft } = await jiti.import("@/lib/draft-store");
+  const { clearSessionDrafts, getDraft, setDraft } = await jiti.import("@/lib/draft-store");
   const ids = ["main", "side", "worker", "other"];
   for (const ok of [true, false]) {
-    for (const id of ids) setDraft(id, { value: `draft of ${id}`, images: [] });
+    for (const id of ids) {
+      setDraft(id, { value: `draft of ${id}`, images: [] });
+      setDraft(`branch:${id}:root`, { value: `branch draft of ${id}`, images: [] });
+    }
     const deleted = [];
     await deleteSessionFamily(
       { root: session("main"), subagents: [session("side"), session("worker")] },
@@ -124,14 +127,16 @@ test("a deleted family's stored drafts go with it, only once the server deleted 
       (id) => deleted.push(id),
     );
     const cleared = ids.filter((id) => getDraft(id) === null);
-    ids.forEach(clearDraft);
+    const clearedBranches = ids.filter((id) => getDraft(`branch:${id}:root`) === null);
+    ids.forEach(clearSessionDrafts);
     assert.deepEqual(cleared, ok ? ["main", "side", "worker"] : []);
+    assert.deepEqual(clearedBranches, cleared);
     assert.deepEqual(deleted, ["main"]);
   }
   // The row's Delete goes through it.
   assert.match(callbackBody("performDelete"), /await deleteSessionFamily\(family, fetch, onSessionDeleted\);/);
   // A project's Delete all sessions clears what the server says it deleted.
-  assert.match(callbackBody("deleteFamilyIds"), /for \(const id of outcome\.deleted\) \{\s*clearDraft\(id\);/);
+  assert.match(callbackBody("deleteFamilyIds"), /for \(const id of outcome\.deleted\) \{\s*clearSessionDrafts\(id\);/);
 });
 
 test("only Shift skips the session deletion confirmation", () => {

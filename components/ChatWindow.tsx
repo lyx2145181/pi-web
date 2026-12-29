@@ -42,6 +42,8 @@ import type { DroppedItem } from "@/lib/file-upload-client";
 import { attachFilesToChat, dropIntoChat, type ChatDropTarget } from "@/lib/chat-drop";
 import type { SessionReferenceTarget } from "@/lib/session-reference-target";
 import { MessageView } from "./MessageView";
+import { BranchActionsProvider, BranchTranscriptPaths } from "./BranchActions";
+import { hiddenBy, type BranchAction, type BranchControls } from "@/lib/branch-routes";
 import { MarkdownBody } from "./MarkdownBody";
 import { ChatInput, type ChatInputHandle } from "./ChatInput";
 import { getUserMessageDraftImages, getUserMessageText } from "@/lib/composer-images";
@@ -113,7 +115,7 @@ interface Props {
   initialNewSessionChoices?: NewSessionChoices | null;
   onNewSessionChoicesChange?: (choices: NewSessionChoices) => void;
   onAgentEnd?: (end: AgentEndInfo) => void;
-  onSessionEnded?: (sessionId: string) => void;
+  onSessionEnded?: (sessionId: string, sourceDraftKey?: string) => void;
   onToolEnd?: (toolName: string) => void;
   onAttentionNeeded?: (request: BlockingExtensionUiRequest) => void;
   onSessionCreated?: (session: SessionInfo, sourceDraftKey: string) => void;
@@ -333,8 +335,16 @@ function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, cost, ca
 let composerFocusedOnPageLoad = false;
 const noop = () => {};
 
+type BranchLocation = {
+  sessionId: string;
+  routeId: string;
+  entryId: string;
+  nonce: number;
+  confirmed: boolean;
+};
+
 export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initialScrollPosition, onScrollPositionChange, sessionRunning, newSessionCwd, newSessionDraftKey, projectKey, newSessionContextBar, initialNewSessionChoices, onNewSessionChoicesChange, onAgentEnd, onSessionEnded, onToolEnd, onAttentionNeeded, onSessionCreated, onSessionForked, panel = false, mobileMinimapOpen = false, onMobileMinimapClose, onSideSession, modelsRefreshKey, chatInputRef, onToolbarFeed, onLongLivedUiFeed, onSessionStatsPanelOpen, onOpenSettings, onOpenFile, onFilesUploaded, onOpenSubagent, quoteSelectionEnabled = false, initialPrompt, onInitialPromptConsumed, soundEnabled = true, onSoundToggle, playDoneSound = () => {}, unlockAudio, holdAudio }: Props) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const isMobile = useIsMobile();
   const completionNotificationsEnabled = !isHiddenRelation(session?.relation);
 
@@ -405,6 +415,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     return () => onToolbarFeed(null);
   }, [toolbarFeed, onToolbarFeed]);
 
+  const displayedDraftKeyRef = useRef<string | undefined>(undefined);
+  const completeSessionEnd = useCallback((sid: string) => {
+    // The input can be hidden; its last displayed route still identifies the stored draft.
+    onSessionEnded?.(sid, chatInputRef?.current?.getDraftKey() ?? displayedDraftKeyRef.current);
+  }, [chatInputRef, onSessionEnded]);
+
   const {
     data: sessionData, loading, error, messages, activeToolResults, toolClocks, entryIds, messageKeys, liveUserEntryIds, historyCursor, historyWindowRef, hasEarlierMessages, earlierTurnCount, streamingStore,
     agentRunning, bashRunning, pendingBash, modelNames, modelList, modelsListed, modelError, missingCwd, canForkMissingCwd, modelScopeWarnings, isModelScopeActive, allModelList, modelThinkingLevels, modelThinkingLevelMaps, toolPreset, thinkingLevel,
@@ -420,6 +436,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     agentPhase,
     isNew,
     editEntryId,
+    composerDraftKey, branchChanging, branchSwitchLocked, handleBranchAction,
     sessionIdRef, agentRunningRef,
     handleSend, handleAbort, startSideChat, handleFork, forkIntoCwd, handleEditContent, cancelEdit, handleModelChange,
     handleCompact, handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction,
@@ -429,13 +446,16 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     handleToolPresetChange, handleThinkingLevelChange, handleSetDefaultModel, handleSetDefaultThinkingLevel, loadSlashCommands, requestArgumentCompletions, loadAllModels,
     loadContext, readHistorySearchPosition,
   } = useAgentSession({
-    session, sessionRunning, newSessionCwd, newSessionDraftKey, projectKey, initialNewSessionChoices, onNewSessionChoicesChange, onAgentEnd: wrappedOnAgentEnd, onSessionEnded, onToolEnd, onAttentionNeeded, onSessionCreated, onSessionForked, onSideSession,
+    session, sessionRunning, newSessionCwd, newSessionDraftKey, projectKey, initialNewSessionChoices, onNewSessionChoicesChange, onAgentEnd: wrappedOnAgentEnd, onSessionEnded: completeSessionEnd, onToolEnd, onAttentionNeeded, onSessionCreated, onSessionForked, onSideSession,
     modelsRefreshKey, chatInputRef, onSessionStatsPanelOpen, onOpenSettings, t,
     ...toolbarReports,
     onPromptSent: anchorSentPrompt,
     onStreamOutput: followStreamOutput,
     isReadingHistory,
   });
+  useLayoutEffect(() => {
+    displayedDraftKeyRef.current = composerDraftKey;
+  }, [composerDraftKey]);
   const transcriptScroll = useTranscriptScroll({
     messageCount: messages.length,
     loading,
@@ -450,6 +470,84 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   useLayoutEffect(() => {
     transcriptScrollRef.current = transcriptScroll;
   });
+  const branchBook = !panel && !isHiddenRelation(session?.relation) ? sessionData?.branchBook : undefined;
+  const currentRoute = branchBook?.current;
+  const branchSessionId = session?.id;
+  const branchOpenRequest = useRef(0);
+  const locateNonce = useRef(0);
+  const [branchLocation, setBranchLocation] = useState<BranchLocation | null>(null);
+  const clearBranchLocation = useCallback(() => setBranchLocation(null), []);
+  const runBranchAction = useCallback(async (action: BranchAction) => {
+    const ok = await handleBranchAction(action);
+    if (ok && (action.kind === "create" || action.kind === "switch")) {
+      toolbarFeed.set({ branchOpenRequest: ++branchOpenRequest.current });
+    }
+    return ok;
+  }, [handleBranchAction, toolbarFeed]);
+  const actOnBranch = useCallback((action: BranchAction) => {
+    if (action.kind === "create" || action.kind === "switch") clearBranchLocation();
+    return runBranchAction(action);
+  }, [clearBranchLocation, runBranchAction]);
+  const locateBranchMark = useCallback((entryId: string) => {
+    if (!branchBook || !branchSessionId) return;
+    const mark = branchBook.marks.find((item) => item.entryId === entryId);
+    if (!mark || hiddenBy(branchBook, mark.routeId, entryId)) return;
+    // A hidden tail can leave its shared prefix visible on the trunk.
+    const routeId = hiddenBy(branchBook, mark.routeId) ? branchBook.trunk : mark.routeId;
+    const sameRoute = routeId === branchBook.current;
+    if (!sameRoute && branchSwitchLocked) return;
+    const nonce = ++locateNonce.current;
+    setPendingScrollRestore(null);
+    setBranchLocation({ sessionId: branchSessionId, routeId, entryId, nonce, confirmed: sameRoute });
+    if (!sameRoute) {
+      void runBranchAction({ kind: "switch", id: routeId }).then((ok) => {
+        setBranchLocation((current) => current?.nonce === nonce ? (ok ? { ...current, confirmed: true } : null) : current);
+      });
+    }
+  }, [branchBook, branchSessionId, branchSwitchLocked, runBranchAction]);
+  const suggestBranchTitle = useCallback(async (id: string) => {
+    if (!branchSessionId) throw new Error("Session not found");
+    const res = await fetch(`/api/sessions/${encodeURIComponent(branchSessionId)}/branch-title`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    const result = await res.json() as { title?: string; error?: string };
+    if (!res.ok || typeof result.title !== "string") throw new Error(result.error || `HTTP ${res.status}`);
+    return result.title;
+  }, [branchSessionId]);
+  const defaultNamesInChinese = locale.startsWith("zh");
+  const branchLabels = sessionData?.labels;
+  const branchControls = useMemo<BranchControls | null>(() => {
+    if (!branchBook) return null;
+    // The book lists routes in creation order, with the original discussion first.
+    const routes = defaultNamesInChinese ? branchBook.routes : branchBook.routes.map((route, index) => route.named
+      ? route
+      : { ...route, name: index === 0 ? "Original discussion" : `New branch ${index}` });
+    return {
+      book: { ...branchBook, routes, labels: branchLabels },
+      changing: branchChanging,
+      locked: branchSwitchLocked,
+      act: actOnBranch,
+      locate: locateBranchMark,
+      suggest: suggestBranchTitle,
+    };
+  }, [branchBook, branchLabels, defaultNamesInChinese, branchChanging, branchSwitchLocked, actOnBranch, locateBranchMark, suggestBranchTitle]);
+  useEffect(() => {
+    toolbarFeed.set({ branchControls });
+  }, [branchControls, toolbarFeed]);
+
+  const previousRoute = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (loading || !currentRoute) return;
+    const previous = previousRoute.current;
+    previousRoute.current = currentRoute;
+    if (!previous || previous === currentRoute) return;
+    setPendingScrollRestore(null);
+    if (branchLocation?.routeId === currentRoute) return;
+    clearBranchLocation();
+    scrollToBottom("instant");
+  }, [branchLocation, clearBranchLocation, currentRoute, loading, scrollToBottom]);
   // Only whether a reply is streaming and has content yet: the chunks themselves
   // re-render StreamingReply alone.
   const isStreaming = useStreamingSelector(streamingStore, selectIsStreaming);
@@ -577,11 +675,20 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   }, [historyPaging, showSideContext, scrollContainerRef]);
   const pendingScrollRestoreRef = useRef(pendingScrollRestore);
   pendingScrollRestoreRef.current = pendingScrollRestore;
+  const locateTarget = branchLocation?.confirmed && branchLocation.routeId === currentRoute ? branchLocation : null;
+  const transcriptTarget = searchTarget ?? locateTarget;
   const [pendingSearch, setPendingSearch] = useState<{ target: NonNullable<Props["searchTarget"]>; window: number } | null>(null);
-  const pendingSearchScroll = pendingSearch?.target;
-  const historyTargetId = pendingSearch && pendingSearch.target === searchTarget && historyPaging.isCurrent(pendingSearch.window)
-    ? pendingSearch.target.entryId
-    : !searchTarget && (restoreWindowRef.current === null || historyPaging.isCurrent(restoreWindowRef.current))
+  const pendingSearchScroll = pendingSearch?.target === transcriptTarget && historyPaging.isCurrent(pendingSearch.window)
+    ? pendingSearch.target
+    : undefined;
+  const renderedBranchTarget = pendingSearchScroll === locateTarget && locateTarget && entryIds.includes(locateTarget.entryId)
+    ? locateTarget : null;
+  const clearRenderedBranchTarget = useCallback(() => {
+    setBranchLocation((current) => current === renderedBranchTarget ? null : current);
+  }, [renderedBranchTarget]);
+  const historyTargetId = pendingSearchScroll
+    ? pendingSearchScroll.entryId
+    : !transcriptTarget && (restoreWindowRef.current === null || historyPaging.isCurrent(restoreWindowRef.current))
       ? pendingScrollRestore?.anchorEntryId
       : undefined;
   const sideHistory = useMemo(
@@ -592,7 +699,9 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   const revealInheritedTarget = sideHistory.collapsed && historyTargetIndex >= 0 && historyTargetIndex < sideHistory.boundaryIndex;
   const sideContextCollapsed = sideHistory.collapsed && !revealInheritedTarget;
   const sideContextDisplayOffset = sideContextCollapsed ? sideHistory.displayOffset : 0;
-  const searchMessage = messages[entryIds.indexOf(pendingSearchScroll?.entryId ?? "")];
+  const searchMessage = pendingSearchScroll === searchTarget && searchTarget
+    ? messages[entryIds.indexOf(searchTarget.entryId)]
+    : undefined;
   const searchBlock = searchMessage?.role === "assistant"
     ? (pendingSearchScroll?.blockIndex === undefined
       ? searchMessage.content.find((block) => block.type === "text")
@@ -600,6 +709,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     : undefined;
   const searchHistoryRef = useRef({ entryIds, historyCursor, hasEarlierMessages });
   searchHistoryRef.current = { entryIds, historyCursor, hasEarlierMessages };
+  const pagingInFlight = useRef<{ window: number; done: Promise<unknown> } | null>(null);
   const loadOlderPage = useCallback((window: number, sid: string, before: string, options?: {
     tail?: number;
     through?: string;
@@ -609,7 +719,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   }) => {
     const position = readHistorySearchPosition();
     if (!position || position.sid !== sid || position.window !== window) return Promise.resolve(undefined);
-    return historyPaging.loadPage(window, before, (onPrepend) => loadContext(sid, position.leafId, before, {
+    const done = historyPaging.loadPage(window, before, (onPrepend) => loadContext(sid, position.leafId, before, {
       tail: options?.tail,
       through: options?.through,
       signal: options?.signal,
@@ -620,6 +730,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
         }
       },
     }), options?.container, transcriptRowsRef.current);
+    const page = { window, done };
+    pagingInFlight.current = page;
+    return done.finally(() => {
+      if (pagingInFlight.current === page) pagingInFlight.current = null;
+    });
   }, [historyPaging, loadContext, readHistorySearchPosition]);
   useLayoutEffect(() => {
     historyPaging.syncCursor(historyPaging.getWindow(), historyCursor);
@@ -740,38 +855,47 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   }, [entryIds, historyPaging, pendingScrollRestore, restoreAnchorReady, revealInheritedTarget, scrollToBottom, scrollToMessage, searchTarget, visibleCount]);
 
   useEffect(() => {
-    if (!searchTarget || loading) return;
+    if (!transcriptTarget || loading) return;
     const controller = new AbortController();
     let releaseHistory: (() => void) | undefined;
-    void locateHistoryEntry(searchTarget.sessionId, searchTarget.entryId, readHistorySearchPosition, async ({ window, sid }, before) => {
-      const end = historyPaging.begin(window);
-      if (!end) return;
-      releaseHistory = end;
-      try {
-        return await loadOlderPage(window, sid, before, {
-          through: searchTarget.entryId,
-          signal: controller.signal,
-          container: scrollContainerRef.current,
-          searchEntryId: searchTarget.entryId,
-        });
-      } finally {
-        end();
-      }
-    }, controller.signal).then((hit) => {
-      if (controller.signal.aborted || hit === undefined) return;
-      if (hit === null) {
-        onSearchTargetHandled?.(searchTarget);
-      } else if (historyPaging.isCurrent(hit.window)) {
+    const locate = async () => {
+      // If the sentinel has already started a prepend, use its updated cursor.
+      const currentPage = pagingInFlight.current;
+      if (transcriptTarget !== searchTarget && currentPage && historyPaging.isCurrent(currentPage.window)) await currentPage.done;
+      if (controller.signal.aborted) return;
+      return locateHistoryEntry(transcriptTarget.sessionId, transcriptTarget.entryId, readHistorySearchPosition, async ({ window, sid }, before) => {
+        const end = historyPaging.begin(window);
+        if (!end) return;
+        releaseHistory = end;
+        try {
+          return await loadOlderPage(window, sid, before, {
+            through: transcriptTarget.entryId,
+            signal: controller.signal,
+            container: scrollContainerRef.current,
+            searchEntryId: transcriptTarget.entryId,
+          });
+        } finally {
+          end();
+        }
+      }, controller.signal);
+    };
+    void locate().then((hit) => {
+      if (controller.signal.aborted) return;
+      if (hit && historyPaging.isCurrent(hit.window)) {
         historyPaging.cancelAnchor(hit.window);
         setVisibleCount((current) => Math.max(current, hit.entries * 2));
-        setPendingSearch({ target: searchTarget, window: hit.window });
+        setPendingSearch({ target: transcriptTarget, window: hit.window });
+      } else if (transcriptTarget === searchTarget) {
+        if (hit === null) onSearchTargetHandled?.(searchTarget);
+      } else {
+        setBranchLocation((current) => current === transcriptTarget ? null : current);
       }
     });
     return () => {
       controller.abort();
       releaseHistory?.();
     };
-  }, [searchTarget, loading, historyPaging, loadOlderPage, onSearchTargetHandled, readHistorySearchPosition, scrollContainerRef]);
+  }, [transcriptTarget, searchTarget, loading, historyPaging, loadOlderPage, onSearchTargetHandled, readHistorySearchPosition, scrollContainerRef]);
 
   useLayoutEffect(() => {
     if (!pendingSearch || pendingSearch.target !== searchTarget) return;
@@ -1176,7 +1300,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       soundEnabled={soundEnabled}
       onSoundToggle={onSoundToggle}
       onAudioUnlock={unlockAudio}
-      draftKey={session?.id ?? newSessionDraftKey ?? undefined}
+      draftKey={composerDraftKey}
       cwd={session?.cwd ?? newSessionCwd}
       onAttachFiles={onAttachFiles}
     />
@@ -1199,6 +1323,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   }
 
   return (
+    <BranchActionsProvider controls={branchControls} target={renderedBranchTarget} onClear={clearRenderedBranchTarget}>
     <WebCardContext.Provider value={webCardContext}>
     <div
       ref={chatRootRef}
@@ -1555,6 +1680,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                        {t("chat.loadEarlier")}
                     </div>
                   )}
+                  {!hasMore && <BranchTranscriptPaths />}
                   <div ref={attachTranscriptRows} className="transcript-rows">{rendered.slice(startIndex)}</div>
                 </>
               );
@@ -1750,6 +1876,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       )}
     </div>
     </WebCardContext.Provider>
+    </BranchActionsProvider>
   );
 }
 

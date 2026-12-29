@@ -10,6 +10,8 @@ import { validateAgentImages } from "./image-attachments";
 import { EXTENSION_REPORTED_CODE } from "./agent-client";
 import { cwdMissingError } from "./missing-cwd";
 import { refusal } from "./errors";
+import { buildBranchBook } from "./branch-routes";
+import { BRANCH_ENTRY, assertPromptBranch, checkedBranchAction } from "./branch-command";
 import { writeUnflushedSession } from "./session-file-write";
 import { invalidateModelsCache } from "./models-cache";
 import { invalidateModelRuntimeWithExtensions } from "./model-runtime";
@@ -394,6 +396,8 @@ export class AgentSessionWrapper {
   // Prompts waiting for the running compaction to finish (ParkedPrompt above).
   private parkedDuringCompaction: ParkedPrompt[] = [];
   private activeMutatingCommands = 0;
+  private branchActionPending = false;
+  private startedEditId?: string;
   private sessionReplacement: "fork" | "clone" | null = null;
   private agentRunNeedsCompletion = false;
   // Whether the last run ended because it was stopped (pi 1.1's `agent_settled.aborted`), not finished.
@@ -638,7 +642,7 @@ export class AgentSessionWrapper {
 
   isRunning(): boolean {
     return this._alive && (this.pendingPromptCount > 0 || this.inner.isStreaming || this.inner.isCompacting
-      || this.manualCompactionWork.size > 0 || this.shellRunning);
+      || this.manualCompactionWork.size > 0 || this.shellRunning || this.branchActionPending);
   }
 
   /**
@@ -779,6 +783,7 @@ export class AgentSessionWrapper {
       if (event.type === "message_end" && event.message?.role === "assistant") this.lastRunFailed = event.message.stopReason === "error";
       if (event.type === "agent_settled") this.lastRunAborted = event.aborted === true;
       if (event.type === "agent_end") {
+        this.startedEditId = undefined;
         invalidateSessionListCache();
         // Every tool call of the run has finished; nothing is left to replay.
         this.activeToolEvents.clear();
@@ -831,9 +836,17 @@ export class AgentSessionWrapper {
       for (let i = branch.length - 1; i >= 0; i--) {
         const entry = branch[i];
         if (entry.type !== "message" || (entry as SessionMessageEntry).message !== message) continue;
-        this.emitPiWeb(imageResult
-          ? { type: "tool_result_entry", entryId: entry.id, toolCallId }
-          : { type: "user_message_entry", entryId: entry.id, timestamp: message.timestamp });
+        if (imageResult) {
+          this.emitPiWeb({ type: "tool_result_entry", entryId: entry.id, toolCallId });
+        } else {
+          // After Edit from here the first off-tip entry can precede the
+          // prompt (e.g. an extension write). Use the same identity as GET.
+          const editSubmissionId = this.startedEditId;
+          this.startedEditId = undefined;
+          const branchId = editSubmissionId && buildBranchBook(this.inner.sessionManager.getEntries(), entry.id)?.current;
+          this.emitPiWeb({ type: "user_message_entry", entryId: entry.id, timestamp: message.timestamp,
+            ...(branchId ? { branchId, editSubmissionId } : {}) });
+        }
         return;
       }
     });
@@ -1672,8 +1685,43 @@ export class AgentSessionWrapper {
     }
   }
 
+  private async runBranchAction(command: Record<string, unknown>): Promise<{ leafId: string }> {
+    await this.waitForStateRead();
+    if (!this.isAlive() || this.hasBlockingUiRequest() || this.isSessionRunningForReplacement() || this.inner.isRetrying) {
+      throw refusal("Cannot change branches while the session is busy", 409);
+    }
+    const manager = this.inner.sessionManager;
+    const { targetId, data } = checkedBranchAction(manager, command);
+    if (targetId !== null) {
+      this.ui.renewExtensionUiStop();
+      const result = await this.navigateTreeKeepingToolSelection(targetId, {});
+      if (result.cancelled) throw refusal("Branch navigation was cancelled", 409);
+      const path = manager.getBranch();
+      const targetIndex = path.findIndex(entry => entry.id === targetId);
+      if (!this.isAlive() || this.isSessionRunningForReplacement() || targetIndex < 0) {
+        throw refusal("The session changed during branch navigation", 409);
+      }
+      // pi may append a label or extension summary before our creation cursor.
+      if (data.kind === "create" && path[targetIndex + 1]) data.startId = path[targetIndex + 1].id;
+    }
+    // A bare SDK tree move is in-memory only. The last appended entry is the leaf on reopen.
+    const leafId = manager.appendCustomEntry(BRANCH_ENTRY, data);
+    if (this.sessionFile) invalidateSessionManagerCache(this.sessionFile);
+    invalidateSessionListCache();
+    return { leafId };
+  }
+
   async send(command: Record<string, unknown>): Promise<unknown> {
     const type = command.type as string;
+    const rule = commandRule(type);
+    const isBranchAction = type === "branch_action";
+    // Extension tree hooks may be waiting for a UI answer or listening for the SDK's abort signal.
+    if (this.branchActionPending && !rule.readOnly && type !== "abort") {
+      throw refusal("A branch action is already in progress", 409);
+    }
+    if (isBranchAction && (this.activeMutatingCommands > 0 || this.isRunning() || this.inner.isRetrying)) {
+      throw refusal("Cannot change branches while the session is busy", 409);
+    }
     // Stop/Recall also invalidate inputs waiting for readiness/admission, not just the SDK's
     // already accepted queue. Their callers receive a refusal and keep the unsent draft.
     if (type === "abort" || type === "clear_queue") this.promptAdmissionGeneration += 1;
@@ -1686,7 +1734,6 @@ export class AgentSessionWrapper {
       this.lastCommandType = typeof type === "string" ? type : null;
       this.lastCommandAt = Date.now();
     }
-    const rule = commandRule(type);
     const allowedDuringReplacement = rule.readOnly === true;
     if (this.sessionReplacement && !allowedDuringReplacement) {
       throw refusal("Session is being copied to a new session", 409);
@@ -1697,6 +1744,7 @@ export class AgentSessionWrapper {
 
     const tracksMutation = !allowedDuringReplacement;
     if (tracksMutation) this.activeMutatingCommands += 1;
+    if (isBranchAction) this.branchActionPending = true;
     // A prompt counts from its arrival: a `!` sent right after it must not start
     // while it waits on the extensions or its admission, and then refuse it.
     let arrivingPrompt = type === "prompt";
@@ -1817,6 +1865,9 @@ export class AgentSessionWrapper {
 
       case "clone":
         return await this.runClone(command);
+
+      case "branch_action":
+        return await this.runBranchAction(command);
 
       case "navigate_tree": {
         if (this.shellRunning) {
@@ -2031,6 +2082,7 @@ export class AgentSessionWrapper {
       }
     } finally {
       promptCounted();
+      if (isBranchAction) this.branchActionPending = false;
       if (tracksMutation) this.activeMutatingCommands = Math.max(0, this.activeMutatingCommands - 1);
       // A command can change what a footer reads with no session event to say so: pi tells only
       // the extensions of a model picked while idle (`model_select`).
@@ -2074,6 +2126,7 @@ export class AgentSessionWrapper {
       if (admissionGeneration !== this.promptAdmissionGeneration) {
         throw refusal("Message recalled before admission; it was not sent.", 409);
       }
+      assertPromptBranch(this.inner.sessionManager, command.expectedBranchId);
       // A steer or follow-up joins the run beside a `!` command, as pi's TUI
       // queues it; only a prompt that would start a run waits for the command.
       if (this.shellRunning && !(command.streamingBehavior && this.inner.isStreaming)) {
@@ -2167,7 +2220,13 @@ export class AgentSessionWrapper {
         // rejected prompt never calls this and rejects `prompt` instead.
         preflightResult: (disposition) => {
           this.guardPromptPreflight(disposition, stopGeneration);
-          if (disposition === "started") this.recordModelOnBranch();
+          if (disposition === "started") {
+            // Only the admitted prompt owns the next user delivery. A
+            // competing request or queued follow-up must not replace it.
+            const id = command.editSubmissionId;
+            this.startedEditId = typeof id === "string" && id.length <= 64 ? id : undefined;
+            this.recordModelOnBranch();
+          }
           acceptPreflight();
         },
       });
@@ -2337,8 +2396,11 @@ export class AgentSessionWrapper {
       const newSessionId = forkedManager.getSessionId();
       cacheSessionPath(newSessionId, newSessionFile);
       invalidateSessionListCache();
+      // The copy can start on a managed branch, even if the source has
+      // since moved elsewhere. Address its draft using the copied path.
+      const newBranchId = buildBranchBook(forkedManager.getEntries(), forkedManager.getLeafId())?.current;
       if (!keepSource) await this.shutdownAfterSessionReplacement("fork");
-      return { cancelled: false, newSessionId };
+      return { cancelled: false, newSessionId, ...(newBranchId && newBranchId !== "root" ? { newBranchId } : {}) };
     });
   }
 

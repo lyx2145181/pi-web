@@ -41,7 +41,7 @@ const outcomes = {
 };
 
 // Notices show their translation keys.
-async function setup({ fresh = false, context, isReadingHistory, leafId = null, tree = [] } = {}) {
+async function setup({ fresh = false, context, isReadingHistory, leafId = null, tree = [], viewedBranch } = {}) {
   const t = (key) => key;
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
   const sid = fresh ? "s1" : "A";
@@ -58,6 +58,7 @@ async function setup({ fresh = false, context, isReadingHistory, leafId = null, 
     contextReads: [],
     context: context ?? (fresh ? { messages: [], entryIds: [] } : { messages: [earlier], entryIds: ["e1"] }),
     branchContext: null,
+    currentBranch: viewedBranch,
     leafId,
     tree,
     leafChange: null,
@@ -97,7 +98,7 @@ async function setup({ fresh = false, context, isReadingHistory, leafId = null, 
       // The revision follows the file, as the server's: a prompt that never
       // arrived leaves it unchanged, and the hook then keeps its view's messages.
       const snapshotRevision = `r:${server.context.entryIds.join(",")}`;
-      const snapshot = json({ sessionId: sid, filePath: `/${sid}.jsonl`, leafId: server.leafId, tree: server.tree, treeFormat: "summary", snapshotRevision, context: { oldestEntryId: null, hasMore: false, ...server.context } });
+      const snapshot = json({ sessionId: sid, filePath: `/${sid}.jsonl`, leafId: server.leafId, tree: server.tree, treeFormat: "summary", snapshotRevision, ...(viewedBranch ? { branchBook: { current: server.currentBranch } } : {}), context: { oldestEntryId: null, hasMore: false, ...server.context } });
       const gate = server.holdSummary;
       if (gate?.leafId === server.leafId) {
         gate.started.resolve();
@@ -115,6 +116,9 @@ async function setup({ fresh = false, context, isReadingHistory, leafId = null, 
       }
       if (command.type !== "prompt") return json({ success: true, data: null });
       prompts.push(command);
+      if (command.expectedBranchId !== undefined && command.expectedBranchId !== server.currentBranch) {
+        return json({ error: "The session branch has changed; the message was not sent", code: "prompt_rejected", accepted: false }, 409);
+      }
       if (command.message === "previous") return json({ success: true, data: null });
       await server.response.promise;
       return outcomes[server.outcome]();
@@ -358,6 +362,120 @@ for (const mode of ["steer", "followUp"]) {
       assert.deepEqual(env.notices(), [["error", "Rejected by the server"]]);
     });
   });
+
+  test(`${mode}: a stale tab cannot queue its draft onto the new branch`, async () => {
+    await withSetup({ viewedBranch: "old-branch" }, async (env) => {
+      env.server.currentBranch = "new-branch";
+      await env.emit({ type: "agent_start" });
+      await env.emit({ type: "message_end", message: { role: "user", content: "other tab's question", timestamp: 10 } });
+      await env.emit({ type: "user_message_entry", entryId: "other-tab-entry", timestamp: 10, branchId: "new-branch" });
+      env.server.response.resolve();
+      env.server.outcome = "accepted";
+      await env.hook.result.handlePromptWithStreamingBehavior("queued draft", mode, [image]);
+      env.hook.flush();
+      assert.equal(env.prompts[0].expectedBranchId, "old-branch");
+      assert.equal(env.prompts[0].streamingBehavior, mode);
+      const key = "branch:A:old-branch";
+      try {
+        assert.deepEqual(getDraft(key), { value: "queued draft", images: restoredImages });
+        assert.deepEqual(env.notices(), [["error", "The session branch has changed; the message was not sent"]]);
+        assert.equal(getDraft("branch:A:new-branch"), null);
+      } finally {
+        clearDraft(key);
+      }
+    });
+  });
+
+  test(`${mode}: another page's delivery does not claim an outstanding edit`, async () => {
+    const old = { role: "user", content: "old", timestamp: 3 };
+    const env = await setup({ viewedBranch: "root", leafId: "a2", context: {
+      messages: [earlier, reply("first answer"), old, reply("second answer")], entryIds: ["e1", "a1", "e2", "a2"],
+    } });
+    try {
+      env.server.branchContext = { messages: [earlier, reply("first answer")], entryIds: ["e1", "a1"] };
+      env.chatInputRef.current = { prepareMessageReplacement: () => () => true };
+      await env.hook.result.handleEditContent(old, "e2");
+      env.chatInputRef.current = null;
+      env.hook.flush();
+      const sending = env.hook.result.handleSend("same edit");
+      await settle();
+      assert.equal(env.prompts.length, 1);
+      env.server.running = true;
+      await env.emit({ type: "agent_start" });
+      await env.emit({ type: "message_end", message: { role: "user", content: "same edit", timestamp: 10 } });
+      await env.emit({ type: "user_message_entry", entryId: "other", timestamp: 10, branchId: "other", editSubmissionId: "other-tab" });
+      assert.equal(env.hook.result.composerDraftKey, "A");
+      env.server.outcome = "rejected";
+      env.server.response.resolve();
+      await sending;
+      env.hook.flush();
+      assert.equal(env.hook.result.composerDraftKey, "A");
+      env.server.currentBranch = "other";
+      await env.hook.result.handlePromptWithStreamingBehavior("do not cross", mode, [image]);
+      env.hook.flush();
+      assert.equal(env.prompts.at(-1).expectedBranchId, "root");
+      assert.equal(getDraft("branch:A:other"), null);
+    } finally {
+      env.server.response.resolve();
+      env.teardown();
+    }
+  });
+
+  for (const deliveredText of ["rewritten question", "expanded by input extension"]) {
+    test(`${mode}: editing the previous turn lets this page queue after delivery of "${deliveredText}"`, async () => {
+      const oldQuestion = { role: "user", content: "second question", timestamp: 3 };
+      const firstAnswer = reply("first answer");
+      const env = await setup({ viewedBranch: "root", leafId: "a2", context: {
+        messages: [earlier, firstAnswer, oldQuestion, reply("second answer")], entryIds: ["e1", "a1", "e2", "a2"],
+      } });
+      // The route can start at an SDK setting before the delivered user entry.
+      const branchId = "new-setting-entry";
+      const key = `branch:A:${branchId}`;
+      try {
+        env.server.branchContext = { messages: [earlier, firstAnswer], entryIds: ["e1", "a1"] };
+        env.chatInputRef.current = { prepareMessageReplacement: () => () => true };
+        await env.hook.result.handleEditContent(oldQuestion, "e2");
+        env.chatInputRef.current = null;
+        env.hook.flush();
+        assert.equal(env.hook.result.editEntryId, "e2");
+        env.server.outcome = "accepted";
+        env.server.response.resolve();
+        await env.hook.result.handleSend("rewritten question");
+        assert.equal(env.prompts[0].message, "rewritten question");
+        env.server.currentBranch = branchId;
+        env.server.running = true;
+        await env.emit({ type: "agent_start" });
+        await env.emit({ type: "message_end", message: { role: "user", content: deliveredText, timestamp: 10 } });
+        const { editSubmissionId } = env.prompts[0];
+        assert.ok(editSubmissionId);
+        await env.emit({ type: "user_message_entry", entryId: "rewritten-user-entry", timestamp: 10, branchId, editSubmissionId });
+        const enqueue = env.hook.result[mode === "steer" ? "handleSteer" : "handleFollowUp"];
+        await enqueue("queued for my edit");
+        env.hook.flush();
+        assert.equal(env.prompts[1]?.expectedBranchId, branchId);
+        assert.equal(env.prompts[1]?.streamingBehavior, mode);
+        assert.deepEqual(env.notices(), []);
+        assert.equal(env.hook.result.composerDraftKey, key);
+
+        env.server.currentBranch = "other-tab-route";
+        await enqueue("stale draft", [image]);
+        env.hook.flush();
+        assert.equal(env.prompts[2]?.expectedBranchId, branchId);
+        assert.deepEqual(getDraft(key), { value: "stale draft", images: restoredImages });
+        assert.equal(getDraft("A"), null);
+        assert.equal(getDraft("branch:A:other-tab-route"), null);
+        assert.deepEqual(env.notices(), [["error", "The session branch has changed; the message was not sent"]]);
+
+        // A new published summary takes over from the live edit route.
+        await env.emit({ type: "agent_end" });
+        assert.equal(env.hook.result.composerDraftKey, "branch:A:other-tab-route");
+        assert.equal(getDraft(key)?.value, "stale draft");
+      } finally {
+        clearDraft(key);
+        env.teardown();
+      }
+    });
+  }
 
   test(`${mode}: an accepted prompt leaves the draft typed since alone`, async () => {
     await withSetup({}, async (env) => {

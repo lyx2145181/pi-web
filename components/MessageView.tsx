@@ -3,6 +3,7 @@
 import { Fragment, memo, useCallback, useState, useRef, useEffect, useMemo, type CSSProperties, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import { MarkdownBody } from "./MarkdownBody";
+import { BranchAnswerActions, BranchAnswerBody, BranchTranscriptPaths } from "./BranchActions";
 import { SessionReferenceBlock } from "./SessionReferenceBlock";
 import { EXPANDABLE_TITLE_STYLE, ExpandableBlock } from "./ExpandableBlock";
 import { splitSessionReferences } from "@/lib/session-reference-block";
@@ -876,13 +877,13 @@ function AssistantMessageView({
         tps={isStreaming ? tps : null}
       />
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <BranchAnswerBody entryId={!isStreaming && textContent ? entryId : undefined}>
         {/* Not keyed by the entry id: a message of this run gets one when the file is
             read again, and its blocks keep their state across that read (#1184). */}
         {blockItems.map(({ block, originalIndex }) => (
           <BlockView key={originalIndex} block={block} searchTarget={block === searchBlock} toolResults={toolResults} toolsNotRun={aborted || providerError !== null} isStreaming={isStreaming} streamingDuration={streamingDurations.get(originalIndex) ?? (block.type === "thinking" ? thinkingDurationFromFile : undefined)} toolCallDurations={toolCallDurations} toolCallStarts={toolCallStarts} stepStartedAt={recordedMs(message.timestamp)} toolClocks={toolClocks} cwd={cwd} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} sessionId={sessionId} entryId={entryId} blockIndex={originalIndex} />
         ))}
-      </div>
+      </BranchAnswerBody>
 
       {providerError && (
         <div
@@ -954,7 +955,7 @@ function AssistantMessageView({
       )}
 
       <div style={{
-        display: "flex", alignItems: "center", gap: 8, marginTop: 4,
+        display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8, marginTop: 4,
       }}>
         {stats.length > 0 && !isStreaming && (
           // One item per count: a single space at 11px ran them together. The
@@ -968,10 +969,12 @@ function AssistantMessageView({
         {textContent && !isStreaming && (
           <MessageCopyButton text={stripAnsi(textContent)} visible={hovered} />
         )}
+        {entryId && textContent && !isStreaming && <BranchAnswerActions entryId={entryId} answer={textContent} />}
         {time && !isStreaming && (
           <span style={{ fontSize: 10, color: "var(--text-dim)", marginLeft: "auto", whiteSpace: "nowrap" }}>{time}</span>
         )}
       </div>
+      {entryId && textContent && !isStreaming && <BranchTranscriptPaths entryId={entryId} />}
     </div>
   );
 }

@@ -10,7 +10,7 @@ const shimPath = fileURLToPath(new URL("./__fixtures__/react-hook-shim.mjs", imp
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true, alias: { react: shimPath } });
 const { renderHook } = await import(pathToFileURL(shimPath).href);
 const { useAgentSession } = await jiti.import("./useAgentSession.ts");
-const { flushStoredDrafts, setDraft } = await jiti.import("@/lib/draft-store");
+const { clearDraft, flushStoredDrafts, setDraft } = await jiti.import("@/lib/draft-store");
 
 const values = new Map();
 const storage = {
@@ -77,6 +77,77 @@ test("a pending history edit keeps the session's draft out of storage until it i
   assert.equal(storedText(), "rewritten again", "a cancelled edit leaves an ordinary draft");
   again.unmount();
 });
+
+for (const [route, discard] of [["root", true], ["alternate", true], ["alternate", false]]) {
+  test(`reopening ${route} only restores edits with a surviving draft (discard: ${discard})`, async (t) => {
+    const sid = `edit-${route}-${discard}`;
+    const key = route === "root" ? sid : `branch:${sid}:${route}`;
+    const message = { role: "user", content: "old message", timestamp: 1 };
+    const commands = [];
+    const OriginalEventSource = globalThis.EventSource;
+    globalThis.EventSource = class extends OriginalEventSource {
+      constructor() {
+        super();
+        queueMicrotask(() => {
+          if (this.readyState === 2) return;
+          this.readyState = 1;
+          this.onmessage?.({ data: JSON.stringify({ type: "connected", sessionId: sid }) });
+        });
+      }
+    };
+    t.after(() => { globalThis.EventSource = OriginalEventSource; });
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+      if (url.startsWith("/api/models")) return json({ models: {}, modelList: [] });
+      if (url.startsWith(`/api/sessions/${sid}?`)) return json({
+        sessionId: sid, filePath: `/${sid}.jsonl`, leafId: "old", tree: [], treeFormat: "summary",
+        snapshotRevision: "r", branchBook: { current: route },
+        context: { messages: [message], entryIds: ["old"], oldestEntryId: null, hasMore: false },
+      });
+      if (options?.body) commands.push(JSON.parse(options.body));
+      return json({ success: true, data: { cancelled: true }, running: false, state: { isStreaming: false } });
+    });
+    const props = {
+      session: { id: sid, cwd: "/project", path: `/${sid}.jsonl`, name: sid },
+      newSessionCwd: null, newSessionDraftKey: null, t: (key) => key,
+      chatInputRef: { current: { prepareMessageReplacement: () => () => true } },
+    };
+    const first = renderHook(useAgentSession, props);
+    await settle();
+    first.flush();
+    assert.equal(first.result.composerDraftKey, key);
+    await first.result.handleEditContent(message, "old");
+    setDraft(key, { value: "rewritten", images: [] });
+    first.flush();
+    assert.equal(first.result.editEntryId, "old");
+    if (discard) clearDraft(key);
+    first.unmount();
+
+    // Switching tabs remounts ChatWindow when returning to this session.
+    const reopened = renderHook(useAgentSession, props);
+    t.after(() => {
+      reopened.result.cancelEdit?.();
+      reopened.unmount();
+      clearDraft(key);
+    });
+    await settle();
+    reopened.flush();
+    assert.equal(reopened.result.editEntryId, discard ? null : "old");
+    if (!discard) return;
+
+    setDraft(key, { value: "unrelated message", images: [] });
+    reopened.rerender();
+    // Make a resurrected edit observable at the RPC boundary, not just in the banner.
+    props.chatInputRef.current = null;
+    await reopened.result.handleSend("unrelated message");
+    assert.equal(commands.some(({ type }) => type === "navigate_tree"), false);
+    assert.equal(reopened.result.editEntryId, null);
+    assert.equal(commands.find(({ type }) => type === "prompt")?.message, "unrelated message");
+    assert.equal(commands.find(({ type }) => type === "prompt")?.expectedBranchId, route);
+    setDraft(key, { value: "ordinary draft", images: [] });
+    flushStoredDrafts();
+    assert.equal(JSON.parse(values.get(`pi-web:draft:${key}`))?.text, "ordinary draft");
+  });
+}
 
 const textMessage = { role: "user", content: "text edit", timestamp: 1 };
 const imageMessage = {

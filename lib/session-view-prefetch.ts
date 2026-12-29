@@ -18,6 +18,7 @@ export interface SessionViewRead {
   tree: unknown;
   leafId: string | null;
   labels?: Record<string, string>;
+  branchBook?: SessionViewSnapshot["branchBook"];
   context: {
     messages: AgentMessage[];
     entryIds?: string[];
@@ -53,6 +54,7 @@ export function snapshotOfSessionRead(sessionId: string, read: SessionViewRead):
     hasMore: read.context.hasMore,
     turnsBefore: read.context.turnsBefore ?? 0,
     summaryTree: read.tree,
+    ...(read.branchBook ? { branchBook: read.branchBook } : {}),
     ...(read.labels ? { labels: read.labels } : {}),
     thinkingLevel: read.context.thinkingLevel,
     model: read.context.model,

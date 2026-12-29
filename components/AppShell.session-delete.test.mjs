@@ -3,8 +3,12 @@ import { readFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import test from "node:test";
 import vm from "node:vm";
+import { createJiti } from "jiti";
+
+const { clearDraft, getDraft, newSessionDraftKeyFor, rekeyDraft, setDraft } = await createJiti(import.meta.url, { tsconfigPaths: true }).import("../lib/draft-store.ts");
 
 const source = await readFile(new URL("./AppShell.tsx", import.meta.url), "utf8");
+const chatWindow = await readFile(new URL("./ChatWindow.tsx", import.meta.url), "utf8");
 
 function handleSessionDeletedBody() {
   const start = source.indexOf("  const handleSessionDeleted = useCallback");
@@ -55,43 +59,80 @@ function runHandleSessionDeleted(capturedSelectedSession, active) {
 }
 
 // Runs handleSessionEnded with `shown` the main chat's session; handleSessionDeleted
-// gives it a fresh composer whose draft key is `new:fresh:/project`.
-function runHandleSessionEnded(sessionId, shown) {
+// gives it a fresh composer whose draft key is the same one the input reads.
+function runHandleSessionEnded(sessionId, shown, sourceDraftKey, { liveDraft } = {}) {
   assert.match(source, /onSessionEnded=\{handleSessionEnded\}/);
   const start = source.indexOf("  const handleSessionEnded = useCallback");
   const end = source.indexOf("  // The Agents switcher's Delete", start);
+  const forwardStart = chatWindow.indexOf("  const completeSessionEnd = useCallback");
+  const forwardEnd = chatWindow.indexOf("\n\n  const {", forwardStart);
+  assert.ok(forwardStart >= 0 && forwardEnd > forwardStart);
+  assert.match(chatWindow, /onSessionEnded: completeSessionEnd/);
   const state = { deleted: [], closed: [], moved: [] };
   const activeNewSessionDraftKeyRef = { current: null };
+  const freshKey = newSessionDraftKeyFor("fresh", "/project");
+  const moveDraft = (from, to, draft) => {
+    state.moved.push([from, to]);
+    return rekeyDraft(from, to, draft);
+  };
   const context = vm.createContext({
     useCallback: (callback) => callback,
     selectedSessionRef: { current: { id: shown } },
     activeNewSessionDraftKeyRef,
-    chatInputRef: { current: { rekeyDraft: (from, to) => state.moved.push([from, to]) } },
-    rekeyDraft: () => assert.fail("the composer's own rekey keeps its live text"),
+    chatInputRef: { current: liveDraft ? {
+      getDraftKey: () => sourceDraftKey,
+      rekeyDraft: (from, to) => moveDraft(from, to, liveDraft),
+    } : null },
+    // A mounted input may already have rekeyed before the route render commits.
+    displayedDraftKeyRef: { current: liveDraft ? sessionId : sourceDraftKey },
+    rekeyDraft: moveDraft,
     handleSessionDeleted: (id) => {
       state.deleted.push(id);
-      if (id === shown) activeNewSessionDraftKeyRef.current = "new:fresh:/project";
+      if (id === shown) activeNewSessionDraftKeyRef.current = freshKey;
     },
     handleCloseFileTab: (id) => state.closed.push(id),
   });
   vm.runInContext(stripTypeScriptTypes(`${source.slice(start, end)}
-    handleSessionEnded(${JSON.stringify(sessionId)});
+    const onSessionEnded = handleSessionEnded;
+    ${chatWindow.slice(forwardStart, forwardEnd)}
+    completeSessionEnd(${JSON.stringify(sessionId)});
   `), context);
+  state.freshDraft = getDraft(freshKey);
+  clearDraft(freshKey);
   return state;
 }
 
 test("an extension's session end leaves the session and closes only its panel", () => {
-  const state = runHandleSessionEnded("side-session", "main-session");
+  const state = runHandleSessionEnded("side-session", "main-session", "branch:side-session:branch-b");
   assert.deepEqual(state.deleted, ["side-session"]);
   assert.deepEqual(state.closed, ["agent:side-session"]);
   assert.deepEqual(state.moved, [], "the main chat's draft stays");
 });
 
 test("the main chat's session ending, or deleted elsewhere, hands its draft to the fresh composer", () => {
-  const state = runHandleSessionEnded("main-session", "main-session");
+  const draft = { value: "root text", images: [] };
+  const state = runHandleSessionEnded("main-session", "main-session", "main-session", { liveDraft: draft });
   assert.deepEqual(state.deleted, ["main-session"]);
   assert.deepEqual(state.moved, [["main-session", "new:fresh:/project"]]);
+  assert.deepEqual(state.freshDraft, draft);
 });
+
+for (const mounted of [true, false]) {
+  test(`a child branch ending hands off only its ${mounted ? "live" : "stored"} draft`, (t) => {
+    const branchKey = "branch:main-session:branch-b";
+    const branchDraft = { value: "child text", images: [{ data: "aW1n", mimeType: "image/png" }] };
+    const rootDraft = { value: "unrelated root text", images: [] };
+    t.after(() => { clearDraft("main-session"); clearDraft(branchKey); });
+    setDraft("main-session", rootDraft);
+    setDraft(branchKey, mounted ? { value: "older text", images: [] } : branchDraft);
+    const state = runHandleSessionEnded("main-session", "main-session", branchKey, {
+      liveDraft: mounted ? branchDraft : undefined,
+    });
+    assert.deepEqual(state.freshDraft, branchDraft);
+    assert.equal(getDraft(branchKey), null);
+    assert.deepEqual(getDraft("main-session"), rootDraft);
+  });
+}
 
 test("a delete completing after the user navigated away keeps the new chat", () => {
   const deleting = { id: "gone-session", cwd: "/project-a", projectKey: "/project-a" };
@@ -126,7 +167,7 @@ test("a side chat's stored draft goes only once its delete succeeded", async () 
     const context = vm.createContext({
       useCallback: (callback) => callback,
       deleteFamilyMember: async () => refusal,
-      clearDraft: (id) => cleared.push(id),
+      clearSessionDrafts: (id) => cleared.push(id),
       handleCloseFileTab() {},
       selectedSessionRef: { current: null },
       handleSelectSession() {},

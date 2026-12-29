@@ -27,6 +27,10 @@ const PARKED_NEW_SESSION_PREFIX = "parked-new:";
 /** AppShell's fresh composer key: `new:<draftId>:<cwd>`. */
 const NEW_SESSION_PREFIX = "new:";
 
+export function routeDraftKey(sid: string, routeId?: string): string {
+  return !routeId || routeId === "root" ? sid : `branch:${sid}:${routeId}`;
+}
+
 /** Where a fresh composer's draft waits once the page leaves it; the next fresh composer in that cwd takes it back. */
 export function parkedNewSessionDraftKey(cwd: string): string {
   return `${PARKED_NEW_SESSION_PREFIX}${cwd}`;
@@ -282,6 +286,25 @@ export function clearDraft(key: string): void {
   if (storedDraftKey(key) === key) seededKeys.add(key);
   drafts.delete(key);
   removeStoredDraft(key);
+}
+
+/** Deletes the session's drafts, including branch drafts never opened in this page. */
+export function clearSessionDrafts(sid: string): void {
+  const prefix = `branch:${sid}:`;
+  clearDraft(sid);
+  for (const key of drafts.keys()) {
+    if (key.startsWith(prefix)) clearDraft(key);
+  }
+
+  const storage = getBrowserStorage();
+  if (!storage) return;
+  try {
+    for (const key of storedDraftKeys(storage)) {
+      if (key.startsWith(STORAGE_PREFIX + prefix)) clearDraft(key.slice(STORAGE_PREFIX.length));
+    }
+  } catch {
+    // Storage is best-effort; memory and pending writes were already cleared.
+  }
 }
 
 export function mergeRestoredSubmissionText(submitted: string, current: string): string {

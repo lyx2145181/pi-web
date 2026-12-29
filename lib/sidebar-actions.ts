@@ -16,7 +16,7 @@
  */
 
 import type { MessageKey } from "./i18n/types";
-import { clearDraft } from "./draft-store";
+import { clearSessionDrafts } from "./draft-store";
 import type { SessionFamily } from "./session-family";
 import { projectNameOf, type SidebarFamilyStatus, type SidebarProject, type SidebarRow } from "./session-tree";
 import type { SessionUiStateRequest } from "./session-ui-state-shared";
@@ -170,7 +170,7 @@ export async function deleteSessionFamily(
 ): Promise<void> {
   const session = family.root;
   const res = await fetchImpl(`/api/sessions/${encodeURIComponent(session.id)}`, { method: "DELETE" });
-  if (res.ok) [session, ...family.subagents].forEach((member) => clearDraft(member.id));
+  if (res.ok) [session, ...family.subagents].forEach((member) => clearSessionDrafts(member.id));
   onDeleted?.(session.id);
 }
 

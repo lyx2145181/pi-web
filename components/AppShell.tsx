@@ -25,6 +25,7 @@ import { dropDeletedFileTabs, movedFilePath, openFileTab, retargetFileTabId, ret
 import { dropFileDrafts, endFileDraft, hasUnsavedFileDraft, moveFileDrafts } from "@/lib/file-drafts";
 import { SettingsSectionIcon } from "./SettingsSectionIcon";
 import type { ProjectTrustFailure } from "./ProjectTrustDialog";
+import { BranchPanel } from "./BranchPanel";
 import { BranchNavigator, hasSessionBranches } from "./BranchNavigator";
 import { AgentMiniStrip } from "./AgentMiniStrip";
 import { AgentSessionPanel, sessionTitle } from "./AgentSessionPanel";
@@ -58,7 +59,7 @@ import { SIDEBAR_SETTLE_MS, sidebarOpenAtBreakpoint, sidebarSearchQuery, toggleS
 import { forgetRequestedCwd } from "@/lib/forget-requested-cwd";
 import { clearTabOpenSession, getTabOpen, setTabOpenNewSession, setTabOpenSession } from "@/lib/tab-session";
 import { mergeCatalogRow } from "./session-catalog-helpers";
-import { clearDraft, getDraft, newSessionDraftKeyFor, parkedNewSessionDraftKey, rekeyDraft } from "@/lib/draft-store";
+import { clearSessionDrafts, getDraft, newSessionDraftKeyFor, parkedNewSessionDraftKey, rekeyDraft } from "@/lib/draft-store";
 import {
   contextForCwd,
   type NewSessionContext,
@@ -429,7 +430,7 @@ export function AppShell() {
   const toolbarFeedRef = useRef(toolbarFeed);
   toolbarFeedRef.current = toolbarFeed;
   const {
-    branchTree, branchActiveLeafId, branchLabels, branchSwitchLocked,
+    branchControls, branchOpenRequest, branchTree, branchActiveLeafId, branchLabels, branchSwitchLocked,
     systemPrompt, systemTools, systemInfoLoading,
     sessionStats, contextUsage, hasTurns,
   } = useSyncExternalStore(
@@ -437,7 +438,9 @@ export function AppShell() {
     () => toolbarFeed?.getState() ?? EMPTY_CHAT_TOOLBAR_STATE,
     () => EMPTY_CHAT_TOOLBAR_STATE,
   );
-  const sessionHasBranches = hasSessionBranches(branchTree);
+  const useBranchPanel = branchControls && !branchControls.book.nativeNavigation;
+  const sessionHasBranches = !!branchControls || hasSessionBranches(branchTree);
+  const branchName = branchControls?.book.routes.find(r => r.id === branchControls.book.current)?.name;
 
   const handleBranchLeafChange = useCallback((leafId: string | null) => {
     toolbarFeedRef.current?.changeLeaf(leafId);
@@ -480,6 +483,9 @@ export function AppShell() {
 
   // Single active panel — only one dropdown open at a time
   const [activeTopPanel, setActiveTopPanel] = useState<TopPanel | null>(null);
+  useEffect(() => {
+    if (branchOpenRequest) setActiveTopPanel("branches");
+  }, [branchOpenRequest]);
   const [topPanelPos, setTopPanelPos] = useState<{ top: number; left: number; width: number } | null>(null);
 
   useEffect(() => {
@@ -1716,15 +1722,15 @@ export function AppShell() {
 
   // An extension's ctx.shutdown() ended the session's runtime, as pi quits: leave it the
   // way a deleted session is left (the refreshed list shows whether its file remains).
-  const handleSessionEnded = useCallback((sessionId: string) => {
+  const handleSessionEnded = useCallback((sessionId: string, sourceDraftKey?: string) => {
     const shown = selectedSessionRef.current?.id === sessionId;
     handleSessionDeleted(sessionId);
     // Ended or deleted elsewhere: what was typed there goes to the fresh composer in its place.
     const draftKey = activeNewSessionDraftKeyRef.current;
-    if (shown && draftKey) {
+    if (shown && sourceDraftKey && draftKey) {
       const input = chatInputRef.current;
-      if (input) input.rekeyDraft(sessionId, draftKey);
-      else rekeyDraft(sessionId, draftKey);
+      if (input) input.rekeyDraft(sourceDraftKey, draftKey);
+      else rekeyDraft(sourceDraftKey, draftKey);
     }
     handleCloseFileTab(`agent:${sessionId}`);
   }, [handleSessionDeleted, handleCloseFileTab]);
@@ -1736,7 +1742,7 @@ export function AppShell() {
   const handleDeleteFamilyMember = useCallback(async (sessionId: string, root: SessionInfo): Promise<string | null> => {
     const result = await deleteFamilyMember(sessionId);
     if (result) return result.error;
-    clearDraft(sessionId);
+    clearSessionDrafts(sessionId);
     handleCloseFileTab(`agent:${sessionId}`);
     if (selectedSessionRef.current?.id === sessionId) {
       handleSelectSession(root);
@@ -2292,7 +2298,7 @@ export function AppShell() {
             type="button"
             data-top-panel-button="branches"
             onClick={() => toggleTopPanel("branches", mobile)}
-            title={translate("i18n.branches")}
+            title={branchName ? translate("i18n.branches") + " · " + branchName : translate("i18n.branches")}
             aria-label={translate("i18n.branches")}
             aria-pressed={activeTopPanel === "branches"}
             style={{
@@ -2901,12 +2907,22 @@ export function AppShell() {
               locked={branchSwitchLocked}
               inline
               containerRef={topBarRef}
-              open={activeTopPanel === "branches"}
+              open={!useBranchPanel && activeTopPanel === "branches"}
               hasSession={showChat}
             />
           )}
           {/* Top panel dropdown — shared, only one active at a time */}
-          {activeTopPanel && topPanelPos && (
+          {activeTopPanel === "branches" && topPanelPos && useBranchPanel && (
+            <div className="branch-panel-host motion-open-down" style={{
+              position: "fixed", top: topPanelPos.top, left: topPanelPos.left,
+              maxWidth: topPanelPos.width, width: "max-content", zIndex: 500,
+            }}>
+              <PanelErrorBoundary>
+                <BranchPanel controls={branchControls} onClose={() => setActiveTopPanel(null)} />
+              </PanelErrorBoundary>
+            </div>
+          )}
+          {activeTopPanel && activeTopPanel !== "branches" && topPanelPos && (
             <div key={activeTopPanel} className="motion-open-down" style={{
               position: "fixed",
               top: topPanelPos.top,

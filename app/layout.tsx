@@ -10,6 +10,8 @@ import "./sidebar-menu.css";
 import "./debug-panel.css";
 import "./system-panels.css";
 import "./session-info.css";
+import "./branch-panel.css";
+import "./branch-actions.css";
 
 const notoSansMono = Noto_Sans_Mono({
   // Only what every page preloads. The other subsets stay in the font's CSS by `unicode-range`:

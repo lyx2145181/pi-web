@@ -14,6 +14,7 @@ import { getLiveRpcSession, renameRpcSession, subagentDisplayStatus } from "@/li
 import { isBlankUserMessage } from "@/lib/message-display";
 import { projectTreeForResponse, toSummaryTree } from "@/lib/project-tree";
 import { readEntryLabels } from "@/lib/entry-labels";
+import { buildBranchBook } from "@/lib/branch-routes";
 import { computeSessionTotalActiveMs } from "@/lib/session-timing";
 import { computeSessionStats } from "@/lib/session-stats";
 import { startServerPerf } from "@/lib/perf";
@@ -63,6 +64,7 @@ export async function GET(
       : projectTreeForResponse(sm.getTree());
     // Beside the tree, not in it: the projection folds an entry into its chain, and the summary keeps no labels.
     const labels = readEntryLabels(entries, (entryId) => sm.getLabel(entryId));
+    const branchBook = buildBranchBook(entries, leafId ?? null, labels);
     perf?.span("tree");
     const deferThinking = searchParams.has("deferThinking");
     const deferToolResultImages = searchParams.has("deferMedia");
@@ -144,39 +146,23 @@ export async function GET(
       transient: !filePath || !existsSync(filePath),
     }]))[0] : null;
 
-    return perf?.attach(NextResponse.json(
-      {
-        sessionId: id,
-        filePath,
-        info,
-        leafId,
-        tree,
-        ...(summaryTree ? { treeFormat: "summary" as const } : {}),
-        snapshotRevision,
-        context,
-        stats,
-        totalActiveMs,
-        ...(labels ? { labels } : {}),
-        ...(toolNames !== undefined ? { toolNames } : {}),
-        ...(wrapperRebuilt ? { wrapperRebuilt: true } : {}),
-      },
-    )) ?? NextResponse.json(
-      {
-        sessionId: id,
-        filePath,
-        info,
-        leafId,
-        tree,
-        ...(summaryTree ? { treeFormat: "summary" as const } : {}),
-        snapshotRevision,
-        context,
-        stats,
-        totalActiveMs,
-        ...(labels ? { labels } : {}),
-        ...(toolNames !== undefined ? { toolNames } : {}),
-        ...(wrapperRebuilt ? { wrapperRebuilt: true } : {}),
-      },
-    );
+    const response = NextResponse.json({
+      sessionId: id,
+      filePath,
+      info,
+      leafId,
+      tree,
+      ...(summaryTree ? { treeFormat: "summary" as const } : {}),
+      snapshotRevision,
+      context,
+      stats,
+      totalActiveMs,
+      ...(labels ? { labels } : {}),
+      ...(branchBook ? { branchBook } : {}),
+      ...(toolNames !== undefined ? { toolNames } : {}),
+      ...(wrapperRebuilt ? { wrapperRebuilt: true } : {}),
+    });
+    return perf?.attach(response) ?? response;
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }

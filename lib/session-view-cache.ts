@@ -29,6 +29,7 @@ export interface SessionViewSnapshot {
 	summaryTree?: unknown;
 	/** pi's entry labels, by the id of the entry each marks, when the session has any. */
 	labels?: Record<string, string>;
+	branchBook?: import("./branch-routes").BranchBook;
 	thinkingLevel: string;
 	model: { provider: string; modelId: string } | null;
 	stats?: unknown;

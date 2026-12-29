@@ -52,6 +52,7 @@ import { DismissButton } from "./DismissButton";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useEnterSendMode } from "@/hooks/useEnterSendMode";
 import { useI18n } from "@/hooks/useI18n";
+import { BranchLocationHint, ComposerBranchButton } from "./BranchActions";
 import { useChatAppearance } from "@/hooks/useChatAppearance";
 import { useFontPreferences } from "@/hooks/useFontPreferences";
 import type { ToolPreset } from "@/lib/tool-presets";
@@ -198,6 +199,7 @@ export interface ChatInputHandle {
   prepareMessageReplacement: () => ((message: UserMessage) => boolean) | undefined;
   prependText: (text: string) => void;
   addImages: (files: File[]) => void;
+  getDraftKey: () => string | undefined;
   rekeyDraft: (previousKey: string, nextKey: string) => void;
   restoreSubmission: (text: string, images?: ChatDraftImage[], targetDraftKey?: string) => void;
   focus: () => void;
@@ -599,6 +601,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
   useImperativeHandle(ref, () => ({
     addSessionReference,
+    getDraftKey: () => draftKeyRef.current,
     setText(text: string) {
       const ta = textareaRef.current;
       if (!ta) {
@@ -707,9 +710,13 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       const currentDraft = {
         value: valueRef.current,
         images: attachedImagesRef.current.map(imageToDraftImage),
+        references: attachedReferencesRef.current,
       };
-      const moved = rekeyStoredDraft(previousKey, nextKey, currentDraft) ?? { value: "", images: [] };
+      const moved = rekeyStoredDraft(previousKey, nextKey, currentDraft) ?? { value: "", images: [], references: [] };
+      const movedReferences = moved.references ?? [];
       const unchanged = moved.value === currentDraft.value
+        && movedReferences.length === currentDraft.references.length
+        && movedReferences.every((reference, index) => reference.id === currentDraft.references[index]?.id)
         && moved.images.length === currentDraft.images.length
         && moved.images.every((image, index) => (
           image.data === currentDraft.images[index]?.data
@@ -721,7 +728,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       const movedImages = draftImagesToAttachedImages(moved.images);
       valueRef.current = moved.value;
       attachedImagesRef.current = movedImages;
+      attachedReferencesRef.current = movedReferences;
       setValue(moved.value);
+      setAttachedReferences(movedReferences);
       setAttachedImages((current) => {
         current.forEach(revokeImagePreview);
         return movedImages;
@@ -943,6 +952,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       setDraft(previousDraftKey, {
         value: valueRef.current,
         images: attachedImagesRef.current.map(imageToDraftImage),
+        references: attachedReferencesRef.current,
       });
     }
 
@@ -2551,6 +2561,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               </div>
             );
           })()}
+          <BranchLocationHint />
           <div
             className={stackedComposer ? undefined : "chat-composer-row"}
             style={{
@@ -2745,7 +2756,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 </button>
               )}
             </div>
-          ) : (
+          ) : (<>
+            <ComposerBranchButton />
             <button
               onClick={handleSend}
               disabled={!value.trim() && !attachedImages.length}
@@ -2775,7 +2787,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               </svg>
               {!isMobile && t("chat.send")}
             </button>
-          )}
+          </>)}
           </div>
         </div>
 

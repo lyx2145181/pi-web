@@ -1,0 +1,142 @@
+.branch-answer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-radius: 4px;
+}
+
+/* Keep branch UI out of transcript selections without affecting message text. */
+.branch-action,
+.branch-mark-error,
+.branch-transcript-divider,
+.branch-transcript-paths,
+.branch-location-hint {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.branch-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.branch-action:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+
+.branch-action:hover:not(:disabled) { background: var(--bg-hover); }
+.branch-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.branch-action svg { flex: none; width: 13px; height: 13px; }
+.branch-action-cut { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.branch-composer-button {
+  flex: none;
+  align-self: flex-end;
+  min-height: 34px;
+  padding-inline: 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.branch-composer-button svg { width: 15px; height: 15px; }
+.branch-answer-actions, .branch-mark-label, .branch-mark-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.branch-mark-label { color: var(--accent); max-width: min(100%, 22rem); }
+.branch-mark-label > button { justify-content: flex-start; }
+.branch-mark-label > button svg { fill: currentColor; }
+.branch-mark-options { position: relative; flex: none; color: var(--text-muted); }
+.branch-mark-options summary { list-style: none; }
+.branch-mark-options summary::-webkit-details-marker { display: none; }
+.branch-mark-menu {
+  position: absolute;
+  z-index: 2;
+  inset-block-start: 100%;
+  inset-inline-start: 0;
+  width: max-content;
+  display: grid;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  box-shadow: 0 4px 16px #0002;
+  color: var(--text);
+}
+
+.branch-mark-menu button { justify-content: flex-start; text-align: start; }
+.branch-mark-edit { flex-wrap: wrap; }
+.branch-mark-error { flex-basis: 100%; color: var(--danger); }
+.branch-mark-edit input {
+  flex: 1 1 10rem;
+  min-width: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-panel);
+  color: var(--text);
+}
+
+.branch-transcript-divider {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-block: 10px 12px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.branch-transcript-divider[data-current="true"] { color: var(--accent); }
+.branch-transcript-divider::before, .branch-transcript-divider::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+.branch-transcript-divider .branch-action { max-width: 80%; }
+.branch-transcript-paths { display: grid; justify-items: start; padding-inline-start: 18px; margin-block-start: 4px; color: var(--text-muted); font-size: 12px; }
+.branch-transcript-paths button { position: relative; }
+.branch-transcript-paths button::before {
+  content: "";
+  position: absolute;
+  inset-inline-end: 100%;
+  inset-block-start: 0;
+  width: 12px;
+  height: 50%;
+  border-inline-start: 1px solid var(--accent);
+  border-block-end: 1px solid var(--accent);
+  border-end-start-radius: 5px;
+}
+.branch-transcript-paths button:not(:last-child)::after { content: ""; position: absolute; inset-inline-start: -12px; inset-block: 50% 0; border-inline-start: 1px solid var(--accent); }
+
+.branch-location-hint { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; color: var(--text-muted); }
+.branch-location-hint button { flex: none; color: var(--accent); }
+
+@media (hover: hover) and (pointer: fine) {
+  .branch-answer-actions { opacity: 0; }
+  [data-message-role="assistant"]:hover .branch-answer-actions,
+  [data-message-role="assistant"]:focus-within .branch-answer-actions { opacity: 1; }
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  .branch-action { min-height: 34px; }
+  .branch-composer-button { width: 36px; height: 36px; padding: 0; }
+  .branch-composer-button > span { display: none; }
+  .branch-mark-edit input { font-size: 16px; }
+}
