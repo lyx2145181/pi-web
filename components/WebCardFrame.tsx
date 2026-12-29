@@ -8,6 +8,7 @@ import {
   WEB_CARD_READY_TIMEOUT_MS,
   WEB_CARD_THEME_VARIABLES,
   webCardShellHtml,
+  type WebCardDismissReason,
   type WebCardHostMessage,
   type WebCardSnapshot,
 } from "@/lib/web-card-shell";
@@ -66,7 +67,9 @@ function useAppTheme() {
   return theme;
 }
 
-export function WebCardFrame({ title, loadModule, tool, props, requestId, fill = false, onAnswer, onMessage, onFallBack, onFailed }: {
+export type WebCardDismissHandler = (reason: WebCardDismissReason) => void;
+
+export function WebCardFrame({ title, loadModule, tool, props, requestId, fill = false, onDismissReady, onAnswer, onMessage, onFallBack, onFailed }: {
   /** The frame's accessible name: the tool's or the command card's. */
   title: string;
   /** Fetches the module; a new function loads it again. */
@@ -77,6 +80,7 @@ export function WebCardFrame({ title, loadModule, tool, props, requestId, fill =
   requestId: string | null;
   /** Fill the container's height (a tab) instead of growing with the card. */
   fill?: boolean;
+  onDismissReady?: (handler: WebCardDismissHandler | null) => void;
   onAnswer: (requestId: string, value: unknown) => void;
   onMessage?: (requestId: string, message: unknown) => void;
   onFallBack: (requestId: string) => void;
@@ -88,6 +92,7 @@ export function WebCardFrame({ title, loadModule, tool, props, requestId, fill =
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const [code, setCode] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
+  const [handlesDismiss, setHandlesDismiss] = useState(false);
   const [height, setHeight] = useState(0);
   const [frameLoaded, setFrameLoaded] = useState(false);
   const failedRef = useRef(false);
@@ -149,6 +154,7 @@ export function WebCardFrame({ title, loadModule, tool, props, requestId, fill =
       if (!message) return;
       switch (message.type) {
         case "pi-web-card:ready":
+          setHandlesDismiss(message.handlesDismiss === true);
           setReady(true);
           break;
         case "pi-web-card:error":
@@ -176,6 +182,16 @@ export function WebCardFrame({ title, loadModule, tool, props, requestId, fill =
   useEffect(() => {
     if (ready) post({ type: "pi-web-card:update", card: snapshot });
   }, [post, ready, snapshot]);
+
+  useEffect(() => {
+    if (!handlesDismiss || !onDismissReady || !requestId) return;
+    onDismissReady((reason) => {
+      if (requestIdRef.current === requestId && !failedRef.current) {
+        post({ type: "pi-web-card:dismiss", reason });
+      }
+    });
+    return () => onDismissReady(null);
+  }, [handlesDismiss, onDismissReady, post, requestId]);
 
   // A card that waits on the person takes the keyboard, as the extension's panel would.
   useEffect(() => {

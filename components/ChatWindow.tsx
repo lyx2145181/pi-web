@@ -63,6 +63,8 @@ import { createLongLivedUiFeed, type LongLivedUiFeed } from "@/lib/long-lived-ui
 import { createChatToolbarFeed, type ChatToolbarFeed } from "@/lib/chat-toolbar-feed";
 import { labelsByMessage, type EntryLabels } from "@/lib/entry-labels";
 import { PluginUiCard, showsPluginUiCard } from "./PluginUiCard";
+import type { WebCardDismissHandler } from "./WebCardFrame";
+import { isFloatingCommandCard, listenForCardDismiss } from "./extension-custom-dismiss";
 import { useI18n } from "@/hooks/useI18n";
 import { phaseLabel } from "@/lib/chat-phase-label";
 import { useAgentSession, type AgentEndInfo, type NewSessionChoices } from "@/hooks/useAgentSession";
@@ -2544,11 +2546,29 @@ function ExtensionCustomPanel({
   const [linesElement, setLinesElement] = useState<HTMLPreElement | null>(null);
   const [frameElement, setFrameElement] = useState<HTMLDivElement | null>(null);
   const [collapsed, setCollapsed] = useState(false);
+  const [dismissHandler, setDismissHandler] = useState<WebCardDismissHandler | null>(null);
   const displayLines = normalizeCustomPanelLines(request.lines);
   // pi renders a component to its terminal's width; here the panel is the terminal, so a
   // phone gets lines it can show whole instead of 92 columns cut off at the edge.
   const columns = useTerminalColumns(linesElement, frameElement);
   const requestId = request.id;
+  // A command's floating card that opted in with `requestDismiss` handles its own dismissal;
+  // other cards, TUI panels, tools and the right panel keep their existing behavior.
+  const dismissibleCard = isFloatingCommandCard(request, card !== null);
+  const cardDismiss = dismissibleCard ? dismissHandler : null;
+  const keepCardMounted = cardDismiss !== null;
+  // Stable callback: WebCardFrame's effect reports the handler on ready and null on unmount.
+  // State stores a function value, so wrap it to keep React from treating it as an updater.
+  const onDismissReady = useCallback((handler: WebCardDismissHandler | null) => {
+    setDismissHandler(() => handler);
+  }, []);
+  useEffect(() => {
+    if (collapsed || !cardDismiss || !frameElement) return;
+    return listenForCardDismiss({
+      backdrop: frameElement,
+      onDismiss: cardDismiss,
+    });
+  }, [collapsed, cardDismiss, frameElement]);
   useEffect(() => {
     if (columns === null) return;
     // A window dragged narrower reports once it settles, not on every column it passes.
@@ -2582,11 +2602,12 @@ function ExtensionCustomPanel({
         alignItems: collapsed ? "flex-start" : "center",
         justifyContent: "center",
         padding: 20,
-        pointerEvents: "none",
+        pointerEvents: !collapsed && cardDismiss ? "auto" : "none",
       }}
     >
-      {collapsed ? (
+      {collapsed && (
         <button
+          key="collapsed"
           type="button"
           onClick={() => setCollapsed(false)}
           aria-expanded={false}
@@ -2623,9 +2644,12 @@ function ExtensionCustomPanel({
             {t("chat.extensionExpand")}
           </span>
         </button>
-      ) : (
+      )}
+      {(!collapsed || keepCardMounted) && (
       <div
+        key="dialog"
         role="dialog"
+        aria-hidden={collapsed ? true : undefined}
         className="extension-custom-panel motion-open-dialog"
         onClick={(event) => {
           if (!card && !(event.target as HTMLElement).closest("button")) inputRef.current?.focus();
@@ -2640,7 +2664,7 @@ function ExtensionCustomPanel({
           minWidth: "min(920px, 100%)",
           maxWidth: "100%",
           maxHeight: "min(760px, 100%)",
-          display: "flex",
+          display: collapsed ? "none" : "flex",
           flexDirection: "column",
           border: "1px solid var(--border)",
           borderRadius: 8,
@@ -2683,6 +2707,10 @@ function ExtensionCustomPanel({
               // the one extensions listen for (pi-system-prompt closes on Esc or q, not Ctrl+C).
               // One that ignores it stays open, so its keys go back to it.
               onClick={() => {
+                if (cardDismiss) {
+                  cardDismiss("close");
+                  return;
+                }
                 if (card) {
                   card.onAnswer(request.id, undefined);
                   return;
@@ -2705,11 +2733,14 @@ function ExtensionCustomPanel({
           </div>
         </div>
         {card ? (
-          <div style={{ minHeight: 0, overflow: "auto" }}>
+          <div style={cardDismiss
+            ? { display: "flex", flexDirection: "column", flexShrink: 1, minHeight: 0, overflow: "hidden" }
+            : { minHeight: 0, overflow: "auto" }}>
             <PluginUiCard
               sessionId={card.sessionId}
               request={request}
               title={summary || t("chat.extensionPanel")}
+              onDismissReady={dismissibleCard ? onDismissReady : undefined}
               onAnswer={card.onAnswer}
               onMessage={card.onMessage}
               onFallBack={card.onFallBack}

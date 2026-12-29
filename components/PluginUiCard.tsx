@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback } from "react";
-import { loadWebCardModule, WebCardFrame } from "./WebCardFrame";
+import { loadWebCardModule, WebCardFrame, type WebCardDismissHandler } from "./WebCardFrame";
 
 /** A command's web card: the open custom request whose `custom()` claimed it. */
 export type PluginUiCardRequest = { id: string; webCard?: { placement: "float" | "panel"; props?: unknown } | { toolCallId: string } };
@@ -11,12 +11,13 @@ export type PluginUiCardRequest = { id: string; webCard?: { placement: "float" |
  * extension panel's place, or filling a right-panel tab. It answers with `done`/`cancel` and
  * sends the extension messages; a card that fails hands the request back to the TUI lines.
  */
-export function PluginUiCard({ sessionId, request, title, fill = false, onAnswer, onMessage, onFallBack }: {
+export function PluginUiCard({ sessionId, request, title, fill = false, onDismissReady, onAnswer, onMessage, onFallBack }: {
   sessionId: string;
   request: PluginUiCardRequest;
   /** The frame's accessible name. */
   title: string;
   fill?: boolean;
+  onDismissReady?: (handler: WebCardDismissHandler | null) => void;
   onAnswer: (requestId: string, value: unknown) => void;
   onMessage: (requestId: string, message: unknown) => void;
   onFallBack: (requestId: string) => void;
@@ -35,6 +36,7 @@ export function PluginUiCard({ sessionId, request, title, fill = false, onAnswer
       props={props}
       requestId={requestId}
       fill={fill}
+      onDismissReady={onDismissReady}
       onAnswer={onAnswer}
       onMessage={onMessage}
       onFallBack={onFallBack}

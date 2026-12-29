@@ -155,4 +155,13 @@ the card its new props.
 - The claim counts only inside a command handler: `entry` is resolved inside
   that command's extension folder, as a tool's card is.
 
+In this personal build, a floating command card can opt in by returning
+`requestDismiss(reason)` alongside `update`. The host asks it to handle
+`"outside"` (chat backdrop), `"close"` (header button), or `"escape"`
+(host keyboard focus). Call `card.cancel()` to close, or keep the card
+open to confirm unsaved edits. Handle Escape inside the frame separately.
+Folding keeps the opted-in frame mounted. This does not intercept Stop,
+navigation, reload, or a response from another client. Without the method,
+the original Close and fold behavior applies. Older hosts ignore the method.
+
 [`examples/pi-tic-tac-toe`](../examples/pi-tic-tac-toe) is a complete one.

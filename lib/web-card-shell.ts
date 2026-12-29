@@ -53,12 +53,15 @@ export type WebCardSnapshot = {
   waiting: boolean;
 };
 
+export type WebCardDismissReason = "outside" | "escape" | "close";
+
 export type WebCardHostMessage =
+  | { type: "pi-web-card:dismiss"; reason: WebCardDismissReason }
   | { type: "pi-web-card:init"; code: string; card: WebCardSnapshot }
   | { type: "pi-web-card:update"; card: WebCardSnapshot };
 
 export type WebCardFrameMessage =
-  | { type: "pi-web-card:ready" }
+  | { type: "pi-web-card:ready"; handlesDismiss?: true }
   | { type: "pi-web-card:error"; message: string }
   | { type: "pi-web-card:resize"; height: number }
   | { type: "pi-web-card:answer"; value?: unknown; cancelled?: boolean }
@@ -78,10 +81,12 @@ function frameJson(value: unknown): { ok: true; value: unknown } | { ok: false }
 
 export function parseWebCardFrameMessage(data: unknown): WebCardFrameMessage | null {
   if (!data || typeof data !== "object") return null;
-  const message = data as { type?: unknown; message?: unknown; height?: unknown; cancelled?: unknown };
+  const message = data as { type?: unknown; message?: unknown; height?: unknown; handlesDismiss?: unknown; cancelled?: unknown };
   switch (message.type) {
     case "pi-web-card:ready":
-      return { type: "pi-web-card:ready" };
+      return message.handlesDismiss === true
+        ? { type: "pi-web-card:ready", handlesDismiss: true }
+        : { type: "pi-web-card:ready" };
     case "pi-web-card:error":
       return { type: "pi-web-card:error", message: typeof message.message === "string" ? message.message.slice(0, 2000) : "Card failed" };
     case "pi-web-card:resize":
@@ -186,8 +191,10 @@ const SHELL_SCRIPT = `
         api = handle && typeof handle === "object" ? handle : null;
         if (typeof ResizeObserver === "function") new ResizeObserver(measure).observe(root);
         measure();
-        post({ type: "pi-web-card:ready" });
+        post({ type: "pi-web-card:ready", handlesDismiss: !!api && typeof api.requestDismiss === "function" });
       }).catch(fail);
+    } else if (message.type === "pi-web-card:dismiss" && api && state.waiting) {
+      if (typeof api.requestDismiss === "function") api.requestDismiss(message.reason);
     } else if (message.type === "pi-web-card:update" && started) {
       state = message.card;
       applyTheme(state);

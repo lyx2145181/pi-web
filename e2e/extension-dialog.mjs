@@ -54,14 +54,14 @@ export const extensionSource = `export default function (pi) {
           handleInput: (data) => { if (data === "\\x1b") done("closed"); },
           invalidate() {},
         }), { overlay: true, overlayOptions: { width: 118 } });
-      } else if (mode === "card") {
+      } else if (mode === "card" || mode === "dismiss" || mode === "plain") {
         // A command's web card placed in the panel (ADR 0008), as pi-tic-tac-toe opens its board.
         let count = 0;
         result = await ctx.ui.custom((tui, theme, keybindings, done) => {
           pi.events.emit("pi-web/v1/claim-ui", {
             entry: "./e2e-web/card.js",
-            placement: "panel",
-            props: () => ({ count }),
+            placement: mode === "card" ? "panel" : "float",
+            props: () => ({ count, mode }),
             onMessage: () => { count += 1; tui.requestRender(); },
           });
           return { render: () => ["E2E card " + count], invalidate() {} };
@@ -81,6 +81,14 @@ export const cardModuleSource = `export default function (card) {
   button.addEventListener("click", () => card.send({ type: "add" }));
   card.el.appendChild(button);
   draw(card.props);
+  if (card.props.mode === "dismiss") {
+    const draft = document.createElement("input");
+    card.el.appendChild(draft);
+    return { requestDismiss(reason) {
+      if (draft.value) button.textContent = "Retained: " + reason;
+      else card.cancel();
+    } };
+  }
   return { update(next) { draw(next.props); } };
 }`;
 
@@ -95,6 +103,44 @@ async function waitUntilSteady(locator, timeout = 5000) {
     await locator.page().waitForTimeout(100);
   }
   throw new Error("The element kept moving");
+}
+
+export async function checkFloatingCardDismiss(page) {
+  for (const mode of ["plain", "dismiss"]) {
+    await page.locator("textarea").last().fill("/e2e-dialog " + mode);
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    const panel = page.locator(".extension-custom-panel");
+    const frame = panel.frameLocator("iframe");
+    const close = panel.getByRole("button", { name: "Close", exact: true });
+    await frame.getByText("Count 0").waitFor();
+    await waitUntilSteady(panel);
+    const outside = async () => {
+      const box = await panel.boundingBox();
+      await page.mouse.click(box.x - 8, box.y + box.height / 2);
+    };
+    if (mode === "plain") {
+      await outside();
+      await close.click();
+    } else {
+      const draft = frame.getByRole("textbox");
+      await draft.fill("not saved");
+      await outside();
+      await frame.getByText("Retained: outside").waitFor();
+      await close.click();
+      await frame.getByText("Retained: close").waitFor();
+      await close.focus();
+      await page.keyboard.press("Escape");
+      await frame.getByText("Retained: escape").waitFor();
+      await panel.getByRole("button", { name: "Collapse", exact: true }).click();
+      await page.getByRole("button", { name: /Awaiting response.*E2E card/ }).click();
+      assert.equal(await draft.inputValue(), "not saved");
+      await draft.fill("");
+      await waitUntilSteady(panel);
+      await outside();
+    }
+    await panel.waitFor({ state: "detached" });
+    await page.getByRole("button", { name: "Stop agent", exact: true }).waitFor({ state: "hidden" });
+  }
 }
 
 export async function checkExtensionDialogs(page, artifacts, width) {
@@ -178,6 +224,8 @@ export async function checkExtensionDialogs(page, artifacts, width) {
       await panel.waitFor({ state: "hidden" });
       await finish("panel", "closed");
     }
+
+    await checkFloatingCardDismiss(page);
 
     // A command's card placed in the panel opens in a right-panel tab beside an idle session:
     // its props draw it, its messages reach the extension, and the tab's close cancels it.
