@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo, type MouseEvent } from "react";
+import { memo, useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo, type MouseEvent, type RefObject } from "react";
 import type { SyntaxHighlighterProps } from "react-syntax-highlighter";
 import SyntaxHighlighter from "react-syntax-highlighter/dist/esm/prism-light";
 import renderSyntaxNode from "react-syntax-highlighter/dist/esm/create-element";
@@ -1111,7 +1111,7 @@ export function FileViewer({
   }
   return (
     <TextFileViewer
-      key={JSON.stringify([filePath, cwd, sourceSessionId])}
+      key={JSON.stringify([filePath, sourceSessionId])}
       filePath={filePath}
       cwd={cwd}
       sourceSessionId={sourceSessionId}
@@ -1129,7 +1129,40 @@ export function FileViewer({
   );
 }
 
-function TextFileViewer({
+function TextFileViewer({ initialDisplayMode, initialState, initialLines, onStateChange, ...props }: Props) {
+  // Reading state belongs to the tab, not its current worktree. The content
+  // resets with cwd (diff and HTML preview), but must not save and read back
+  // competing snapshots through AppShell when that happens.
+  const viewerStateRef = useRef<FileViewerState>({
+    displayMode: resolveInitialFileDisplayMode(initialState, initialDisplayMode),
+    wrapLines: initialState?.wrapLines,
+    scrollTop: initialState?.scrollTop ?? 0,
+    scrollLeft: initialState?.scrollLeft ?? 0,
+  });
+  const defaultPreviewEligibleRef = useRef(initialState === undefined && initialDisplayMode === undefined);
+  const pendingLinesRef = useRef(initialLines);
+  const onStateChangeRef = useRef(onStateChange);
+  onStateChangeRef.current = onStateChange;
+  useEffect(() => () => {
+    onStateChangeRef.current?.({ ...viewerStateRef.current });
+  }, []);
+
+  return <TextFileContent
+    key={props.cwd}
+    {...props}
+    viewerStateRef={viewerStateRef}
+    defaultPreviewEligibleRef={defaultPreviewEligibleRef}
+    pendingLinesRef={pendingLinesRef}
+  />;
+}
+
+interface TextFileContentProps extends Omit<Props, "initialDisplayMode" | "initialState" | "initialLines" | "onStateChange"> {
+  viewerStateRef: RefObject<FileViewerState>;
+  defaultPreviewEligibleRef: RefObject<boolean>;
+  pendingLinesRef: RefObject<FileLineRange | undefined>;
+}
+
+function TextFileContent({
   filePath,
   cwd,
   sourceSessionId,
@@ -1138,12 +1171,11 @@ function TextFileViewer({
   onAtMention,
   quoteActions,
   gitRefreshKey,
-  initialDisplayMode,
-  initialState,
-  initialLines,
-  onStateChange,
+  viewerStateRef,
+  defaultPreviewEligibleRef,
+  pendingLinesRef,
   watchEnabled = true,
-}: Props) {
+}: TextFileContentProps) {
   const { isDark } = useTheme();
   const { t } = useI18n();
   const [data, setData] = useState<FileData | null>(null);
@@ -1153,12 +1185,9 @@ function TextFileViewer({
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const requestedInitialDisplayMode = resolveInitialFileDisplayMode(initialState, initialDisplayMode);
-  const initialWrapLines = resolveInitialWrapLines(initialState, filePath);
-  const initialScrollTop = initialState?.scrollTop ?? 0;
-  const initialScrollLeft = initialState?.scrollLeft ?? 0;
+  const [requestedInitialDisplayMode] = useState(() => viewerStateRef.current.displayMode);
   const [displayMode, setDisplayMode] = useState<DisplayMode>(requestedInitialDisplayMode);
-  const [wrapLines, setWrapLines] = useState(initialWrapLines);
+  const [wrapLines, setWrapLines] = useState(() => resolveInitialWrapLines(viewerStateRef.current, filePath));
   const [watching, setWatching] = useState(false);
   const [watchAttempt, superviseWatch] = useWatchRecovery();
   const esRef = useRef<EventSource | null>(null);
@@ -1177,21 +1206,10 @@ function TextFileViewer({
   }, []);
   const boxDiffLayout = useDiffLayout(contentBox);
   const autoDiffAppliedRef = useRef(false);
-  const defaultPreviewEligibleRef = useRef(
-    initialState === undefined && initialDisplayMode === undefined,
-  );
   const scrollRestorePendingRef = useRef(true);
-  // The lines a link opened this viewer at, kept for its life: the tab forgets
-  // them once the viewer reports its state, so a later remount restores the
-  // reader's own scroll instead of jumping back.
-  const [targetLines] = useState(initialLines);
-  const viewerStateRef = useRef<FileViewerState>({
-    displayMode: requestedInitialDisplayMode,
-    wrapLines: initialWrapLines,
-    scrollTop: initialScrollTop,
-    scrollLeft: initialScrollLeft,
-  });
-  const onStateChangeRef = useRef(onStateChange);
+  // Keep highlighting the line link in this view, but do not jump back to it
+  // on a cwd change once the tab has reached it.
+  const [targetLines] = useState(() => pendingLinesRef.current);
   const [selectedLineRange, setSelectedLineRange] = useState<SelectedLineRange | null>(null);
   // Whole file for an HTML preview whose source view is still chunked.
   const [htmlFull, setHtmlFull] = useState<{ text?: string; error?: string } | null>(null);
@@ -1199,48 +1217,19 @@ function TextFileViewer({
   // server grants none and the page goes into a srcDoc frame on its own.
   const [htmlFrame, setHtmlFrame] = useState<{ path: string; url?: string; version?: string | null; fallback?: boolean } | null>(null);
 
-  onStateChangeRef.current = onStateChange;
   const onOpenFileRef = useRef(onOpenFile);
   onOpenFileRef.current = onOpenFile;
 
   const updateDisplayMode = useCallback((nextDisplayMode: DisplayMode) => {
     viewerStateRef.current.displayMode = nextDisplayMode;
     setDisplayMode(nextDisplayMode);
-  }, []);
+  }, [viewerStateRef]);
 
   const toggleWrapLines = useCallback(() => {
-    setWrapLines((current) => {
-      const next = !current;
-      viewerStateRef.current.wrapLines = next;
-      return next;
-    });
-  }, []);
-
-  useEffect(() => {
-    const nextState: FileViewerState = {
-      displayMode: requestedInitialDisplayMode,
-      wrapLines: initialWrapLines,
-      scrollTop: initialScrollTop,
-      scrollLeft: initialScrollLeft,
-    };
-
-    viewerStateRef.current = nextState;
-    scrollRestorePendingRef.current = true;
-    autoDiffAppliedRef.current = false;
-    setDisplayMode(requestedInitialDisplayMode);
-    setWrapLines(initialWrapLines);
-
-    return () => {
-      onStateChangeRef.current?.({ ...viewerStateRef.current });
-    };
-  }, [
-    filePath,
-    sourceSessionId,
-    requestedInitialDisplayMode,
-    initialWrapLines,
-    initialScrollTop,
-    initialScrollLeft,
-  ]);
+    const next = !resolveInitialWrapLines(viewerStateRef.current, filePath);
+    viewerStateRef.current.wrapLines = next;
+    setWrapLines(next);
+  }, [filePath, viewerStateRef]);
 
   const fetchContent = useCallback((filePath: string, offset = 0) => {
     const requestId = ++contentRequestRef.current;
@@ -1545,7 +1534,7 @@ function TextFileViewer({
       defaultPreviewEligibleRef.current = false;
       updateDisplayMode("preview");
     }
-  }, [data, isDelimitedTable, updateDisplayMode]);
+  }, [data, defaultPreviewEligibleRef, isDelimitedTable, updateDisplayMode]);
 
   // The frame consumes a new single-page URL on each load. A session-only
   // file or failed handoff uses the standalone srcDoc preview instead.
@@ -1771,6 +1760,7 @@ function TextFileViewer({
     // file opens at the top.
     if (targetLines && effectiveDisplayMode === "source" && !isBinary) {
       if (scrollToSourceLines(content, targetLines)) {
+        pendingLinesRef.current = undefined;
         scrollRestorePendingRef.current = false;
         return;
       }
@@ -1779,6 +1769,7 @@ function TextFileViewer({
 
     content.scrollTop = viewerStateRef.current.scrollTop;
     content.scrollLeft = viewerStateRef.current.scrollLeft;
+    pendingLinesRef.current = undefined;
     scrollRestorePendingRef.current = false;
   }, [
     data?.content,
@@ -1791,8 +1782,10 @@ function TextFileViewer({
     isBinary,
     isDeletedDiff,
     loading,
+    pendingLinesRef,
     requestedInitialDisplayMode,
     targetLines,
+    viewerStateRef,
   ]);
 
   // Load more by itself until a link's first line is loaded whole. A chunk

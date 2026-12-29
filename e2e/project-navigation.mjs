@@ -22,7 +22,9 @@ export function createProjectNavigationFixtures({ agentDir, sessionDir, timestam
   ], { env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: gitConfig }, timeout: 10_000, stdio: "pipe" });
   git("init", "-q");
   writeFileSync(join(root, "removed-note.txt"), "gone\n");
-  git("add", "removed-note.txt");
+  const markdownName = "worktree-reading.md";
+  writeFileSync(join(root, markdownName), "# Worktree reading\n\n" + "A paragraph to scroll past.\n\n".repeat(100));
+  git("add", "removed-note.txt", markdownName);
   git("commit", "-qm", "fixture");
   git("worktree", "add", "-b", "test/project-tab", worktree);
   // The worktree's two changes: a deleted file and a new one.
@@ -36,7 +38,76 @@ export function createProjectNavigationFixtures({ agentDir, sessionDir, timestam
     { type: "message", id: "project-answer", parentId: "project-user", timestamp, message: { role: "assistant", content: "E2E linked-worktree answer" } },
   ];
   writeFileSync(join(sessionDir, `2026-08-23T00-00-00-000Z_${id}.jsonl`), entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-  return { id, root, worktree, empty, note };
+  return { id, root, worktree, empty, note, markdown: join(worktree, markdownName) };
+}
+
+// Keep the file open while changing the worktree context. The second switch
+// used to feed the previous saved mode and the latest mode back into one another.
+export async function checkWorktreeFileReading({ browser, base, fixture }) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
+  try {
+    const page = await context.newPage();
+    await page.goto(`${base}/?session=${fixture.id}`, { waitUntil: "domcontentloaded" });
+    await page.getByText("E2E linked-worktree answer", { exact: true }).waitFor();
+    await showSidebarFiles(page);
+    const file = fixture.markdown.replace(/\\/g, "/");
+    await page.getByTitle(file, { exact: true }).click();
+    const panel = page.locator("#file-panel");
+    const content = panel.locator(".file-viewer-content:visible");
+    const picker = page.locator("#session-sidebar-panel-files .project-picker button[aria-haspopup]").last();
+    const modeButton = (name) => panel.getByRole("button", { name, exact: true });
+    const switchWorktree = async (cwd) => {
+      const diffRead = page.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return url.pathname === "/api/git/diff" && url.searchParams.get("cwd")?.replace(/\\/g, "/") === cwd.replace(/\\/g, "/")
+          && url.searchParams.get("path") === file;
+      });
+      await picker.click();
+      await page.getByRole("menuitemradio").and(page.getByTitle(cwd, { exact: true })).click();
+      assert.equal((await diffRead).status(), 200, "diff is read for the new worktree");
+      await content.waitFor();
+    };
+    const expectSteadyView = async (mode, scrollTop) => {
+      const modes = await panel.evaluate(async (el) => {
+        const observed = new Set();
+        for (let frame = 0; frame < 24; frame++) {
+          await new Promise(requestAnimationFrame);
+          const active = el.querySelector('.file-viewer-toolbar .file-viewer-mode-button[aria-pressed="true"]');
+          observed.add(active?.textContent ?? "none");
+        }
+        return [...observed];
+      });
+      assert.deepEqual(modes, [mode], "the toolbar must not switch mode on its own");
+      assert.equal(await content.evaluate((el) => el.scrollTop), scrollTop, "the open file keeps its scroll position");
+    };
+    const scrollTo = (top) => content.evaluate((el, next) => {
+      return new Promise((resolve) => {
+        el.addEventListener("scroll", () => resolve(), { once: true });
+        el.scrollTop = next;
+      });
+    }, top);
+
+    await panel.getByRole("heading", { name: "Worktree reading", exact: true }).waitFor();
+    await scrollTo(240);
+    await switchWorktree(fixture.root);
+    await expectSteadyView("Preview", 240);
+
+    await modeButton("Source").click();
+    await modeButton("Disable word wrap").click();
+    await scrollTo(120);
+    await switchWorktree(fixture.worktree);
+    await expectSteadyView("Source", 120);
+    assert.equal(await modeButton("Enable word wrap").getAttribute("aria-pressed"), "false");
+    await modeButton("Edit").click();
+    await panel.locator("textarea.file-text-editor").waitFor();
+    await modeButton("Cancel").click();
+    assert.equal(await modeButton("Source").getAttribute("aria-pressed"), "true");
+    await modeButton("Preview").click();
+    await panel.getByRole("heading", { name: "Worktree reading", exact: true }).waitFor();
+    console.log("PASS: switching worktrees keeps the file viewer's mode, scroll and wrap without flashing");
+  } finally {
+    await context.close();
+  }
 }
 
 /** Right-click on a changed file's row opens the file menu, and on a menu's own field the browser's. */
