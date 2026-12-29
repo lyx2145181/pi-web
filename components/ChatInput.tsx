@@ -25,7 +25,7 @@ import {
   setDraft,
   type ChatDraftImage,
 } from "@/lib/draft-store";
-import { MAX_ATTACHED_IMAGE_BYTES, MAX_ATTACHED_IMAGES } from "@/lib/image-attachments";
+import { MAX_ATTACHED_IMAGES } from "@/lib/image-attachments";
 import {
   AT_RESULT_LIMIT,
   buildEntriesFromFiles,
@@ -85,12 +85,12 @@ import {
 } from "@/lib/composer-slash-commands";
 import {
   attachPickedFiles,
-  readImageFile,
   imageToDraftImage,
   draftImagesToAttachedImages,
   canRestoreUserMessage,
   getUserMessageText,
   getUserMessageDraftImages,
+  processDraftImageFiles,
   revokeImagePreview,
 } from "@/lib/composer-images";
 import type { AttachedImage } from "@/lib/composer-images";
@@ -564,10 +564,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const fileIndexMetaRef = useRef<{ cwd: string; fetchedAt: number } | null>(null);
   const fileIndexFetchingRef = useRef<string | null>(null);
   const draftKeyRef = useRef(draftKey);
+  const imageDraftRef = useRef({ pending: 0 });
   const valueRef = useRef(value);
   const attachedImagesRef = useRef(attachedImages);
   const attachedReferencesRef = useRef(attachedReferences);
-  const pendingImageCountRef = useRef(0);
   const draftInputRevisionRef = useRef(0);
   valueRef.current = value;
   attachedImagesRef.current = attachedImages;
@@ -649,7 +649,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       const ta = textareaRef.current;
       const ready = () => ta?.isConnected && textareaRef.current === ta && !ta.matches(":disabled")
         && !isComposingRef.current && attachedReferencesRef.current.length === 0
-        && canRestoreUserMessage(ta.value, attachedImagesRef.current.length, pendingImageCountRef.current);
+        && canRestoreUserMessage(ta.value, attachedImagesRef.current.length, imageDraftRef.current.pending);
       if (!ta || !ready()) return;
       const key = draftKeyRef.current;
       const text = ta.value;
@@ -843,33 +843,18 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   }));
 
   const processImageFiles = useCallback(async (files: File[]) => {
-    if (compact) return;
-    const remaining = Math.max(
-      0,
-      MAX_ATTACHED_IMAGES - attachedImagesRef.current.length - pendingImageCountRef.current,
-    );
-    const imageFiles = files
-      .filter((f) => f.type.startsWith("image/") && f.size <= MAX_ATTACHED_IMAGE_BYTES)
-      .slice(0, remaining);
-    if (!imageFiles.length) return;
-    pendingImageCountRef.current += imageFiles.length;
-    try {
-      const newImages = await Promise.all(
-        imageFiles.map(async (file) => ({
-          ...await readImageFile(file, file.type),
-          previewUrl: URL.createObjectURL(file),
-        }))
-      );
-      setAttachedImages((prev) => {
-        const accepted = newImages.slice(0, Math.max(0, MAX_ATTACHED_IMAGES - prev.length));
-        newImages.slice(accepted.length).forEach(revokeImagePreview);
-        const next = [...prev, ...accepted];
+    await processDraftImageFiles({
+      files,
+      compact,
+      draft: imageDraftRef.current,
+      attachedImages: () => attachedImagesRef.current,
+      isCurrentDraft: (draft) => imageDraftRef.current === draft,
+      appendImages: (images) => {
+        const next = [...attachedImagesRef.current, ...images];
         attachedImagesRef.current = next;
-        return next;
-      });
-    } finally {
-      pendingImageCountRef.current -= imageFiles.length;
-    }
+        setAttachedImages(next);
+      },
+    });
   }, [compact]);
 
   const handleFilePick = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
@@ -958,6 +943,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
     const draft = draftKey ? getDraft(draftKey) : null;
     draftKeyRef.current = draftKey;
+    imageDraftRef.current = { pending: 0 };
     argumentCompletionRequestRef.current += 1;
     argumentCompletionAbortRef.current?.abort();
     argumentCompletionAbortRef.current = null;
@@ -1043,6 +1029,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
   useEffect(() => {
     return () => {
+      imageDraftRef.current = { pending: 0 };
       attachedImagesRef.current.forEach(revokeImagePreview);
     };
   }, []);

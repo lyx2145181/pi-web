@@ -576,7 +576,7 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forkEntryI
               {canEdit && !canCancelEdit && (
                 <button
                   disabled={restoring}
-                  onClick={() => { void onEditContent!(editTarget, entryId!); }}
+                  onClick={() => void withUploads(restored => onEditContent!(restored, entryId!))}
                    title={t("i18n.editFromHereTitle")}
                   style={{
                     display: "flex", alignItems: "center", gap: 4,

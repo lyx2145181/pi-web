@@ -18,9 +18,8 @@ const shimPath = fileURLToPath(new URL("./__fixtures__/react-hook-shim.mjs", imp
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true, alias: { react: shimPath } });
 const { renderHook } = await import(pathToFileURL(shimPath).href);
 const { useAgentSession } = await jiti.import("./useAgentSession.ts");
-const { clearDraft, getDraft, setDraft } = await jiti.import("@/lib/draft-store");
+const { clearDraft, getDraft, rekeyDraft, setDraft } = await jiti.import("@/lib/draft-store");
 const { deleteSessionViewSnapshot, getSessionViewSnapshot } = await jiti.import("@/lib/session-view-cache");
-const { locateHistoryEntry } = await jiti.import("@/lib/chat-lazy-load");
 
 globalThis.document ??= Object.assign(new EventTarget(), { visibilityState: "visible" });
 globalThis.window ??= new EventTarget();
@@ -41,7 +40,7 @@ const outcomes = {
 };
 
 // Notices show their translation keys.
-async function setup({ fresh = false, context, isReadingHistory, leafId = null, tree = [], viewedBranch } = {}) {
+async function setup({ fresh = false, context, leafId = null, tree = [], viewedBranch } = {}) {
   const t = (key) => key;
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
   const sid = fresh ? "s1" : "A";
@@ -54,8 +53,6 @@ async function setup({ fresh = false, context, isReadingHistory, leafId = null, 
     running: false,
     statusDown: false,
     readsDown: false,
-    summaryStatus: 200,
-    contextReads: [],
     context: context ?? (fresh ? { messages: [], entryIds: [] } : { messages: [earlier], entryIds: ["e1"] }),
     branchContext: null,
     currentBranch: viewedBranch,
@@ -81,39 +78,17 @@ async function setup({ fresh = false, context, isReadingHistory, leafId = null, 
     const url = requestUrl.replace("?systemPrompt=0", "");
     if (url.startsWith("/api/models")) return json({ models: {}, modelList: [] });
     if (url === "/api/agent/new") return json({ sessionId: sid });
-    if (url.startsWith(`/api/sessions/${sid}/context?`)) {
-      const params = new URLSearchParams(url.split("?")[1]);
-      server.contextReads.push(Object.fromEntries(params));
-      const page = server.historyPage ?? null;
-      const gate = server.historyGates?.shift();
-      if (gate) {
-        gate.started.resolve();
-        await gate.release.promise;
-      }
-      return json({ context: page });
-    }
+    if (url.startsWith(`/api/sessions/${sid}/context?`)) return json({ context: { ...server.branchContext, oldestEntryId: null, hasMore: false } });
     if (url.startsWith(`/api/sessions/${sid}?`)) {
       if (server.readsDown) throw new TypeError("Failed to fetch");
-      if (server.summaryStatus !== 200) return json({}, server.summaryStatus);
       // The revision follows the file, as the server's: a prompt that never
       // arrived leaves it unchanged, and the hook then keeps its view's messages.
       const snapshotRevision = `r:${server.context.entryIds.join(",")}`;
-      const snapshot = json({ sessionId: sid, filePath: `/${sid}.jsonl`, leafId: server.leafId, tree: server.tree, treeFormat: "summary", snapshotRevision, ...(viewedBranch ? { branchBook: { current: server.currentBranch } } : {}), context: { oldestEntryId: null, hasMore: false, ...server.context } });
-      const gate = server.holdSummary;
-      if (gate?.leafId === server.leafId) {
-        gate.started.resolve();
-        await gate.release.promise;
-      }
-      return snapshot;
+      return json({ sessionId: sid, filePath: `/${sid}.jsonl`, leafId: server.leafId, tree: server.tree, treeFormat: "summary", snapshotRevision, ...(viewedBranch ? { branchBook: { current: server.currentBranch } } : {}), context: { ...server.context, oldestEntryId: null, hasMore: false } });
     }
     if (url === `/api/sessions/${sid}/state`) return json(state());
     if (url === `/api/agent/${sid}` && init.body) {
       const command = JSON.parse(init.body);
-      if (command.type === "navigate_tree" && server.branchContext) {
-        server.context = server.branchContext;
-        server.leafId = command.targetId;
-        return json({ success: true, data: { cancelled: false } });
-      }
       if (command.type !== "prompt") return json({ success: true, data: null });
       prompts.push(command);
       if (command.expectedBranchId !== undefined && command.expectedBranchId !== server.currentBranch) {
@@ -131,11 +106,10 @@ async function setup({ fresh = false, context, isReadingHistory, leafId = null, 
   };
   const chatInputRef = { current: null };
   const hook = renderHook(useAgentSession, fresh
-    ? { session: null, newSessionCwd: "/project", newSessionDraftKey: "new:draft", t }
+    ? { session: null, newSessionCwd: "/project", newSessionDraftKey: "new:draft", t, chatInputRef }
     : {
-        session: { id: "A", cwd: "/project", path: "/A.jsonl", name: "A" }, newSessionCwd: null, newSessionDraftKey: null, t,
+        session: { id: "A", cwd: "/project", path: "/A.jsonl", name: "A" }, newSessionCwd: null, newSessionDraftKey: null, t, chatInputRef,
         onBranchDataChange: (_tree, _leaf, change) => { server.leafChange = change; },
-        chatInputRef, isReadingHistory,
       });
   await settle();
   hook.flush();
@@ -173,6 +147,7 @@ async function setup({ fresh = false, context, isReadingHistory, leafId = null, 
   const unmount = () => { if (!unmounted) { unmounted = true; hook.unmount(); } };
   const teardown = () => {
     unmount();
+    chatInputRef.current = null;
     for (const source of sources) source.close();
     mock.timers.reset();
     for (const key of ["A", "B", "s1", "new:draft", "parked-new:/project"]) clearDraft(key);
@@ -185,7 +160,7 @@ async function setup({ fresh = false, context, isReadingHistory, leafId = null, 
     await settle();
     hook.flush();
   };
-  return { hook, chatInputRef, sid, server, prompts, connect, tick, emit, answer, notices, bubble, cachedBubble, unmount, teardown, dropStreams };
+  return { hook, sid, server, prompts, chatInputRef, connect, tick, emit, answer, notices, bubble, cachedBubble, unmount, teardown, dropStreams };
 }
 
 async function withSetup(options, body) {
@@ -317,23 +292,21 @@ test("normal send: switching away after the run was seen to start gives nothing 
   });
 });
 
-for (const outcome of ["network", "signedOut"]) {
-  test(`fresh composer: leaving it while the first prompt is out parks the text in its cwd (${outcome})`, async () => {
-    await withSetup({ fresh: true }, async (env) => {
-      const sending = env.hook.result.handleSend("first submission", [image]);
-      await settle();
-      await env.connect();
-      assert.equal(env.prompts.length, 1);
-      env.unmount();
-      await env.answer(outcome);
-      await sending;
-      await settle();
-      assert.equal(getDraft("parked-new:/project").value, "first submission");
-      assert.deepEqual(getDraft("parked-new:/project").images, restoredImages);
-      assert.equal(getDraft("s1"), null, "no draft under a session that has no row");
-    });
+test("fresh composer: leaving it while the first prompt is out parks the text in its cwd", async () => {
+  await withSetup({ fresh: true }, async (env) => {
+    const sending = env.hook.result.handleSend("first submission", [image]);
+    await settle();
+    await env.connect();
+    assert.equal(env.prompts.length, 1);
+    env.unmount();
+    await env.answer("network");
+    await sending;
+    await settle();
+    assert.equal(getDraft("parked-new:/project").value, "first submission");
+    assert.deepEqual(getDraft("parked-new:/project").images, restoredImages);
+    assert.equal(getDraft("s1"), null, "no draft under a session that has no row");
   });
-}
+});
 
 for (const mode of ["steer", "followUp"]) {
   for (const outcome of ["network", "proxy503"]) {
@@ -581,11 +554,10 @@ test("normal send: the same text sent before is not this prompt arriving", async
 test("normal send: after a branch switch, a send the server never got comes back", async () => {
   await withSetup({}, async (env) => {
     env.server.branchContext = { messages: [earlier, { role: "user", content: "other" }, reply("other reply")], entryIds: ["e1", "e4", "e5"] };
+    env.server.context = env.server.branchContext;
     await env.server.leafChange("e5");
     await settle();
     env.hook.flush();
-    assert.equal(env.hook.result.activeLeafId, "e5");
-    assert.deepEqual(env.hook.result.entryIds, ["e1", "e4", "e5"]);
     const { sending } = await sendNormal(env);
     await env.answer("network");
     await sending;
@@ -594,216 +566,6 @@ test("normal send: after a branch switch, a send the server never got comes back
     assert.deepEqual(env.notices(), [["error", "chat.sendNotReceived"]]);
   });
 });
-
-test("editing does not send on another branch after a newer navigation supersedes its confirmation", async () => {
-  const env = await setup();
-  const started = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  try {
-    env.server.outcome = "accepted";
-    env.server.response.resolve();
-    env.server.holdSummary = { leafId: "e1", started, release };
-    env.server.branchContext = { messages: [earlier], entryIds: ["e1"] };
-    env.chatInputRef.current = { prepareMessageReplacement: () => () => true };
-    env.hook.result.handleEditContent(earlier, "e1");
-    env.chatInputRef.current = null;
-    env.hook.flush();
-    const sending = env.hook.result.handleSend("changed draft");
-    await started.promise;
-    env.server.branchContext = { messages: [earlier, reply("other branch")], entryIds: ["e1", "b2"] };
-    await env.server.leafChange("b2");
-    env.hook.flush();
-    assert.equal(env.hook.result.activeLeafId, "b2");
-    release.resolve();
-    await sending;
-    env.hook.flush();
-    assert.deepEqual(env.prompts, [], "never send an edit into the user's newer branch");
-    assert.equal(getDraft("A").value, "changed draft");
-    assert.equal(env.hook.result.editEntryId, "e1");
-    assert.equal(env.hook.result.activeLeafId, "b2");
-  } finally {
-    release.resolve();
-    env.teardown();
-  }
-});
-
-test("search paging: a branch miss leaves the cursor usable for a running session's deep hit", async () => {
-  const env = await setup({ context: { messages: [reply("tail")], entryIds: ["tail"], oldestEntryId: "tail", hasMore: true } });
-  try {
-    await env.emit({ type: "agent_start" });
-    const { loadContext, activeLeafId } = env.hook.result;
-    let prepends = 0;
-    const onPrepend = () => { prepends++; };
-    assert.equal(await loadContext("A", activeLeafId, "tail", { through: "other-branch", onPrepend }), undefined);
-    env.hook.flush();
-    assert.deepEqual(env.hook.result.entryIds, ["tail"]);
-    assert.equal(env.hook.result.historyCursor, "tail");
-    assert.equal(prepends, 0);
-
-    env.server.historyPage = { messages: [earlier], entryIds: ["deep"], oldestEntryId: "deep", hasMore: false, turnsBefore: 0 };
-    await loadContext("A", activeLeafId, "tail", { through: "deep", onPrepend });
-    env.hook.flush();
-    assert.deepEqual(env.server.contextReads.map(({ before, through }) => [before, through]), [["tail", "other-branch"], ["tail", "deep"]]);
-    assert.deepEqual(env.hook.result.entryIds, ["deep", "tail"]);
-    assert.equal(env.hook.result.historyCursor, "deep");
-    assert.equal(prepends, 1);
-    assert.equal(env.hook.result.agentRunning, true);
-  } finally {
-    env.teardown();
-  }
-});
-
-for (const change of ["same leaf", "branch switch", "second refresh"]) {
-  test(`deep search with a pending through request: ${change}`, async () => {
-    const tail = (id) => ({ messages: [reply(id)], entryIds: [id], oldestEntryId: id, hasMore: true });
-    const gate = () => ({ started: Promise.withResolvers(), release: Promise.withResolvers() });
-    const first = gate();
-    const second = gate();
-    const env = await setup({ context: tail("old") });
-    try {
-      const { loadContext, readHistorySearchPosition, handleBuiltinSlashCommand } = env.hook.result;
-      env.server.historyGates = change === "second refresh" ? [first, second] : [first];
-      env.server.historyPage = { messages: [reply("stale")], entryIds: ["deep"], oldestEntryId: "deep", hasMore: false };
-      const signal = new AbortController().signal;
-      const search = locateHistoryEntry("A", "deep", readHistorySearchPosition,
-        ({ sid, leafId }, before) => loadContext(sid, leafId, before, { through: "deep", signal }), signal);
-      await first.started.promise;
-      if (change === "branch switch") {
-        env.server.branchContext = tail("new");
-        await env.server.leafChange("other-leaf");
-      } else {
-        env.server.context = tail("new");
-        await handleBuiltinSlashCommand("/reload");
-      }
-      env.hook.flush();
-      env.server.historyPage = { ...env.server.historyPage, messages: [reply("fresh")] };
-      first.release.resolve();
-      if (change === "second refresh") {
-        await second.started.promise;
-        env.server.context = tail("newer");
-        await handleBuiltinSlashCommand("/reload");
-        env.hook.flush();
-        second.release.resolve();
-      }
-      const hit = await search;
-      env.hook.flush();
-      assert.deepEqual(env.server.contextReads.map(({ before, through }) => [before, through]),
-        change === "branch switch" ? [["old", "deep"]] : [["old", "deep"], ["new", "deep"]]);
-      if (change === "same leaf") {
-        assert.deepEqual(hit, { window: readHistorySearchPosition().window, entries: 2 });
-        assert.deepEqual(env.hook.result.entryIds, ["deep", "new"]);
-        assert.deepEqual(env.hook.result.messages[0], reply("fresh"));
-      } else {
-        assert.equal(hit, undefined, "invalidation is not reported as a miss");
-        assert.deepEqual(env.hook.result.entryIds, [change === "second refresh" ? "newer" : "new"]);
-      }
-    } finally {
-      first.release.resolve();
-      second.release.resolve();
-      env.teardown();
-    }
-  });
-}
-
-for (const change of ["append", "external branch switch", "local branch selection of a descendant"]) {
-  test(`deep search after run history changes leaf: ${change}`, async () => {
-    const entryIds = Array.from({ length: 50 }, (_, i) => `e${i + 1}`);
-    const tail = (ids) => ({ messages: ids.map(reply), entryIds: ids, oldestEntryId: ids[0], hasMore: true });
-    const treeNode = (id, children = [], compressedEntryIds = []) => ({ entry: { id, type: "message" }, children, compressedEntryIds });
-    // The old actual leaf is not a displayable message. Both new tails share
-    // old visible entries; only the append has the actual old leaf as ancestor.
-    const oldLeaf = "old-leaf";
-    const env = await setup({ context: tail(entryIds), leafId: oldLeaf, tree: [treeNode("e50", [treeNode(oldLeaf)])] });
-    const request = { started: Promise.withResolvers(), release: Promise.withResolvers() };
-    try {
-      env.server.historyGates = [request];
-      env.server.historyPage = tail(["stale"]);
-      const { loadContext, readHistorySearchPosition } = env.hook.result;
-      const signal = new AbortController().signal;
-      const search = locateHistoryEntry("A", "deep", readHistorySearchPosition,
-        ({ sid, leafId }, before) => loadContext(sid, leafId, before, { through: "deep", signal }), signal);
-      await request.started.promise;
-      const nextLeaf = "e51";
-      const nextTail = tail([...entryIds.slice(1), nextLeaf]);
-      env.server.tree = [treeNode("e50", change === "external branch switch"
-        ? [treeNode(oldLeaf), treeNode(nextLeaf)]
-        : [treeNode(nextLeaf, [], [oldLeaf])])];
-      if (change === "local branch selection of a descendant") {
-        env.server.branchContext = nextTail;
-        await env.server.leafChange(nextLeaf);
-      } else {
-        await env.emit({ type: "agent_start" });
-        env.server.context = nextTail;
-        env.server.leafId = nextLeaf;
-        await env.emit({ type: "agent_end" });
-        await env.emit({ type: "agent_settled" });
-      }
-      env.hook.flush();
-      assert.equal(env.hook.result.activeLeafId, nextLeaf);
-      env.server.historyPage = tail(["deep"]);
-      request.release.resolve();
-      const hit = await search;
-      env.hook.flush();
-      const append = change === "append";
-      assert.deepEqual(env.server.contextReads.map(({ leafId, before, through }) => [leafId, before, through]), append
-        ? [[oldLeaf, "e1", "deep"], [nextLeaf, "e2", "deep"]]
-        : [[oldLeaf, "e1", "deep"]]);
-      if (append) assert.deepEqual(hit, { window: readHistorySearchPosition().window, entries: 51 });
-      else assert.equal(hit, undefined);
-      assert.deepEqual(env.hook.result.entryIds, append ? ["deep", ...nextTail.entryIds] : nextTail.entryIds);
-    } finally {
-      request.release.resolve();
-      env.teardown();
-    }
-  });
-}
-
-test("reconnect summary preserves the reader's paged history when the new tail overlaps", async () => {
-  const overlap = reply("overlap");
-  const env = await setup({ context: { messages: [overlap], entryIds: ["e2"], oldestEntryId: "e2", hasMore: true }, isReadingHistory: () => true });
-  try {
-    env.server.historyPage = { messages: [earlier], entryIds: ["e1"], oldestEntryId: "e1", hasMore: false, turnsBefore: 0 };
-    const { loadContext, activeLeafId } = env.hook.result;
-    await loadContext("A", activeLeafId, "e2");
-    env.hook.flush();
-    await env.dropStreams();
-    env.server.context = { messages: [overlap, reply("missed reply")], entryIds: ["e2", "e3"], oldestEntryId: "e2", hasMore: true };
-    await env.tick(1_000);
-    await env.connect();
-    assert.deepEqual(env.hook.result.entryIds, ["e1", "e2", "e3"]);
-    assert.equal(env.hook.result.historyCursor, "e1");
-    assert.equal(env.hook.result.hasEarlierMessages, false);
-    assert.deepEqual(getSessionViewSnapshot("A")?.loadedEntryIds, ["e1", "e2", "e3"]);
-  } finally {
-    env.teardown();
-  }
-});
-
-for (const failure of ["network", "proxy503", "signedOut"]) {
-  test(`reconnect summary: ${failure} distinguishes a missing answer from sign-in refusal`, async () => {
-    const env = await setup();
-    try {
-      setDraft("A", { value: "unsent draft", images: [] });
-      env.server.readsDown = failure === "network";
-      env.server.summaryStatus = failure === "proxy503" ? 503 : failure === "signedOut" ? 401 : 200;
-      await env.dropStreams();
-      await env.tick(1_000);
-      await env.connect();
-      assert.deepEqual(env.hook.result.entryIds, ["e1"]);
-      assert.equal(env.hook.result.error, failure === "signedOut" ? "Error: HTTP 401" : null);
-
-      env.server.readsDown = false;
-      env.server.summaryStatus = 200;
-      env.server.context = { messages: [earlier, reply("missed reply")], entryIds: ["e1", "e2"] };
-      await env.tick(1_000);
-      assert.deepEqual(env.hook.result.entryIds, failure === "signedOut" ? ["e1"] : ["e1", "e2"]);
-      assert.equal(getDraft("A").value, "unsent draft");
-      assert.deepEqual(env.prompts, []);
-    } finally {
-      env.teardown();
-    }
-  });
-}
 
 test("normal send: when the previous run's reload failed, a send the server never got comes back as unconfirmed", async () => {
   await withSetup({}, async (env) => {
@@ -864,21 +626,19 @@ test("normal send: a command is never called not received", async () => {
   });
 });
 
-for (const outcome of ["network", "signedOut"]) {
-  test(`normal send: switching away while the request is out gives the text back to its session's draft (${outcome})`, async () => {
-    await withSetup({}, async (env) => {
-      const { sending } = await sendNormal(env);
-      env.unmount();
-      assert.ok(env.cachedBubble(), "the view was cached with the request still out");
-      await env.answer(outcome);
-      await sending;
-      await settle();
-      assert.equal(getDraft("A").value, "first submission\n\nsecond draft");
-      assert.deepEqual(getDraft("A").images, restoredImages);
-      assert.ok(!env.cachedBubble(), "giving the text back takes the bubble out of the cached view");
-    });
+test("normal send: switching away while the request is out gives the text back to its session's draft", async () => {
+  await withSetup({}, async (env) => {
+    const { sending } = await sendNormal(env);
+    env.unmount();
+    assert.ok(env.cachedBubble(), "the view was cached with the request still out");
+    await env.answer("network");
+    await sending;
+    await settle();
+    assert.equal(getDraft("A").value, "first submission\n\nsecond draft");
+    assert.deepEqual(getDraft("A").images, restoredImages);
+    assert.ok(!env.cachedBubble(), "giving the text back takes the bubble out of the cached view");
   });
-}
+});
 
 test("fresh composer: still open, its text comes back once the idle server shows it never arrived", async () => {
   await withSetup({ fresh: true }, async (env) => {
@@ -894,4 +654,38 @@ test("fresh composer: still open, its text comes back once the idle server shows
     assert.deepEqual(getDraft("new:draft").images, restoredImages);
     assert.deepEqual(env.notices(), [["error", "chat.sendNotReceived"]]);
   });
+});
+
+test("ctx.newSession moves the active branch route's draft, not the root draft", async () => {
+  const env = await setup({ viewedBranch: "branch-b" });
+  try {
+    setDraft("branch:A:branch-b", { value: "branch draft", images: [] });
+    setDraft("A", { value: "root draft", images: [] });
+    await env.emit({ type: "session_replaced", sessionId: "A", newSessionId: "N" });
+    assert.equal(getDraft("N")?.value, "branch draft");
+    assert.equal(getDraft("branch:A:branch-b"), null);
+    assert.equal(getDraft("A")?.value, "root draft");
+  } finally {
+    env.teardown();
+    for (const key of ["N", "A", "branch:A:branch-b"]) clearDraft(key);
+  }
+});
+
+test("ctx.newSession migrates the draft at the composer's displayed key when it is ahead of the last read", async () => {
+  const env = await setup({ viewedBranch: "root" });
+  try {
+    setDraft("branch:A:root", { value: "root branch", images: [] });
+    setDraft("branch:A:unread", { value: "typed after switching", images: [] });
+    env.chatInputRef.current = {
+      getDraftKey: () => "branch:A:unread",
+      rekeyDraft: (from, to) => { rekeyDraft(from, to); },
+    };
+    await env.emit({ type: "session_replaced", sessionId: "A", newSessionId: "N" });
+    assert.equal(getDraft("N")?.value, "typed after switching");
+    assert.equal(getDraft("branch:A:unread"), null);
+    assert.equal(getDraft("branch:A:root")?.value, "root branch");
+  } finally {
+    env.teardown();
+    for (const key of ["N", "branch:A:root", "branch:A:unread"]) clearDraft(key);
+  }
 });

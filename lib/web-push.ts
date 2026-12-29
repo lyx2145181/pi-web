@@ -4,13 +4,21 @@ import webpush from "web-push";
 import { writePrivateFileAtomicSync } from "./atomic-file";
 import { enLocale } from "./i18n/messages/en";
 import { getLocalePlugin } from "./i18n/registry";
+import type { NotificationKind } from "./notification-preferences";
 import { getAgentDir } from "./session-reader";
 import { sliceText } from "./text-cut";
 
+/**
+ * A browser's subscription. `turnComplete` / `needsInput` are its notification switches
+ * (#2165): `false` means it turned that kind off; a record from before them has neither and
+ * gets both.
+ */
 export interface PushSubscriptionRecord {
   endpoint: string;
   keys: { p256dh: string; auth: string };
   locale: string;
+  turnComplete?: boolean;
+  needsInput?: boolean;
 }
 
 interface PushStateFile {
@@ -32,7 +40,8 @@ interface WebPushEnvironment {
 export interface WebPushNotifier {
   getVapidPublicKey: () => string;
   addSubscription: (subscription: PushSubscriptionRecord) => void;
-
+  /** The browser turned notifications off; an endpoint not on record is ignored. */
+  removeSubscription: (endpoint: string) => void;
   /**
    * A run ended: `title` (the session's title, sessionNotificationTitle()) titles it, else it reads
    * "Session complete"; the body says whether the run `failed`, never what the error was.
@@ -122,6 +131,11 @@ function pushStatusCode(error: unknown): number | undefined {
  */
 type PushTextKey = "sessionComplete" | "taskFinished" | "taskFailed" | "attentionNeeded" | "extensionInputNeeded";
 
+/** Whether a subscription wants pushes of `kind`; only an explicit `false` opts out. */
+export function subscriptionWants(subscription: PushSubscriptionRecord, kind: NotificationKind): boolean {
+  return subscription[kind] !== false;
+}
+
 export function localeText(locale: string, key: PushTextKey): string {
   const messageKey = `i18n.${key}` as const;
   return getLocalePlugin(locale)?.messages[messageKey] || enLocale.messages[messageKey];
@@ -149,8 +163,14 @@ export function createWebPushNotifier(environment: WebPushEnvironment): WebPushN
       ];
       saveState();
     },
+    removeSubscription(endpoint) {
+      const kept = state.subscriptions.filter((s) => s.endpoint !== endpoint);
+      if (kept.length === state.subscriptions.length) return;
+      state.subscriptions = kept;
+      saveState();
+    },
     notifySessionComplete(sessionId, title, failed = false) {
-      return sendAll((locale) => ({
+      return sendAll("turnComplete", (locale) => ({
         title: title ?? localeText(locale, "sessionComplete"),
         body: localeText(locale, failed ? "taskFailed" : "taskFinished"),
         url: `/?session=${encodeURIComponent(sessionId)}`,
@@ -158,7 +178,7 @@ export function createWebPushNotifier(environment: WebPushEnvironment): WebPushN
       }));
     },
     notifySessionWaiting(sessionId, title, requestId, message) {
-      return sendAll((locale) => ({
+      return sendAll("needsInput", (locale) => ({
         title: title ?? localeText(locale, "attentionNeeded"),
         body: sliceText(message.trim(), 0, MAX_PUSH_BODY_CHARS) || localeText(locale, "extensionInputNeeded"),
         url: `/?session=${encodeURIComponent(sessionId)}`,
@@ -170,11 +190,13 @@ export function createWebPushNotifier(environment: WebPushEnvironment): WebPushN
     },
   };
 
-  /** One push per subscription, in its locale; a subscription the push service no longer knows is dropped. */
-  async function sendAll(payloadFor: (locale: string) => PushPayload): Promise<void> {
-    if (state.subscriptions.length === 0) return;
+  /**
+   * One push per subscription that wants `kind`, in its locale; a subscription the push service
+   * no longer knows is dropped.
+   */
+  async function sendAll(kind: NotificationKind, payloadFor: (locale: string) => PushPayload): Promise<void> {
     let pruned = false;
-    for (const subscription of [...state.subscriptions]) {
+    for (const subscription of state.subscriptions.filter((s) => subscriptionWants(s, kind))) {
       try {
         await environment.send(
           subscription,
@@ -210,6 +232,10 @@ export function getVapidPublicKey(): Promise<string> {
 
 export function addSubscription(subscription: PushSubscriptionRecord): Promise<void> {
   return getNotifier().then((notifier) => notifier.addSubscription(subscription));
+}
+
+export function removeSubscription(endpoint: string): Promise<void> {
+  return getNotifier().then((notifier) => notifier.removeSubscription(endpoint));
 }
 
 export async function notifySessionComplete(sessionId: string, title?: string, failed?: boolean): Promise<void> {

@@ -29,7 +29,7 @@ import { BranchPanel } from "./BranchPanel";
 import { BranchNavigator, hasSessionBranches } from "./BranchNavigator";
 import { AgentMiniStrip } from "./AgentMiniStrip";
 import { AgentSessionPanel, sessionTitle } from "./AgentSessionPanel";
-import { PanelErrorBoundary } from "./DebugPanelBoundary";
+import { DebugPanelBoundary } from "./DebugPanelBoundary";
 import { SessionChatPanel } from "./SessionChatPanel";
 import { newTerminalTab, nextTerminalNumber, restoreTerminalTabs, terminalTabLabel, TERMINAL_TABS_KEY, type TerminalTab } from "./terminal-tab-state";
 import { appendSideTab, restoreSideTabs, sideTabsKey } from "./side-tab-state";
@@ -38,6 +38,7 @@ import { useFontPreferences } from "@/hooks/useFontPreferences";
 import { useI18n } from "@/hooks/useI18n";
 import { useBackToClose } from "@/hooks/useBackToClose";
 import { useIsMobile, useIsNarrowMobile } from "@/hooks/useIsMobile";
+import { useSessionSwipe } from "@/hooks/useSessionSwipe";
 import { useViewportHeight } from "@/hooks/useViewportHeight";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { useAudio } from "@/hooks/useAudio";
@@ -50,8 +51,10 @@ import {
   shouldShowBrowserNotification,
   showBrowserNotification,
 } from "@/lib/browser-notifications";
-import { setupPushSubscription } from "@/lib/push-client";
+import { removePushSubscription, setupPushSubscription } from "@/lib/push-client";
+import { notificationAllowed, type NotificationKind } from "@/lib/notification-preferences";
 import { sessionNotificationTitle } from "@/lib/session-fork-name";
+import { getNotificationPreferences, useNotificationPreferences } from "@/hooks/useNotificationPreferences";
 import { startPageVisibilityTracking } from "@/lib/page-debug";
 import type { DebugClientSession } from "@/lib/debug-types";
 import { getInitialNavigation, linkedSessionId, withTabOpen } from "@/lib/initial-navigation";
@@ -153,12 +156,23 @@ export function AppShell() {
 
   // Once the user has granted notification permission, register a Web Push
   // subscription so the server can notify backgrounded PWAs (notably iOS,
-  // which suspends page JS and never receives the SSE completion event).
+  // which suspends page JS and never receives the SSE completion event). The
+  // notification switches (Settings › General, any tab) re-send it with the
+  // kinds they want, and the master switch off removes it (#2165).
+  const notificationPreferences = useNotificationPreferences();
   useEffect(() => {
     if (typeof window === "undefined" || !("Notification" in window)) return;
+    // The stored switches, not the render's: after server rendering the first
+    // render has all of them on, and a page with the master off must not
+    // subscribe for that moment.
+    const preferences = getNotificationPreferences();
+    if (!preferences.enabled) {
+      void removePushSubscription();
+      return;
+    }
     if (Notification.permission !== "granted") return;
-    void setupPushSubscription(locale);
-  }, [locale]);
+    void setupPushSubscription(locale, preferences);
+  }, [locale, notificationPreferences]);
   // Audio ownership lives here (not in ChatWindow) so the completion tone can
   // also fire for tasks finishing in a non-active workspace whose ChatWindow
   // is not mounted. ChatWindow receives the audio callbacks as props.
@@ -563,12 +577,6 @@ export function AppShell() {
     setMobileToolbarMoreOpen(false);
     setActiveTopPanel("session");
   }, [isMobile]);
-
-  const closeSettings = useCallback(() => {
-    setSettingsSection(null);
-    setSettingsModelsTarget(null);
-    setModelsRefreshKey((key) => key + 1);
-  }, []);
 
   // The composer opens Settings too: a bare /mcp opens Settings › MCP (useAgentSession), and the
   // empty new-session page a provider's pane in Settings › Models.
@@ -1261,17 +1269,21 @@ export function AppShell() {
   }, [invalidateWorkspaceRestore, router]);
 
   const deliverSessionNotification = useCallback(({
+    kind,
     targetSession,
     title,
     body,
     tag,
   }: {
+    kind: NotificationKind;
     targetSession: SessionInfo | null;
     title: string;
     body: string;
     tag?: string;
   }) => {
     if (!("Notification" in window)) return;
+    // Switched off: no notification, and no permission prompt for one.
+    if (!notificationAllowed(notificationPreferences, kind)) return;
 
     const fire = () => {
       const sessionUrl = targetSession ? `/?session=${encodeURIComponent(targetSession.id)}` : "/";
@@ -1289,16 +1301,16 @@ export function AppShell() {
 
     if (Notification.permission === "granted") {
       fire();
-      void setupPushSubscription(locale);
+      void setupPushSubscription(locale, notificationPreferences);
     } else if (Notification.permission === "default") {
       void Notification.requestPermission().then((p) => {
         if (p === "granted") {
           fire();
-          void setupPushSubscription(locale);
+          void setupPushSubscription(locale, notificationPreferences);
         }
       });
     }
-  }, [handleSelectSession, locale]);
+  }, [handleSelectSession, locale, notificationPreferences]);
 
   const handleAgentEnd = useCallback((end: AgentEndInfo) => {
     // The sidebar's reload merges the selected session's new row into it
@@ -1318,6 +1330,7 @@ export function AppShell() {
       });
     }
     deliverSessionNotification({
+      kind: "turnComplete",
       targetSession,
       title: (targetSession && sessionNotificationTitle(targetSession)) || translate("i18n.sessionComplete"),
       body: translate(end.failed ? "i18n.taskFailed" : "i18n.taskFinished"),
@@ -1346,6 +1359,7 @@ export function AppShell() {
     if (!claimExtensionAttentionNotification(request, notifiedAttentionRequestIdsRef.current)) return;
 
     deliverSessionNotification({
+      kind: "needsInput",
       targetSession: selectedSession,
       title: translate("i18n.attentionNeeded"),
       body: request.method === "custom"
@@ -1844,6 +1858,13 @@ export function AppShell() {
     />
   ) : null;
   const showChat = selectedSession !== null || effectiveNewSessionCwd !== null;
+  const sessionSwipe = useSessionSwipe(
+    isMobile && !sidebarOpen && !rightPanelOpen && !activeTopPanel && !mobileToolbarMoreOpen && !mobileMinimapOpen && !settingsSection,
+    () => {
+      sidebarControlRef.current?.showSessions();
+      setSidebarOpen(true);
+    },
+  );
   const projectTrustCwd = selectedSession?.cwd ?? effectiveNewSessionCwd;
   const hasRecentProjects = useMemo(
     () => sessionCatalog.some((session) => Boolean(session.projectRoot ?? session.cwd)),
@@ -2917,9 +2938,9 @@ export function AppShell() {
               position: "fixed", top: topPanelPos.top, left: topPanelPos.left,
               maxWidth: topPanelPos.width, width: "max-content", zIndex: 500,
             }}>
-              <PanelErrorBoundary>
+              <DebugPanelBoundary fallback={translate("i18n.failed")}>
                 <BranchPanel controls={branchControls} onClose={() => setActiveTopPanel(null)} />
-              </PanelErrorBoundary>
+              </DebugPanelBoundary>
             </div>
           )}
           {activeTopPanel && activeTopPanel !== "branches" && topPanelPos && (
@@ -2951,23 +2972,19 @@ export function AppShell() {
                 />
               )}
               {activeTopPanel === "system" && (
-                <PanelErrorBoundary>
-                  <SystemPromptPanel
-                    cwd={selectedSession?.cwd ?? effectiveNewSessionCwd}
-                    loading={systemInfoLoading}
-                    prompt={systemPrompt}
-                    translate={translate}
-                  />
-                </PanelErrorBoundary>
+                <SystemPromptPanel
+                  cwd={selectedSession?.cwd ?? effectiveNewSessionCwd}
+                  loading={systemInfoLoading}
+                  prompt={systemPrompt}
+                  translate={translate}
+                />
               )}
               {activeTopPanel === "tools" && (
-                <PanelErrorBoundary>
-                  <ToolDefinitionsPanel
-                    loading={systemInfoLoading}
-                    tools={systemTools}
-                    translate={translate}
-                  />
-                </PanelErrorBoundary>
+                <ToolDefinitionsPanel
+                  loading={systemInfoLoading}
+                  tools={systemTools}
+                  translate={translate}
+                />
               )}
               {activeTopPanel === "session" && (
                 <div className="session-info-popover" style={{
@@ -3174,13 +3191,13 @@ export function AppShell() {
                 </div>
               )}
               {activeTopPanel === "debug" && (
-                <PanelErrorBoundary>
+                <DebugPanelBoundary fallback={translate("debug.failed")}>
                   <DebugPanel
                     readerRef={debugSnapshotReaderRef}
                     selectedSessionId={selectedSession?.id ?? null}
                     sessions={sessionsWithSelection}
                   />
-                </PanelErrorBoundary>
+                </DebugPanelBoundary>
               )}
             </div>
           )}
@@ -3205,7 +3222,7 @@ export function AppShell() {
         </div>
 
         {/* Chat content */}
-        <div style={{ flex: 1, overflow: "hidden", position: "relative" }}>
+        <div {...sessionSwipe} style={{ flex: 1, overflow: "hidden", position: "relative" }}>
           {showChat ? (
             <ChatWindow
               key={sessionKey}
@@ -3406,33 +3423,31 @@ export function AppShell() {
                 hidden={!isActive}
                 style={{ width: "100%", height: "100%" }}
               >
-                <PanelErrorBoundary>
-                  <FileViewer
-                    filePath={tab.filePath!}
-                    cwd={activeCwd ?? undefined}
-                    sourceSessionId={tab.sourceSessionId}
-                    gitRefreshKey={explorerRefreshKey}
-                    initialDisplayMode={tab.initialDisplayMode}
-                    initialPage={tab.page}
-                    initialLines={tab.lines}
-                    initialState={tab.viewerState}
-                    watchEnabled={activeAndOpen}
-                    onStateChange={(viewerState) => handleFileViewerStateChange(
-                      fileWorkspaceGeneration,
-                      tab.id,
-                      tabRevision,
-                      viewerState,
-                    )}
-                    onMentionLines={activeAndOpen ? handleFileLineMention : undefined}
-                    onAtMention={handleAtMention}
-                    quoteActions={activeAndOpen ? fileQuoteActions : undefined}
-                    onOpenFile={(filePath, target) => handleOpenFile(
-                      filePath,
-                      getFileName(filePath),
-                      { sourceSessionId: tab.sourceSessionId, target },
-                    )}
-                  />
-                </PanelErrorBoundary>
+                <FileViewer
+                  filePath={tab.filePath!}
+                  cwd={activeCwd ?? undefined}
+                  sourceSessionId={tab.sourceSessionId}
+                  gitRefreshKey={explorerRefreshKey}
+                  initialDisplayMode={tab.initialDisplayMode}
+                  initialPage={tab.page}
+                  initialLines={tab.lines}
+                  initialState={tab.viewerState}
+                  watchEnabled={activeAndOpen}
+                  onStateChange={(viewerState) => handleFileViewerStateChange(
+                    fileWorkspaceGeneration,
+                    tab.id,
+                    tabRevision,
+                    viewerState,
+                  )}
+                  onMentionLines={activeAndOpen ? handleFileLineMention : undefined}
+                  onAtMention={handleAtMention}
+                  quoteActions={activeAndOpen ? fileQuoteActions : undefined}
+                  onOpenFile={(filePath, target) => handleOpenFile(
+                    filePath,
+                    getFileName(filePath),
+                    { sourceSessionId: tab.sourceSessionId, target },
+                  )}
+                />
               </div>
             );
           })}
@@ -3443,16 +3458,14 @@ export function AppShell() {
           )}
           {terminalTabs.map((tab) => (
             <div key={tab.id} hidden={tab.id !== activeFileTabId} style={{ width: "100%", height: "100%" }}>
-              <PanelErrorBoundary>
-                <TerminalPanel
-                  tab={tab}
-                  active={rightPanelOpen && tab.id === activeFileTabId}
-                  onNew={() => handleNewTerminal(tab.cwd)}
-                  onRestart={() => setTerminalTabs((tabs) => tabs.map((item) => item.id === tab.id ? { ...item, closing: "restart" } : item))}
-                  onClosed={() => handleTerminalClosed(tab)}
-                  onCloseError={() => setTerminalTabs((tabs) => tabs.map((item) => item.id === tab.id ? { ...item, closing: undefined } : item))}
-                />
-              </PanelErrorBoundary>
+              <TerminalPanel
+                tab={tab}
+                active={rightPanelOpen && tab.id === activeFileTabId}
+                onNew={() => handleNewTerminal(tab.cwd)}
+                onRestart={() => setTerminalTabs((tabs) => tabs.map((item) => item.id === tab.id ? { ...item, closing: "restart" } : item))}
+                onClosed={() => handleTerminalClosed(tab)}
+                onCloseError={() => setTerminalTabs((tabs) => tabs.map((item) => item.id === tab.id ? { ...item, closing: undefined } : item))}
+              />
             </div>
           ))}
           {activeLongLivedTab && longLivedUiFeed && (
@@ -3497,37 +3510,37 @@ export function AppShell() {
       </div>
     </div>
     {settingsSection && (
-      <PanelErrorBoundary onDismiss={closeSettings}>
-        <SettingsPanel
-          cwd={projectTrustCwd}
-          sessionId={selectedSession?.id ?? null}
-          initialSection={settingsSection}
-          modelsTarget={settingsModelsTarget}
-          openAtHome={settingsOpenAtHome}
-          quoteSelectionEnabled={quoteSelectionEnabled}
-          onQuoteSelectionChange={handleQuoteSelectionChange}
-          onClose={closeSettings}
-          onSessionReloaded={() => setSessionKey((key) => key + 1)}
-          projectTrust={projectTrust}
-          onOpenTrustDialog={openProjectTrustDialog}
-          onProjectTrustChanged={handleProjectTrustChanged}
-        />
-      </PanelErrorBoundary>
+      <SettingsPanel
+        cwd={projectTrustCwd}
+        sessionId={selectedSession?.id ?? null}
+        initialSection={settingsSection}
+        modelsTarget={settingsModelsTarget}
+        openAtHome={settingsOpenAtHome}
+        quoteSelectionEnabled={quoteSelectionEnabled}
+        onQuoteSelectionChange={handleQuoteSelectionChange}
+        onClose={() => {
+          setSettingsSection(null);
+          setSettingsModelsTarget(null);
+          setModelsRefreshKey((key) => key + 1);
+        }}
+        onSessionReloaded={() => setSessionKey((key) => key + 1)}
+        projectTrust={projectTrust}
+        onOpenTrustDialog={openProjectTrustDialog}
+        onProjectTrustChanged={handleProjectTrustChanged}
+      />
     )}
     {/* After Settings, so it opens above it (z-index 1100 over 1000) when Settings › MCP asks for it. */}
     {projectTrustDialogOpen && projectTrustCwd && (
-      <PanelErrorBoundary onDismiss={() => setProjectTrustDialogOpen(false)}>
-        <ProjectTrustDialog
-          cwd={projectTrustCwd}
-          busy={projectTrustBusy}
-          error={projectTrustError}
-          onCancel={() => {
-            if (!projectTrustBusy) setProjectTrustDialogOpen(false);
-          }}
-          onConfirm={() => void handleTrustProject()}
-          onStatus={setProjectTrust}
-        />
-      </PanelErrorBoundary>
+      <ProjectTrustDialog
+        cwd={projectTrustCwd}
+        busy={projectTrustBusy}
+        error={projectTrustError}
+        onCancel={() => {
+          if (!projectTrustBusy) setProjectTrustDialogOpen(false);
+        }}
+        onConfirm={() => void handleTrustProject()}
+        onStatus={setProjectTrust}
+      />
     )}
     </OpenSessionContext.Provider>
   );

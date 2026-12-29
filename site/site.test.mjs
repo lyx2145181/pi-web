@@ -71,9 +71,10 @@ test("the page imports the generated standalone scene and calls its exported mou
   assert.match(readFileSync(join(sceneDir, entry), "utf8"), /^export function mount\(/m);
 });
 
-test("this fork retains the site source without adopting upstream Pages or desktop release automation", () => {
+test("this fork keeps ordinary CI without upstream publishing workflows", () => {
   assert.match(html, /<script\b[^>]*\bsrc="(?:\.\/)?main\.js"/);
-  for (const workflow of ["site-pages.yml", "macos-app.yml", "windows-app.yml"]) {
+  assert.ok(existsSync(join(root, ".github", "workflows", "ci.yml")));
+  for (const workflow of ["site-pages.yml", "demo-pages.yml", "macos-app.yml", "windows-app.yml", "publish.yml"]) {
     assert.equal(existsSync(join(root, ".github", "workflows", workflow)), false, workflow);
   }
 });

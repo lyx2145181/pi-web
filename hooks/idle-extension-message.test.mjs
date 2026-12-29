@@ -33,6 +33,7 @@ async function setup({ hold = [] } = {}) {
   // ("bash"), from answering.
   const server = {
     entries: [["e1", user("one")], ["e2", assistant("two")], ["e3", user("three")], ["e4", assistant("four")]],
+    branches: {},
     leafId: null,
     hold: new Set(hold),
     held: [],
@@ -40,6 +41,7 @@ async function setup({ hold = [] } = {}) {
     commands: [],
   };
   const leaf = () => server.leafId ?? server.entries.at(-1)[0];
+  const entriesFor = (leafId) => server.branches[leafId] ?? server.entries;
   const context = (slice, hasMore) => ({
     messages: slice.map(([, message]) => message),
     entryIds: slice.map(([id]) => id),
@@ -73,30 +75,37 @@ async function setup({ hold = [] } = {}) {
     if (url.pathname.startsWith("/api/models")) return json({ models: {}, modelList: [] });
     if (url.pathname === "/api/sessions/A") {
       return answer("full", () => {
-        const start = Math.max(0, server.entries.length - 2);
-        const ids = server.entries.map(([id]) => id).join(",");
-        return { sessionId: "A", filePath: "/A.jsonl", leafId: leaf(), tree: [], treeFormat: "summary", snapshotRevision: `r:${ids}:${leaf()}`, context: context(server.entries.slice(start), start > 0) };
+        const leafId = leaf();
+        const entries = entriesFor(leafId);
+        const start = Math.max(0, entries.length - 2);
+        const ids = entries.map(([id]) => id).join(",");
+        return { sessionId: "A", filePath: "/A.jsonl", leafId, tree: [], treeFormat: "summary", snapshotRevision: `r:${ids}:${leafId}`, context: context(entries.slice(start), start > 0) };
       });
     }
     if (url.pathname === "/api/sessions/A/context") {
       const before = url.searchParams.get("before");
       if (before) {
         return answer("page", () => {
-          const end = server.entries.findIndex(([id]) => id === before);
-          return { context: context(server.entries.slice(Math.max(0, end - 2), end), end > 2) };
+          const leafId = url.searchParams.get("leafId") ?? leaf();
+          const entries = entriesFor(leafId);
+          const end = entries.findIndex(([id]) => id === before);
+          return { context: context(entries.slice(Math.max(0, end - 2), end), end > 2) };
         });
       }
       assert.equal(url.searchParams.get("tail"), "1");
       return answer("tail", () => {
-        let start = server.entries.length - 1;
-        while (start > 0 && !["user", "assistant"].includes(server.entries[start][1].role)) start--;
-        return { context: context(server.entries.slice(start), start > 0), leafId: leaf() };
+        const leafId = leaf();
+        const entries = entriesFor(leafId);
+        let start = entries.length - 1;
+        while (start > 0 && !["user", "assistant"].includes(entries[start][1].role)) start--;
+        return { context: context(entries.slice(start), start > 0), leafId };
       });
     }
     if (url.pathname === "/api/sessions/A/state") return json({ running: false, state: { isStreaming: false, isPromptRunning: false } });
     if (url.pathname === "/api/agent/A" && init.body) {
       const command = JSON.parse(init.body);
       server.commands.push(command);
+      if (command.type === "navigate_tree") server.leafId = command.targetId;
       if (command.type === "bash") return answer("bash", () => ({ success: true, data: null }));
       return json({ success: true, data: null });
     }
@@ -139,8 +148,7 @@ test("an idle message appends after the window and keeps the pages loaded above"
   const env = await setup();
   try {
     assert.deepEqual(env.texts(), ["three", "four"]);
-    const { loadContext, activeLeafId, historyCursor } = env.hook.result;
-    await loadContext("A", activeLeafId, historyCursor);
+    await env.hook.result.loadContext("A", env.hook.result.activeLeafId, env.hook.result.historyCursor);
     await env.flush();
     assert.deepEqual(env.texts(), ["one", "two", "three", "four"], "the reader paged up");
     const fullReads = env.server.reads.full;
@@ -321,6 +329,38 @@ test("a `!` command's record a tail read finds first waits for the command's rea
     assert.equal(env.hook.result.pendingBash, null);
     assert.deepEqual(env.hook.result.entryIds, ["b1", "c1"], "the command's read shows both once");
     assert.equal(env.server.reads.tail, 2, "and the read came again after it");
+  } finally {
+    env.teardown();
+  }
+});
+
+
+test("an idle tail read that crosses a branch switch with a shared anchor is dropped", async () => {
+  const env = await setup();
+  try {
+    assert.deepEqual(env.texts(), ["three", "four"]);
+    // The other branch ends at the same anchor entry e4, without c1.
+    env.server.branches.e4 = env.server.entries.map(([id, message]) => [id, message]);
+    env.server.hold.add("tail");
+    await env.post("c1", custom("Old branch message"));
+    assert.equal(env.server.reads.tail, 1, "the idle tail read is out");
+    assert.deepEqual(env.texts(), ["three", "four"], "the held tail read has not landed yet");
+
+    // The reader switches to the other branch before the tail body arrives.
+    assert.equal(await env.hook.result.handleNavigate("e4"), true);
+    await env.flush();
+    assert.equal(env.hook.result.activeLeafId, "e4");
+    assert.deepEqual(env.hook.result.entryIds, ["e3", "e4"]);
+    assert.deepEqual(env.texts(), ["three", "four"]);
+    const snapshot = getSessionViewSnapshot("A");
+
+    // The old branch's idle tail shares anchor e4: it must not append c1 into
+    // the newly selected branch or widen its cached window.
+    await env.release("tail");
+    assert.deepEqual(env.texts(), ["three", "four"]);
+    assert.deepEqual(env.hook.result.entryIds, ["e3", "e4"]);
+    assert.deepEqual(getSessionViewSnapshot("A"), snapshot);
+    assert.deepEqual(getSessionViewSnapshot("A")?.loadedEntryIds, ["e3", "e4"]);
   } finally {
     env.teardown();
   }

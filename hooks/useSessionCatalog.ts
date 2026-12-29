@@ -160,9 +160,6 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
         completionNotificationSuppressedSessionIds?: string[];
       };
       if (loadId !== sessionLoadIdRef.current) return false;
-      if (!Array.isArray(data.sessions) || !Number.isFinite(data.sessionListVersion)) {
-        throw new Error("Invalid session catalog response");
-      }
       // A summary row whose file changed since the last scan is the only one
       // without its details; the others were checked against their file's stat.
       const needsDetails = data.sessions.some((session) => session.detailsPending === true);

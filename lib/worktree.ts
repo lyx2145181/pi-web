@@ -161,11 +161,27 @@ function checkInferredRepo(repoRoot: string): Promise<string | null> {
 
 // A repository's worktree folder is its own path plus this; `removedWorktreeRepo()` strips it back.
 const DEFAULT_WORKTREE_BASE_SUFFIX = "-worktrees";
+const SIBLING_WORKTREE_BASE_SUFFIX = /^[A-Za-z0-9._-]*[A-Za-z0-9_-]$/;
 
-/** Only portable sibling-name suffixes; nested paths are ambiguous after removal. */
+/** The folder suffix for new checkouts. Besides portable sibling names, the
+ * upstream layout may put checkouts below the repository (a leading `/`), but
+ * such nested paths are never inferred back after removal. */
 function worktreeBaseSuffix(): string {
   const suffix = process.env.PI_WEB_WORKTREE_BASE_SUFFIX?.trim() ?? "";
-  return /^[A-Za-z0-9._-]*[A-Za-z0-9_-]$/.test(suffix) ? suffix : DEFAULT_WORKTREE_BASE_SUFFIX;
+  if (!suffix) return DEFAULT_WORKTREE_BASE_SUFFIX;
+  if (SIBLING_WORKTREE_BASE_SUFFIX.test(suffix)) return suffix;
+  const separator = process.platform === "win32" ? /[\\/]/ : /\//;
+  const hasParentSegment = /(^|[\\/])\.\.([\\/]|$)/.test(suffix);
+  const hasUnsupported = suffix.includes("\0") || (process.platform === "win32" && suffix.includes(":"));
+  return separator.test(suffix) && !hasParentSegment && !hasUnsupported
+    ? suffix
+    : DEFAULT_WORKTREE_BASE_SUFFIX;
+}
+
+/** Only portable sibling names can be stripped back unambiguously after removal. */
+function siblingWorktreeBaseSuffix(): string | null {
+  const suffix = worktreeBaseSuffix();
+  return SIBLING_WORKTREE_BASE_SUFFIX.test(suffix) ? suffix : null;
 }
 
 async function inferRemovedWorktreeAsync(cwd: string): Promise<ProjectInfo | null> {
@@ -175,7 +191,8 @@ async function inferRemovedWorktreeAsync(cwd: string): Promise<ProjectInfo | nul
 }
 
 function removedWorktreeRepo(cwd: string): string | null {
-  const suffix = worktreeBaseSuffix();
+  const suffix = siblingWorktreeBaseSuffix();
+  if (!suffix) return null;
   const parent = dirname(cwd);
   if (!parent.endsWith(suffix)) return null;
   return parent.slice(0, -suffix.length) || null;
@@ -187,13 +204,17 @@ function removedWorktreeRepo(cwd: string): string | null {
  * under the main repo instead of letting them dangle as a phantom project.
  * The dir name is the sanitized branch name — close enough for display.
  *
- * Inference is by that naming convention and a sibling that is a repository
- * (`<repoRoot>/.git`, or a bare clone), never by `git worktree list`: `git worktree remove`
- * deletes the directory *and* its admin entry, so nothing survives to ask. It names one
- * folder and nothing else — the parent of the cwd with the configured suffix stripped.
- * This is grouping metadata, never a file-root grant. `/api/models` takes the repo as another cwd and
- * re-checks it against the allowed roots itself. `resolveProject()` asks the same
- * question without blocking (`inferRemovedWorktreeAsync()`).
+ * Inference is only for a portable sibling naming convention and a sibling
+ * that is a repository (`<repoRoot>/.git`, or a bare clone), never by
+ * `git worktree list`: `git worktree remove` deletes the directory *and* its
+ * admin entry, so nothing survives to ask. Checkouts placed inside the
+ * repository (a path-like suffix) are not inferred: an ordinary repository
+ * subdirectory cannot be distinguished from one reliably. It names one folder
+ * and nothing else — the parent of the cwd with the configured sibling suffix
+ * stripped. This is grouping metadata, never a file-root grant. `/api/models`
+ * takes the repo as another cwd and re-checks it against the allowed roots
+ * itself. `resolveProject()` asks the same question without blocking
+ * (`inferRemovedWorktreeAsync()`).
  */
 export function inferRemovedWorktree(cwd: string): ProjectInfo | null {
   const repoRoot = removedWorktreeRepo(cwd);

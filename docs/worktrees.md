@@ -52,7 +52,7 @@ and you create branch `codex/worktree-help`, the worktree is created under:
 /Users/alex/Documents/Workspace/pi-web-worktrees/codex-worktree-help
 ```
 
-`PI_WEB_WORKTREE_BASE_SUFFIX` replaces `-worktrees` with a suffix for a sibling directory, such as `_wt`. Use ASCII letters, digits, dots, underscores or hyphens, with no final dot. Blank or unsupported values (including paths such as `/wt/`) use `-worktrees`. Restart after changing it; existing worktrees stay where they are. Git still groups live worktrees wherever they are located. Pi Web can group a removed worktree by the current sibling naming convention, but that does not make its repository browsable. Old nested locations are not inferred after removal: they cannot be distinguished reliably from ordinary repository subdirectories.
+`PI_WEB_WORKTREE_BASE_SUFFIX` replaces the `-worktrees` in that path, and it is `-worktrees` when the variable is unset or blank. A sibling suffix may use ASCII letters, digits, dots, underscores or hyphens (not a trailing dot). Unsupported sibling names use `-worktrees`. A path-like value such as `/wt/` still places checkouts inside the repository; relative `..` paths are not accepted. Restart after changing it; existing worktrees stay where they are. Git still groups live worktrees wherever they are located. After removal, Pi Web can only infer a project for the current portable sibling naming convention: removed checkouts inside the repository are not inferred, because they cannot be distinguished reliably from ordinary repository subdirectories. Inferred grouping is display metadata only and never makes a repository browsable.
 
 A value that starts with `/` puts the folder inside the repository, for a parent folder you want to keep to repositories only:
 
@@ -84,7 +84,7 @@ Each session still remembers the working directory it was created with. That mea
 
 - A session started in a worktree continues to use that worktree path.
 - A session started in the main checkout continues to use the main checkout.
-- If a removed worktree matches the current sibling naming convention, its old sessions stay grouped under the project. Otherwise they remain visible under their recorded directory.
+- If a removed worktree matches the current portable sibling naming convention, its old sessions stay grouped under the project. Otherwise they remain visible under their recorded directory.
 
 ## Troubleshooting
 

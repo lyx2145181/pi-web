@@ -7,8 +7,6 @@ policy, and 4 and 5 with it, were revised in place after implementation: the
 narrowed allow-list made providers that fold tool changes into the head drop
 the parent's cache from token one (see the notes in those decisions).
 
-**Personal fork:** This record describes the upstream cache trade-off. The fork keeps the hard SDK tool allow-list instead: side-chat requests and execution both use the narrowed tool set, with an additional execution guard for direct and nested calls. The tool declarations and cache behavior in upstream decisions 3–5 do not apply to the fork. This also rejects the later same-prefix Code mode change: re-creating `codemode` would add an orchestration tool outside the hard list, even if its individual calls were guarded. See [Side chats](../agents/side-sessions.md) for the deployed behavior and its resource boundaries.
-
 ## Context
 
 Codex's `/side` forks the current chat for a detour: its history stays available
@@ -132,8 +130,8 @@ task or losing the parent's context.
   deleted on its own from the Agents switcher, or with its parent.
 - Extensions' `session_start` and other handlers run in a side chat too, as they do
   in any session. That is what keeps its prompt and models the parent's.
-- Upstream's Tools panel shows the parent's loadout, including the tools the
-  policy extension blocks. In the personal fork, the panel uses the narrowed loadout.
+- The Tools panel of a side chat shows the parent's loadout, including the tools
+  the policy extension blocks; the block result names what runs.
 - Viewing a subagent in its tab now opens its event stream, which can start a wrapper
   for a finished run, as opening it in the main chat always could.
 

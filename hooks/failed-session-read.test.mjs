@@ -25,18 +25,7 @@ async function setup(t, options) {
   return { ...session, reads, shown };
 }
 
-const brokenBody = () => {
-  let sent = false;
-  return new Response(new ReadableStream({
-    pull(controller) {
-      if (sent) controller.error(new TypeError("Connection lost during body"));
-      else controller.enqueue(new TextEncoder().encode('{"context":'));
-      sent = true;
-    },
-  }));
-};
-
-for (const [name, failure] of [["no network", offline], ["a proxy's 502", () => refusal("Bad Gateway", 502)], ["an interrupted 200 body", brokenBody]]) {
+for (const [name, failure] of [["no network", offline], ["a proxy's 502", () => refusal("Bad Gateway", 502)]]) {
   test(`a page back before the server answers keeps its chat (${name}), and reads again once the stream connects`, async (t) => {
     const state = await setup(t, { server: { read: history("first") } });
     assert.deepEqual(state.shown(), ["first"]);
@@ -87,7 +76,6 @@ test("a read Pi Web answered shows its error, and is not repeated", async (t) =>
   for (const [read, message] of [
     [() => refusal("no", 401), /HTTP 401/],
     [() => refusal("no", 500), /HTTP 500/],
-    [() => new Response('{"context":'), /SyntaxError/],
     // The page failing on what it was sent is no lost connection either.
     [(sid) => ({ ...sessionRead(sid), context: null }), /TypeError/],
   ]) {

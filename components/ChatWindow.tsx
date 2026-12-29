@@ -422,7 +422,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   }, [chatInputRef, onSessionEnded]);
 
   const {
-    data: sessionData, loading, error, messages, activeToolResults, toolClocks, entryIds, messageKeys, liveUserEntryIds, historyCursor, historyWindowRef, hasEarlierMessages, earlierTurnCount, streamingStore,
+    data: sessionData,
+    loading, error, messages, activeToolResults, toolClocks, entryIds, messageKeys, liveUserEntryIds, historyCursor, historyWindowRef, hasEarlierMessages, earlierTurnCount, streamingStore,
     agentRunning, bashRunning, pendingBash, modelNames, modelList, modelsListed, modelError, missingCwd, canForkMissingCwd, modelScopeWarnings, isModelScopeActive, allModelList, modelThinkingLevels, modelThinkingLevelMaps, toolPreset, thinkingLevel,
     retryInfo, contextUsage, forkingEntryId,
     isCompacting, compactError, compactResult, displayModel: displayModelValue, modelSwitching, sessionStats,
@@ -663,6 +664,10 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   const restoreWindowRef = useRef<number | null>(null);
   const [showSideContext, setShowSideContext] = useState(false);
   useEffect(() => { setShowSideContext(false); }, [session?.id]);
+  const sideHistory = useMemo(
+    () => getSideChatHistoryState(messages, hasEarlierMessages, showSideContext),
+    [messages, hasEarlierMessages, showSideContext],
+  );
   const toggleSideContext = useCallback(() => {
     const window = historyPaging.getWindow();
     const container = scrollContainerRef.current;
@@ -671,11 +676,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     } else {
       historyPaging.cancelAnchor(window);
     }
-    setShowSideContext(!showSideContext);
+    setShowSideContext((prev) => !prev);
   }, [historyPaging, showSideContext, scrollContainerRef]);
   const pendingScrollRestoreRef = useRef(pendingScrollRestore);
   pendingScrollRestoreRef.current = pendingScrollRestore;
-  const locateTarget = branchLocation?.confirmed && branchLocation.routeId === currentRoute ? branchLocation : null;
+  const locateTarget = branchLocation?.confirmed && branchLocation.sessionId === session?.id
+    && branchLocation.routeId === currentRoute ? branchLocation : null;
   const transcriptTarget = searchTarget ?? locateTarget;
   const [pendingSearch, setPendingSearch] = useState<{ target: NonNullable<Props["searchTarget"]>; window: number } | null>(null);
   const pendingSearchScroll = pendingSearch?.target === transcriptTarget && historyPaging.isCurrent(pendingSearch.window)
@@ -686,19 +692,6 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   const clearRenderedBranchTarget = useCallback(() => {
     setBranchLocation((current) => current === renderedBranchTarget ? null : current);
   }, [renderedBranchTarget]);
-  const historyTargetId = pendingSearchScroll
-    ? pendingSearchScroll.entryId
-    : !transcriptTarget && (restoreWindowRef.current === null || historyPaging.isCurrent(restoreWindowRef.current))
-      ? pendingScrollRestore?.anchorEntryId
-      : undefined;
-  const sideHistory = useMemo(
-    () => getSideChatHistoryState(messages, hasEarlierMessages, showSideContext),
-    [messages, hasEarlierMessages, showSideContext],
-  );
-  const historyTargetIndex = historyTargetId ? entryIds.indexOf(historyTargetId) : -1;
-  const revealInheritedTarget = sideHistory.collapsed && historyTargetIndex >= 0 && historyTargetIndex < sideHistory.boundaryIndex;
-  const sideContextCollapsed = sideHistory.collapsed && !revealInheritedTarget;
-  const sideContextDisplayOffset = sideContextCollapsed ? sideHistory.displayOffset : 0;
   const searchMessage = pendingSearchScroll === searchTarget && searchTarget
     ? messages[entryIds.indexOf(searchTarget.entryId)]
     : undefined;
@@ -832,19 +825,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
 
   useLayoutEffect(() => {
     const position = pendingScrollRestore;
-    const rows = transcriptRowsRef.current;
-    if (!position || !rows || searchTarget) return;
+    if (!position || loading || searchTarget) return;
     if (restoreWindowRef.current !== null && !historyPaging.isCurrent(restoreWindowRef.current)) {
       setPendingScrollRestore(null);
       return;
     }
+    const rows = transcriptRowsRef.current;
+    if (!rows) return;
     const element = Array.from(rows.children).find((candidate) => (
       candidate instanceof HTMLElement && candidate.dataset.entryId === position.anchorEntryId
     ));
     if (element instanceof HTMLElement) {
       historyPaging.cancelAnchor(historyPaging.getWindow());
       scrollToMessage(element, position.anchorOffset);
-      if (revealInheritedTarget) setShowSideContext(true);
       setPendingScrollRestore(null);
       return;
     }
@@ -852,7 +845,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       scrollToBottom("instant");
       setPendingScrollRestore(null);
     }
-  }, [entryIds, historyPaging, pendingScrollRestore, restoreAnchorReady, revealInheritedTarget, scrollToBottom, scrollToMessage, searchTarget, visibleCount]);
+  }, [entryIds, historyPaging, loading, pendingScrollRestore, restoreAnchorReady, scrollToBottom, scrollToMessage, searchTarget, visibleCount]);
 
   useEffect(() => {
     if (!transcriptTarget || loading) return;
@@ -883,6 +876,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       if (controller.signal.aborted) return;
       if (hit && historyPaging.isCurrent(hit.window)) {
         historyPaging.cancelAnchor(hit.window);
+        // Rows from the hit to the end: an answer and its thinking are two.
         setVisibleCount((current) => Math.max(current, hit.entries * 2));
         setPendingSearch({ target: transcriptTarget, window: hit.window });
       } else if (transcriptTarget === searchTarget) {
@@ -908,14 +902,13 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
       // A hit inside open Process details lands below their stuck header, not under it.
       const processHeader = element.closest("[data-process-details]")?.querySelector<HTMLElement>("[data-process-header]");
       scrollToMessage(element, 16 + (processHeader?.offsetHeight ?? 0));
-      if (revealInheritedTarget) setShowSideContext(true);
       element.animate([
         { backgroundColor: "var(--bg-selected)" },
         { backgroundColor: "transparent" },
       ], { duration: 2500 });
     }
     onSearchTargetHandled?.(searchTarget);
-  }, [historyPaging, pendingSearch, searchTarget, searchMessage, revealInheritedTarget, scrollContainerRef, scrollToMessage, onSearchTargetHandled]);
+  }, [historyPaging, pendingSearch, searchTarget, searchMessage, scrollContainerRef, scrollToMessage, onSearchTargetHandled]);
 
   // IntersectionObserver on the sentinel div at the top of the message list.
   // When it becomes visible, load the next page of older messages.
@@ -1032,8 +1025,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   const { isDragOver, handleDragEnter, handleDragOver, handleDragLeave, handleDrop } = useDragDrop(onDrop);
 
   const displayMessages = useMemo(
-    () => (sideContextDisplayOffset > 0 ? messages.slice(sideContextDisplayOffset) : messages),
-    [messages, sideContextDisplayOffset],
+    () => (sideHistory.displayOffset > 0 ? messages.slice(sideHistory.displayOffset) : messages),
+    [messages, sideHistory.displayOffset],
   );
   // While a run goes, an extension message that opened it anchors its turn before the reply lands.
   const openTail = agentRunning || isStreaming;
@@ -1042,8 +1035,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   const sessionLabels = sessionData?.labels;
   const messageLabels = useMemo(() => labelsByMessage(messages, entryIds, sessionLabels), [messages, entryIds, sessionLabels]);
   const displayMessageLabels = useMemo(
-    () => (messageLabels && sideContextDisplayOffset > 0 ? messageLabels.slice(sideContextDisplayOffset) : messageLabels),
-    [messageLabels, sideContextDisplayOffset],
+    () => (messageLabels && sideHistory.displayOffset > 0 ? messageLabels.slice(sideHistory.displayOffset) : messageLabels),
+    [messageLabels, sideHistory.displayOffset],
   );
   const turnRefCount = displayMessages.reduce((count, message, idx) => count + (hasTurnRef(message, turnAnchors[idx]) ? 1 : 0), 0);
   // Stable Map identity: `messages` doesn't change during streaming updates
@@ -1077,7 +1070,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   const revealHistoryForMinimap = useCallback(() => {
     setVisibleCount((current) => Math.max(current, messages.length * 2));
   }, [messages.length]);
-  const visibleEarlierTurnCount = sideContextCollapsed ? 0 : earlierTurnCount;
+  const visibleEarlierTurnCount = sideHistory.collapsed ? 0 : earlierTurnCount;
   const hasTurns = minimapHasRows(turnAnchors.filter(Boolean).length, visibleEarlierTurnCount);
   useEffect(() => {
     toolbarFeed.set({ hasTurns });
@@ -1405,6 +1398,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
         {!isEmptyNew && <>
         <div
           ref={scrollContainerRef}
+          data-chat-scroll=""
           // The message list is the one place long output has to be dragged through,
           // so it shows its scrollbar instead of hiding it behind the minimap (#788).
           // A stable gutter keeps the centred column from shifting when a short
@@ -1415,9 +1409,9 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
           <div style={{ minWidth: 0, padding: `0 ${CHAT_COLUMN_PADDING}px` }}>
             <div ref={messageContentRef} className="chat-transcript" style={{ width: "100%", minWidth: 0, maxWidth: "var(--chat-content-max-width, 820px)", margin: "0 auto" }}>
             {/* An extension's header stands where pi's does: above the session's first message. */}
-            {!hasEarlierMessages && !sideContextCollapsed && <ExtensionHeader lines={extensionHeader} />}
+            {!hasEarlierMessages && !sideHistory.collapsed && <ExtensionHeader lines={extensionHeader} />}
             {(() => {
-              const displayOffset = sideContextDisplayOffset;
+              const displayOffset = sideHistory.displayOffset;
               const isAnchor = (idx: number) => idx >= displayOffset && Boolean(turnAnchors[idx - displayOffset]);
               let lastUserIdx = -1;
               for (let i = messages.length - 1; i >= displayOffset; i--) {
@@ -1451,7 +1445,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                     <SideChatDivider
                       key="side-chat-divider"
                       hasInherited={sideHistory.hasInherited}
-                      expanded={!sideContextCollapsed}
+                      expanded={!sideHistory.collapsed}
                       onToggle={toggleSideContext}
                     />
                   );
@@ -1672,7 +1666,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                 idx = endIdx;
               }
               const { startIndex } = getVisibleRenderWindow(rendered.length, visibleCount);
-              const hasMore = startIndex > 0 || (!sideContextCollapsed && hasEarlierMessages);
+              const hasMore = startIndex > 0 || (!sideHistory.collapsed && hasEarlierMessages);
               return (
                 <>
                   {hasMore && (

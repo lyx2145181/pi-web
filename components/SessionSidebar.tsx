@@ -127,7 +127,7 @@ import { FileExplorer, type FileExplorerHandle, type FileExplorerToast } from ".
 import { PiWebTitle } from "./PiWebTitle";
 import { ProjectWorktreePicker, type ProjectWorktreePickerHandle, type WorktreeRemoval } from "./ProjectWorktreePicker";
 import { SessionSearch } from "./SessionSearch";
-import { checkCatalogActivity } from "./session-catalog-helpers";
+import { checkUnlistedRunningSessions } from "./session-catalog-helpers";
 import { SessionTree, sessionRowTitle, type SessionTreeReveal } from "./SessionTree";
 import { menuFocusReturnTarget, SidebarMenu, SidebarMenuQuestion, type SidebarMenuAnchor, type SidebarMenuItem } from "./SidebarMenu";
 import { SidebarToast, type SidebarToastAction, type SidebarToastData } from "./SidebarToast";
@@ -325,6 +325,7 @@ export interface SessionSidebarControl {
   /** Opens a listed session as picking it from the list does (a side chat as
    *  its parent's tab, as a search hit opens it); false when it is not listed. */
   openSession(sessionId: string): boolean;
+  showSessions(): void;
 }
 
 interface ProjectSelection {
@@ -573,7 +574,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
   // This browser's unread markers, each dated on the server's clock (lib/unread-markers.ts).
   const [unreadMarks, setUnreadMarks] = useState<Map<string, number>>(() => loadUnreadMarks());
   const previousRunningSessionIdsRef = useRef<Set<string>>(new Set());
-  const catalogActivityRef = useRef({ checkedAfterInitialLoad: false, deferredCompletion: false });
+  const checkedUnlistedAfterLoadRef = useRef(false);
   const previousActiveSessionIdsRef = useRef<Set<string>>(new Set());
   // Selected sessions whose run finished while nobody was looking at the
   // page: read as soon as someone is (subscribePageAttention below).
@@ -1026,16 +1027,19 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
       else pendingReadIdsRef.current.add(selectedSessionId);
     }
     const listedSessionIds = new Set(allSessions.map((session) => session.id));
-    const { shouldReload, next } = checkCatalogActivity(catalogActivityRef.current, {
+    const unlistedCheck = checkUnlistedRunningSessions({
       loading,
-      hasBackgroundCompletion: completedInBackground.length > 0,
+      checkedAfterInitialLoad: checkedUnlistedAfterLoadRef.current,
       runningSessionIds,
       newlyRunningSessionIds: newlyRunning,
       listedSessionIds,
     });
-    catalogActivityRef.current = next;
-    // Reuse the invalidated list. Forcing would bump its version in every tab.
-    if (shouldReload) {
+    checkedUnlistedAfterLoadRef.current = unlistedCheck.nextCheckedAfterInitialLoad;
+    const hasUnlistedRunningSession = unlistedCheck.shouldReload;
+    // Not forced: a run's agent_end has already invalidated the server's list,
+    // and a forced rescan here, in every tab not showing that session, bumped
+    // the version again and made all the others reload once more.
+    if (completedInBackground.length > 0 || hasUnlistedRunningSession) {
       void loadSessions();
     }
     if (completedWithNotifications.length > 0) {
@@ -1247,18 +1251,28 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     return true;
   };
 
+  // With the files below the sessions there are no tabs: whatever would pick
+  // one (the archive view, the search's fallback) leaves the saved tab as it
+  // is, for the tabs layout and phones.
+  const switchTab = useCallback((tab: SidebarTab) => {
+    if (stacked) return;
+    setSidebarTab(tab);
+    saveSidebarTab(tab);
+  }, [stacked]);
+
   const startNewSessionRef = useRef<() => boolean>(() => false);
 
   useImperativeHandle(controlRef, () => ({
     startNewSessionIn: (target) => startNewSessionInRef.current(target),
     startNewSession: () => startNewSessionRef.current(),
     openSession: (sessionId) => openSessionRef.current(sessionId),
+    showSessions: () => switchTab("sessions"),
     openFolderForNewSession,
     openDefaultDirectoryForNewSession,
     openStarterProjectForNewSession,
     refreshWorktrees: reloadWorktrees,
     createWorktree,
-  }), [createWorktree, openDefaultDirectoryForNewSession, openFolderForNewSession, openStarterProjectForNewSession, reloadWorktrees]);
+  }), [createWorktree, openDefaultDirectoryForNewSession, openFolderForNewSession, openStarterProjectForNewSession, reloadWorktrees, switchTab]);
 
   // Where the "+" buttons start: the sidebar's cwd, or its project's root
   // once the cwd is known to be a removed worktree, its folder gone (#1875)
@@ -1542,15 +1556,6 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
     treeRevealIdRef.current += 1;
     setTreeReveal({ id: treeRevealIdRef.current, at: Date.now(), rowKey: `group:${projectKey}` });
   }, [applyUiState, model.unorderedKeysByBand, projectByKey]);
-
-  // With the files below the sessions there are no tabs: whatever would pick
-  // one (the archive view, the search's fallback) leaves the saved tab as it
-  // is, for the tabs layout and phones.
-  const switchTab = useCallback((tab: SidebarTab) => {
-    if (stacked) return;
-    setSidebarTab(tab);
-    saveSidebarTab(tab);
-  }, [stacked]);
 
   // Every fold and unfold goes through here (the toggle, revealFiles, the
   // file search, changes and upload keys, a file manager error), and moves;

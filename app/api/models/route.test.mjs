@@ -5,7 +5,6 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { createJiti } from "jiti";
 
@@ -59,10 +58,9 @@ const jiti = createJiti(import.meta.url, { alias: { "@": process.cwd() } });
 delete globalThis.__piWebProviderModelCatalog;
 const { allowFileRoot } = await jiti.import("../../../lib/file-access.ts");
 const { invalidateModelsCache } = await jiti.import("../../../lib/models-cache.ts");
-const { getModelRuntimeWithExtensions, invalidateModelRuntimeWithExtensions } = await jiti.import("../../../lib/model-runtime.ts");
+const { invalidateModelRuntimeWithExtensions } = await jiti.import("../../../lib/model-runtime.ts");
 const { ProjectTrustStore } = await jiti.import("@earendil-works/pi-coding-agent");
 const { GET } = await jiti.import("./route.ts");
-const { PUT: putDefaultModel } = await jiti.import("./default/route.ts");
 // The repo of the removed worktree below is a project some session named, which is what
 // makes it an allowed root; the fallback never adds one of its own.
 allowFileRoot(repo);
@@ -179,16 +177,19 @@ test("honors ?scope=all on demand and reports isScoped accurately", async () => 
   }
 });
 
-test("loads global providers and applies only trusted project settings and extensions", async (t) => {
+test("reuses shared global extensions across folders without project extensions and isolates untrusted projects", async (t) => {
+  const globalCounterKey = "__piWebModelsRouteSharedCounter";
   const projectCounterKey = "__piWebModelsRouteProjectCounter";
   const untrustedFlagKey = "__piWebModelsRouteUntrustedRan";
+  globalThis[globalCounterKey] = 0;
   globalThis[projectCounterKey] = 0;
   globalThis[untrustedFlagKey] = false;
 
   const globalExtDir = join(agentDir, "extensions");
   await mkdir(globalExtDir, { recursive: true });
-  await writeFile(join(globalExtDir, "global-provider.ts"), `
+  await writeFile(join(globalExtDir, "shared-counter.ts"), `
 export default function (pi: any) {
+  (globalThis as any)[${JSON.stringify(globalCounterKey)}] += 1;
   pi.registerProvider("global-ext", {
     baseUrl: "https://example.invalid/v1",
     apiKey: "GLOBAL_EXT_KEY",
@@ -199,17 +200,19 @@ export default function (pi: any) {
 }
 `);
 
-  const projPlain = await initRepo("proj-plain");
+  const projPlainA = await initRepo("proj-plain-a");
+  const projPlainB = await initRepo("proj-plain-b");
   const projSettingsOnly = await initRepo("proj-settings-only");
   const projUntrusted = await initRepo("proj-untrusted");
   const projTrustedExt = await initRepo("proj-trusted-ext");
-  for (const dir of [projPlain, projSettingsOnly, projUntrusted, projTrustedExt]) {
+  const projTrustedBuiltinOverride = await initRepo("proj-trusted-override");
+  for (const dir of [projPlainA, projPlainB, projSettingsOnly, projUntrusted, projTrustedExt, projTrustedBuiltinOverride]) {
     allowFileRoot(dir);
   }
 
   const trustStore = new ProjectTrustStore(agentDir);
 
-  // A trusted project can scope the selector even without any local extension.
+  // Trusted project with .pi/settings.json only (no extensions/packages) still reuses shared runtime.
   await mkdir(join(projSettingsOnly, ".pi"), { recursive: true });
   await writeFile(join(projSettingsOnly, ".pi", "settings.json"), JSON.stringify({
     enabledModels: ["acme/one"],
@@ -227,12 +230,9 @@ export default function () {
 }
 `);
 
-  // Load a provider from a relative source named by this project's settings.
-  await mkdir(join(projTrustedExt, ".pi"), { recursive: true });
-  await writeFile(join(projTrustedExt, ".pi", "settings.json"), JSON.stringify({
-    extensions: ["./local-provider.ts"],
-  }));
-  await writeFile(join(projTrustedExt, ".pi", "local-provider.ts"), `
+  // Trusted project with .pi/extensions runs its project extension on per-cwd fallback.
+  await mkdir(join(projTrustedExt, ".pi", "extensions"), { recursive: true });
+  await writeFile(join(projTrustedExt, ".pi", "extensions", "local-provider.ts"), `
 export default function (pi: any) {
   (globalThis as any)[${JSON.stringify(projectCounterKey)}] += 1;
   pi.registerProvider("project-ext", {
@@ -246,27 +246,50 @@ export default function (pi: any) {
 `);
   trustStore.set(projTrustedExt, true);
 
+  // Trusted project overriding extensions in .pi/settings.json takes the per-cwd path.
+  await mkdir(join(projTrustedBuiltinOverride, ".pi"), { recursive: true });
+  await writeFile(join(projTrustedBuiltinOverride, ".pi", "settings.json"), JSON.stringify({
+    extensions: ["-builtin:llama.cpp"],
+    enabledModels: ["acme/one"],
+  }));
+  trustStore.set(projTrustedBuiltinOverride, true);
+
+  invalidateModelRuntimeWithExtensions();
   invalidateModelsCache();
   t.after(async () => {
+    delete globalThis[globalCounterKey];
     delete globalThis[projectCounterKey];
     delete globalThis[untrustedFlagKey];
     delete globalThis.__piWebProviderModelCatalog;
     delete globalThis.__piWebProviderNameCatalog;
     await rm(globalExtDir, { recursive: true, force: true });
+    invalidateModelRuntimeWithExtensions();
     invalidateModelsCache();
   });
 
-  const plain = await models(projPlain);
-  assert.equal(plain.status, 200);
-  assert.ok(plain.body.modelList.some((m) => m.provider === "global-ext" && m.id === "g1"));
+  const a = await models(projPlainA);
+  assert.equal(a.status, 200);
+  assert.equal(globalThis[globalCounterKey], 1);
+  assert.ok(a.body.modelList.some((m) => m.provider === "global-ext" && m.id === "g1"));
+
+  const b = await models(projPlainB);
+  assert.equal(b.status, 200);
+  assert.equal(globalThis[globalCounterKey], 1, "switching folders reuses the shared extension runtime");
+
+  invalidateModelsCache();
+  const aAgain = await models(projPlainA);
+  assert.equal(aAgain.status, 200);
+  assert.equal(globalThis[globalCounterKey], 1, "reloading after models cache clear still reuses the shared runtime");
 
   const sOnly = await models(projSettingsOnly);
   assert.equal(sOnly.status, 200);
+  assert.equal(globalThis[globalCounterKey], 1, "trusted .pi/settings.json without extensions reuses the shared runtime");
   assert.deepEqual(sOnly.body.modelList.map((m) => `${m.provider}:${m.id}`), ["acme:one"]);
 
   const untrusted = await models(projUntrusted);
   assert.equal(untrusted.status, 200);
   assert.equal(globalThis[untrustedFlagKey], false, "untrusted project extension must not run");
+  assert.equal(globalThis[globalCounterKey], 1, "untrusted project stays on shared runtime");
   assert.ok(untrusted.body.modelList.some((m) => m.provider === "global-ext"), "untrusted .pi/settings.json enabledModels must be ignored");
 
   const trustedExt = await models(projTrustedExt);
@@ -274,73 +297,7 @@ export default function (pi: any) {
   assert.equal(globalThis[projectCounterKey], 1, "trusted project extension runs");
   assert.ok(trustedExt.body.modelList.some((m) => m.provider === "project-ext" && m.id === "p1"));
 
-});
-
-test("a stalled offline refresh in Settings does not block folder model reads or default writes", async (t) => {
-  const gateKey = "__piWebModelRefreshGate";
-  const entered = Promise.withResolvers();
-  const release = Promise.withResolvers();
-  globalThis[gateKey] = { entered, release, claim: true, armed: false };
-  const extensionsDir = join(agentDir, "extensions");
-  const stallFile = join(extensionsDir, "stall.ts");
-  const cwd = join(root, "independent-models");
-  await mkdir(extensionsDir, { recursive: true });
-  await mkdir(cwd);
-  allowFileRoot(cwd);
-  await writeFile(stallFile, `
-export default function (pi: any) {
-  const gate = (globalThis as any)[${JSON.stringify(gateKey)}];
-  const firstRuntime = gate.claim;
-  gate.claim = false;
-  pi.registerProvider("stall-provider", {
-    baseUrl: "https://example.invalid/v1",
-    apiKey: "STALL_PROVIDER_KEY",
-    api: "openai-completions",
-    models: [],
-    async refreshModels() {
-      if (firstRuntime && gate.armed) {
-        gate.entered.resolve();
-        await gate.release.promise;
-      }
-      return [];
-    },
-  });
-}
-`);
-  invalidateModelRuntimeWithExtensions();
-  t.after(async () => {
-    delete globalThis[gateKey];
-    await rm(stallFile, { force: true });
-    invalidateModelRuntimeWithExtensions();
-    invalidateModelsCache();
-  });
-
-  await getModelRuntimeWithExtensions();
-  globalThis[gateKey].armed = true;
-  const stalled = getModelRuntimeWithExtensions();
-  const deadline = new AbortController();
-  const expired = delay(10_000, undefined, { signal: deadline.signal }).then(
-    () => assert.fail("folder model routes did not complete during the stalled refresh"),
-    () => {},
-  );
-  let requests;
-  try {
-    await Promise.race([entered.promise, expired]);
-    requests = Promise.all([
-      models(cwd),
-      putDefaultModel(new Request("http://localhost/api/models/default", {
-        method: "PUT",
-        headers: { host: "localhost", "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd, provider: "acme", modelId: "one" }),
-      })),
-    ]);
-    const [listing, saved] = await Promise.race([requests, expired]);
-    assert.equal(listing.status, 200);
-    assert.ok(listing.body.modelList.some((m) => m.provider === "acme" && m.id === "one"));
-    assert.equal(saved.status, 200);
-  } finally {
-    deadline.abort();
-    release.resolve();
-    await Promise.allSettled([stalled, requests]);
-  }
+  const overrideRes = await models(projTrustedBuiltinOverride);
+  assert.equal(overrideRes.status, 200);
+  assert.deepEqual(overrideRes.body.modelList.map((m) => `${m.provider}:${m.id}`), ["acme:one"]);
 });

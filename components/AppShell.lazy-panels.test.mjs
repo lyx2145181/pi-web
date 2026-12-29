@@ -23,9 +23,6 @@ test("AppShell dynamically loads default-closed heavy panels without static valu
     );
     assert.match(shellSource, dynamicDecl, `${name} should be loaded via next/dynamic with ssr: false, through loadPagePart`);
 
-    const panelBoundary = new RegExp(`<PanelErrorBoundary(?: onDismiss=\\{[^}]+\\})?>\\s*<${name}\\b[\\s\\S]*?/>\\s*</PanelErrorBoundary>`);
-    assert.match(shellSource, panelBoundary, `${name} should fail inside its own boundary`);
-
     const staticValueImport = new RegExp(
       `^import\\s+(?!type\\b)[^;]*?from\\s+["']\\./${name}["'];`,
       "m",

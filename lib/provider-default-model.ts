@@ -55,6 +55,9 @@ export const PI_DEFAULT_MODEL_PER_PROVIDER: Readonly<Record<string, string>> = {
 
 type AvailableModel = { provider: string; id: string };
 
+// Abort the locked update without rewriting an existing preference.
+const alreadySelected = new Error("Default model already configured");
+
 /**
  * Whether a session could start on any model, deferred extension providers included. A failed
  * read counts as yes: the sign-in then leaves the default model alone.
@@ -83,11 +86,18 @@ export function providerDefaultModel(
     : null;
 }
 
-// Abort the locked update without rewriting an existing preference.
-const alreadySelected = new Error("Default model already configured");
-
-/** OAuth login refreshed its private catalog. Seed only a genuinely unset default.
- * Account-specific recommendations remain the SDK's choice at session start.
+/**
+ * After a sign-in or a saved key that gave Pi Web its first model, save the provider's pi
+ * default as the default model, as pi's `/login` does (`setModel(model, { persist: true })`),
+ * so a new user starts chatting without picking one. `hadModel` is availability read before
+ * the credential was stored. A failed write leaves the sign-in done; returns the saved model.
+ *
+ * Seed only a genuinely unset default: both global preference keys are checked under the
+ * settings write lock, so an unavailable or concurrently selected default wins.
+ *
+ * A provider that recommends a model per account (Radius) gets nothing saved, as in pi: the
+ * recommendation is not the user's preference, and a session without a saved default asks for
+ * the current one when it starts (the SDK's `findInitialModel()`).
  */
 export async function saveProviderDefaultAfterAuth(
   runtime: ModelRuntime,

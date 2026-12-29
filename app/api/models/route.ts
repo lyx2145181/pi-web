@@ -11,7 +11,7 @@ import {
 } from "@/lib/models-cache";
 import { orderSelectorModels, resolveVisibleModels, selectInitialModelScope } from "@/lib/model-scope";
 import { getAllowedFileRoots, isExistingFilePathAllowed } from "@/lib/file-access";
-import { createModelRuntimeForCwd, createSettingsManagerForCwd } from "@/lib/model-runtime";
+import { createSettingsManagerForCwd, getModelRuntimeForCwd } from "@/lib/model-runtime";
 import { providerDisplayNames, withDeferredProviderModels } from "@/lib/deferred-provider-models";
 import { inferRemovedWorktree } from "@/lib/worktree";
 import { cwdMissingBody } from "@/lib/missing-cwd";
@@ -26,8 +26,10 @@ async function loadModels(cwd: string, scopeAll = false): Promise<ModelsData> {
   const thinkingLevelMaps: Record<string, Record<string, string | null>> = {};
 
   const agentDir = getAgentDir();
+  // Gate untrusted project extensions and settings before picking or building
+  // a ModelRuntime (`createSettingsManagerForCwd`, `getModelRuntimeForCwd`).
   const settings: SettingsManager = createSettingsManagerForCwd(cwd, agentDir);
-  const modelRuntime = await createModelRuntimeForCwd(cwd, settings, agentDir);
+  const modelRuntime = await getModelRuntimeForCwd(cwd, settings, agentDir);
   const modelError = modelRuntime.getError();
   const providerNames = providerDisplayNames(modelRuntime);
   // `enabledModels` supports globs and fuzzy patterns, so resolve it the same

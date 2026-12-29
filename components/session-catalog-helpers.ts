@@ -21,34 +21,33 @@ export function mergeCatalogRow(current: SessionInfo, refreshed: SessionInfo): S
   };
 }
 
-type CatalogActivity = {
-  checkedAfterInitialLoad: boolean;
-  deferredCompletion: boolean;
-};
-
-/** Do not let activity reloads supersede the initial summary request. */
-export function checkCatalogActivity(previous: CatalogActivity, options: {
+/**
+ * Decides whether running sessions missing from the catalog require a reload.
+ *
+ * While the initial `?summary=1` fetch is still in flight (`loading === true`),
+ * `allSessions` is still empty: triggering `loadSessions()` on the first
+ * `/api/agent/running` poll would supersede the fast summary with a full
+ * `/api/sessions` scan. Once `loading` flips to false, we inspect all
+ * currently running sessions once (catching any that started after the
+ * summary snapshot), then only newly-running sessions thereafter.
+ */
+export function checkUnlistedRunningSessions(options: {
   loading: boolean;
-  hasBackgroundCompletion: boolean;
+  checkedAfterInitialLoad: boolean;
   runningSessionIds: ReadonlySet<string>;
   newlyRunningSessionIds: readonly string[];
   listedSessionIds: ReadonlySet<string>;
-}): { shouldReload: boolean; next: CatalogActivity } {
-  const hasCompletion = previous.deferredCompletion || options.hasBackgroundCompletion;
+}): { shouldReload: boolean; nextCheckedAfterInitialLoad: boolean } {
   if (options.loading) {
-    // A completed run won't be in the running set when the summary settles.
-    return { shouldReload: false, next: { ...previous, deferredCompletion: hasCompletion } };
+    return { shouldReload: false, nextCheckedAfterInitialLoad: options.checkedAfterInitialLoad };
   }
-  // Recheck the full running set against the first snapshot, then only new runs.
-  const candidates = previous.checkedAfterInitialLoad ? options.newlyRunningSessionIds : options.runningSessionIds;
-  let shouldReload = hasCompletion;
-  if (!shouldReload) {
-    for (const id of candidates) {
-      if (!options.listedSessionIds.has(id)) {
-        shouldReload = true;
-        break;
-      }
+  const candidates = options.checkedAfterInitialLoad
+    ? options.newlyRunningSessionIds
+    : options.runningSessionIds;
+  for (const id of candidates) {
+    if (!options.listedSessionIds.has(id)) {
+      return { shouldReload: true, nextCheckedAfterInitialLoad: true };
     }
   }
-  return { shouldReload, next: { checkedAfterInitialLoad: true, deferredCompletion: false } };
+  return { shouldReload: false, nextCheckedAfterInitialLoad: true };
 }

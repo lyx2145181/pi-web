@@ -90,9 +90,7 @@ closed list. This ADR draws the same kind of list for contents.
    place keeping its mode by `replaceFileContentsSync()`, the synchronous
    twin of the helper uploads use: from the re-authorization below to the
    rename nothing is awaited, so the staging folder, the staging file and the
-   rename all land in the folder that check saw. Cleanup is best effort: an
-   error removing the staging directory does not report the committed rename
-   as failed or replace the original write error.
+   rename all land in the folder that check saw.
    The body is limited to `MAX_TEXT_EDIT_REQUEST_BYTES` (4 MiB of JSON), room
    for a 256 KiB file grown by editing and escaped, never a bulk upload. A
    whole-file read runs the same entry check, so a file shown only because a
@@ -134,9 +132,7 @@ closed list. This ADR draws the same kind of list for contents.
 
 5. **Bytes round-trip exactly, or the file is not editable.** The server
    decides, and the whole-file read reports `editable` with the reason when it
-   is false. Saving applies the same binary check to the current and encoded
-   bytes. The one-chunk limit applies when opening the editor; the save route
-   permits re-saving a grown draft within its own body and base-size limits.
+   is false:
    - UTF-8 only, with or without a BOM (kept as it was). Invalid UTF-8 is
      refused: the viewer shows a Latin-1 file with replacement characters, and
      saving would write those. UTF-16 is refused too, as rare enough not to

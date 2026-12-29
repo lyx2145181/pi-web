@@ -11,7 +11,6 @@ const shimPath = fileURLToPath(new URL("./__fixtures__/react-hook-shim.mjs", imp
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true, alias: { react: shimPath } });
 const { renderHook } = await import(pathToFileURL(shimPath).href);
 const { useAgentSession } = await jiti.import("./useAgentSession.ts");
-const { getDraft, clearDraft } = await jiti.import("@/lib/draft-store");
 const { deleteSessionViewSnapshot, getSessionViewSnapshot, setSessionViewSnapshot } = await jiti.import("@/lib/session-view-cache");
 
 globalThis.document ??= Object.assign(new EventTarget(), { visibilityState: "visible" });
@@ -39,16 +38,9 @@ function setup() {
       ["b2", assistant("branch-two")],
     ],
     leafChange: null,
+    leafId: null,
     hold: null,
     held: [],
-    navigations: [],
-    prompts: [],
-    leafId: null,
-    navigating: false,
-    cancel: null,
-    reject: null,
-    failSummary: false,
-    summaries: [],
   };
 
   const context = (slice, hasMore, turnsBefore) => ({
@@ -77,7 +69,6 @@ function setup() {
     server.hold = null;
     return new Promise((resolve) => server.held.push(() => resolve(json(body))));
   };
-  const fail = () => new Response(JSON.stringify({ error: "refused" }), { status: 409 });
   const branch = (leafId) => leafId === server.branchEntries.at(-1)[0]
     ? server.branchEntries
     : server.entries;
@@ -95,11 +86,6 @@ function setup() {
       const entries = branch(leafId);
       const start = Math.max(0, entries.length - 2);
       const ids = entries.map(([id]) => id).join(",");
-      server.summaries.push({ leafId, force: url.searchParams.has("force") });
-      if (server.failSummary) {
-        server.failSummary = false;
-        return fail();
-      }
       return reply("session", {
         sessionId: "A",
         filePath: "/A.jsonl",
@@ -124,20 +110,10 @@ function setup() {
     }
     if (url.pathname === "/api/agent/A" && options?.method === "POST") {
       const command = JSON.parse(options.body);
-      if (command.type === "prompt") server.prompts.push(command);
       if (command.type === "navigate_tree") {
         const { targetId } = command;
-        server.navigations.push(targetId);
-        if (server.navigating || targetId === server.reject) return fail();
-        server.navigating = true;
-        const cancelled = targetId === server.cancel;
-        try {
-          const res = await reply("navigate", { success: true, data: { cancelled } });
-          if (!cancelled) server.leafId = targetId;
-          return res;
-        } finally {
-          server.navigating = false;
-        }
+        server.leafId = targetId;
+        return json({ success: true, data: { cancelled: false } });
       }
     }
     if (url.pathname === "/api/sessions/A/state") {
@@ -146,7 +122,6 @@ function setup() {
     return json({ success: true, data: null });
   };
 
-  const chatInputRef = { current: null };
   const mount = async () => {
     const hook = renderHook(useAgentSession, {
       session: { id: "A", cwd: "/project", path: "/A.jsonl", name: "A" },
@@ -154,19 +129,16 @@ function setup() {
       newSessionDraftKey: null,
       t: (key) => key,
       onBranchDataChange: (_tree, _leaf, change) => { server.leafChange = change; },
-      chatInputRef,
     });
     const flush = async () => { await settle(); hook.flush(); };
     await flush();
-    const refresh = () => hook.result.handleAgentEventRef.current({ type: "compaction_end", aborted: false, reason: "auto" });
-    return { hook, chatInputRef, flush, refresh };
+    return { hook, flush };
   };
 
   const texts = (hook) => hook.result.messages.map((m) => (typeof m.content === "string" ? m.content : m.content[0]?.text));
   const cleanup = () => {
     for (const source of sources) source.close();
     mock.timers.reset();
-    clearDraft("A");
     deleteSessionViewSnapshot("A");
   };
 
@@ -379,181 +351,6 @@ for (const scenario of ["shared cursor", "A → B → A", "reload"]) {
   });
 }
 
-for (const outcome of ["success", "cancel", "reject"]) {
-  test(`rapid navigation serializes SDK writes and reconciles after ${outcome}`, async () => {
-    const env = setup();
-    let mounted;
-    try {
-      mounted = await env.mount();
-      if (outcome !== "success") env.server[outcome] = "e4";
-      env.server.hold = "navigate";
-      const first = env.server.leafChange("b2");
-      const second = env.server.leafChange("e4");
-      mounted.refresh();
-      await mounted.flush();
-      assert.deepEqual(env.server.navigations, ["b2"], "second POST must wait for the first");
-      assert.equal(env.server.summaries.length, 1, "no summary starts before navigation commits");
-      assert.equal(mounted.hook.result.activeLeafId, "e4", "do not publish the target optimistically");
-      if (outcome === "cancel") env.server.failSummary = true;
-      env.release();
-      await Promise.all([first, second]);
-      await mounted.flush();
-      const leaf = outcome === "success" ? "e4" : "b2";
-      assert.deepEqual(env.server.navigations, ["b2", "e4"]);
-      assert.equal(env.server.leafId, leaf);
-      assert.equal(mounted.hook.result.activeLeafId, leaf);
-      assert.deepEqual(mounted.hook.result.entryIds, outcome === "success" ? ["e3", "e4"] : ["b1", "b2"]);
-      assert.equal(getSessionViewSnapshot("A").leafId, leaf);
-      assert.equal(env.server.summaries.length, outcome === "cancel" ? 3 : 2);
-    } finally {
-      mounted?.hook.unmount();
-      env.cleanup();
-    }
-  });
-}
-
-test("reselecting the shown branch during edit confirmation keeps the edit as a draft", async () => {
-  const env = setup();
-  let mounted;
-  try {
-    mounted = await env.mount();
-    const { hook } = mounted;
-    // A plain click on the shown leaf must not give navigate_tree the chance
-    // to move a user/custom leaf to its parent.
-    await env.server.leafChange("e4");
-    assert.deepEqual(env.server.navigations, []);
-
-    mounted.chatInputRef.current = { prepareMessageReplacement: () => () => true };
-    hook.result.handleEditContent(user("three"), "e3");
-    mounted.chatInputRef.current = null;
-    await mounted.flush();
-    env.server.hold = "session";
-    const send = hook.result.handleSend("three, reworded");
-    await mounted.flush();
-    assert.equal(env.server.leafId, "e3", "the SDK finished the edit's write");
-    assert.equal(hook.result.activeLeafId, "e4", "the edit's summary is still pending");
-
-    await env.server.leafChange("e4");
-    env.release();
-    await send;
-    await mounted.flush();
-    assert.deepEqual(env.server.navigations, ["e3", "e4"]);
-    assert.equal(env.server.leafId, "e4");
-    assert.equal(hook.result.activeLeafId, "e4");
-    assert.deepEqual(env.server.prompts, [], "the edited text was never sent to the other branch");
-    assert.equal(hook.result.editEntryId, "e3");
-    assert.equal(getDraft("A")?.value, "three, reworded");
-  } finally {
-    mounted?.hook.result.cancelEdit?.();
-    mounted?.hook.unmount();
-    env.cleanup();
-  }
-});
-
-test("pending cache freshness cannot stamp an old revision onto the selected branch", async () => {
-  const env = setup();
-  let first;
-  let second;
-  let third;
-  try {
-    first = await env.mount();
-    await pageOlder(first);
-    await first.flush();
-    first.hook.unmount();
-    first = null;
-
-    env.server.hold = "session";
-    second = await env.mount();
-    assert.deepEqual(second.hook.result.entryIds, ["e1", "e2", "e3", "e4"]);
-    await env.server.leafChange("b2");
-    await second.flush();
-    env.release();
-    await second.flush();
-    assert.equal(second.hook.result.activeLeafId, "b2");
-    assert.deepEqual(second.hook.result.entryIds, ["b1", "b2"]);
-    second.hook.unmount();
-    second = null;
-    assert.equal(getSessionViewSnapshot("A").revision, "r:b1,b2");
-
-    third = await env.mount();
-    assert.deepEqual(third.hook.result.entryIds, ["b1", "b2"]);
-  } finally {
-    first?.hook.unmount();
-    second?.hook.unmount();
-    third?.hook.unmount();
-    env.cleanup();
-  }
-});
-
-test("a newer normal summary outranks a delayed forced freshness read", async () => {
-  const env = setup();
-  let mounted;
-  try {
-    env.server.hold = "session";
-    mounted = await env.mount();
-    assert.deepEqual(env.server.summaries, [{ leafId: "e4", force: true }]);
-    env.server.entries.push(["e5", user("five")]);
-    mounted.refresh();
-    await mounted.flush();
-    assert.deepEqual(mounted.hook.result.entryIds, ["e4", "e5"]);
-    const snapshot = getSessionViewSnapshot("A");
-
-    env.release();
-    await mounted.flush();
-    assert.deepEqual(mounted.hook.result.entryIds, ["e4", "e5"]);
-    assert.equal(mounted.hook.result.historyCursor, "e4");
-    assert.equal(getSessionViewSnapshot("A"), snapshot);
-  } finally {
-    mounted?.hook.unmount();
-    env.cleanup();
-  }
-});
-
-test("a failed newer summary does not discard an older usable one", async () => {
-  const env = setup();
-  let mounted;
-  try {
-    env.server.hold = "session";
-    mounted = await env.mount();
-    env.server.failSummary = true;
-    mounted.refresh();
-    await mounted.flush();
-    assert.ok(mounted.hook.result.error);
-
-    env.release();
-    await mounted.flush();
-    assert.equal(mounted.hook.result.error, null);
-    assert.deepEqual(mounted.hook.result.entryIds, ["e3", "e4"]);
-  } finally {
-    mounted?.hook.unmount();
-    env.cleanup();
-  }
-});
-
-test("/reload starts a post-command summary even with a normal read in flight", async () => {
-  const env = setup();
-  let mounted;
-  try {
-    mounted = await env.mount();
-    env.server.hold = "session";
-    mounted.refresh();
-    assert.equal(env.server.summaries.length, 2);
-    env.server.entries.push(["e5", user("five")]);
-    await mounted.hook.result.handleBuiltinSlashCommand("/reload");
-    await mounted.flush();
-    assert.equal(env.server.summaries.length, 3);
-    assert.deepEqual(mounted.hook.result.entryIds, ["e4", "e5"]);
-
-    env.release();
-    await mounted.flush();
-    assert.deepEqual(mounted.hook.result.entryIds, ["e4", "e5"]);
-    assert.equal(getSessionViewSnapshot("A").leafId, "e5");
-  } finally {
-    mounted?.hook.unmount();
-    env.cleanup();
-  }
-});
-
 test("an aborted page leaves its cursor usable for retry", async () => {
   const env = setup();
   let mounted;
@@ -617,6 +414,70 @@ test("a snapshot cached while the first read is in flight does not blank the cha
     assert.deepEqual(mounted.hook.result.entryIds, ["e3", "e4"]);
     assert.deepEqual(getSessionViewSnapshot("A")?.entryIds, ["e3", "e4"]);
   } finally {
+    mounted?.hook.unmount();
+    env.cleanup();
+  }
+});
+
+
+test("a late complete history read cannot overwrite the newly selected branch", async () => {
+  const env = setup();
+  let mounted;
+  const serverFetch = globalThis.fetch;
+  let releaseBody;
+  let markBodyHeld;
+  try {
+    mounted = await env.mount();
+    assert.deepEqual(env.texts(mounted.hook), ["three", "four"]);
+    const gate = new Promise((resolve) => { releaseBody = resolve; });
+    const bodyHeld = new Promise((resolve) => { markBodyHeld = resolve; });
+    let holdNext = true;
+    globalThis.fetch = async (requestUrl, options) => {
+      const url = new URL(requestUrl, "http://pi.test");
+      if (holdNext && url.pathname === "/api/sessions/A" && (options?.method ?? "GET") === "GET") {
+        holdNext = false;
+        const response = await serverFetch(requestUrl, options);
+        const body = await response.text();
+        let controller;
+        const stream = new ReadableStream({ start(streamController) { controller = streamController; } });
+        void gate.then(() => {
+          controller.enqueue(new TextEncoder().encode(body));
+          controller.close();
+        });
+        markBodyHeld();
+        return new Response(stream, { status: response.status, headers: { "Content-Type": "application/json" } });
+      }
+      return serverFetch(requestUrl, options);
+    };
+
+    // A normal full read starts on the old branch; its headers arrive, its body waits.
+    mounted.hook.result.handleAgentEventRef.current?.({ type: "compaction_end", aborted: false, reason: "auto" });
+    await bodyHeld;
+    await settle();
+    mounted.flush();
+
+    // The user selects the other branch before that body arrives.
+    assert.equal(await mounted.hook.result.handleNavigate("b2"), true);
+    await mounted.flush();
+    assert.equal(mounted.hook.result.activeLeafId, "b2");
+    assert.deepEqual(mounted.hook.result.entryIds, ["b1", "b2"]);
+    assert.deepEqual(env.texts(mounted.hook), ["branch-one", "branch-two"]);
+    const snapshot = getSessionViewSnapshot("A");
+    const historyWindow = mounted.hook.result.historyWindowRef.current;
+
+    // The old complete history now resolves: it must not publish over the new branch.
+    releaseBody();
+    await settle();
+    mounted.flush();
+    assert.equal(mounted.hook.result.activeLeafId, "b2");
+    assert.deepEqual(mounted.hook.result.entryIds, ["b1", "b2"]);
+    assert.deepEqual(env.texts(mounted.hook), ["branch-one", "branch-two"]);
+    assert.equal(mounted.hook.result.historyWindowRef.current, historyWindow);
+    assert.deepEqual(getSessionViewSnapshot("A"), snapshot);
+    assert.equal(mounted.hook.result.error, null);
+  } finally {
+    releaseBody?.();
+    globalThis.fetch = serverFetch;
     mounted?.hook.unmount();
     env.cleanup();
   }

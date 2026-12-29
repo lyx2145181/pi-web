@@ -4,6 +4,7 @@ import { invalidateModelsCache } from "@/lib/models-cache";
 import { removeStoredCredentialIfType, storeProviderCredential } from "@/lib/provider-credential-store";
 import { getModelRuntimeWithExtensions } from "@/lib/model-runtime";
 import { refreshModelCatalogs } from "@/lib/model-catalog-refresh";
+import { hasAvailableModel, saveProviderDefaultAfterAuth } from "@/lib/provider-default-model";
 
 export const dynamic = "force-dynamic";
 
@@ -27,6 +28,7 @@ export async function POST(req: Request, { params }: Params) {
     if (!apiKeyAuth?.login) {
       throw new Error(`${provider} does not support API key login`);
     }
+    const hadModel = await hasAvailableModel(modelRuntime);
     let keySubmitted = false;
     const credential = await apiKeyAuth.login({
       signal: req.signal,
@@ -54,8 +56,12 @@ export async function POST(req: Request, { params }: Params) {
       const catalog = await refreshModelCatalogs({ providers: [provider], signal: req.signal });
       return NextResponse.json({ success: true, catalog });
     }
-    // Even an offline shared refresh may wait indefinitely on an extension.
-    return NextResponse.json({ success: true });
+    // The runtime loaded above re-reads auth.json in getAvailable(), so default-model
+    // seeding needs no second shared-runtime refresh that could fail or wait on an
+    // extension after the credential is already stored.
+    const defaultModel = await saveProviderDefaultAfterAuth(modelRuntime, provider, hadModel);
+    if (defaultModel) invalidateModelsCache();
+    return NextResponse.json({ success: true, ...(defaultModel ? { defaultModel } : {}) });
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }

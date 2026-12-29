@@ -1,6 +1,6 @@
 # Release Checklist
 
-> **Upstream only.** This checklist assumes `origin` is [agegr/pi-web](https://github.com/agegr/pi-web). Do not run these release commands against the fork. This fork retains the desktop build scripts and `site/` source, but does not adopt the upstream macOS, Windows, or home-page release workflows. Its existing release automation is unchanged.
+> **Upstream only.** This checklist assumes `origin` is [agegr/pi-web](https://github.com/agegr/pi-web). Do not run these release commands against the fork. This fork retains the desktop build scripts and `site/` source, but does not adopt the upstream macOS, Windows, or home-page release workflows. Only ordinary CI is enabled here. This fork does not publish npm packages or GHCR images on tags.
 
 Upstream publishes the following artifacts for each release:
 

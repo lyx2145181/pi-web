@@ -5,7 +5,6 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from "fs
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { parseFrontmatter } from "./frontmatter";
 import { profileResourceSelection, resourceSelectionEnabled, sameResourceSelection, type SubagentResourceSelection } from "./subagent-resource-selection";
-import { parseNpmSource } from "./npm-source";
 import { extensionCandidateNames, extensionNameOwners, hasDormantCustomRestriction, isSubagentExtensionGrants, type SubagentExtensionGrant, type SubagentExtensionLike } from "./subagent-extension-grants";
 import { writePrivateFileAtomicSync } from "./atomic-file";
 import { isExistingPathWithinRoots } from "./path-security";
@@ -668,6 +667,7 @@ export function readSubagentSessionResources(
   const snapshot = data.resourceSnapshot;
   const loadSkills = isRecord(snapshot) && snapshot.loadSkills === true;
   const loadExtensions = isRecord(snapshot) && snapshot.loadExtensions === true;
+  const legacyCodemode = isRecord(snapshot) && snapshot.version === 1 && snapshot.codemode === true;
   if (isRecord(snapshot) && (snapshot.version === 2 || snapshot.version === 3)) {
     if (snapshot.version === 3 && (typeof snapshot.codeMode !== "boolean" || typeof snapshot.loadMcp !== "boolean" || !isSubagentMcpServerRefs(snapshot.mcpServers))) return null;
     if (typeof snapshot.loadSkills !== "boolean" || typeof snapshot.loadExtensions !== "boolean"
@@ -696,6 +696,8 @@ export function readSubagentSessionResources(
     isRecord(snapshot)
     && snapshot.version === 1
     && [snapshot.skills, snapshot.extensions].every((value) => value === undefined || typeof value === "boolean" || (Array.isArray(value) && value.every((entry) => typeof entry === "string")))
+    && (!("codemode" in snapshot) || typeof snapshot.codemode === "boolean")
+    && (!("mcp" in snapshot) || typeof snapshot.mcp === "boolean")
     && Array.isArray(snapshot.appendSystemPrompt)
     && snapshot.appendSystemPrompt.every((item) => typeof item === "string")
     && Array.isArray(snapshot.tools)
@@ -705,13 +707,15 @@ export function readSubagentSessionResources(
       // Existing v1 snapshots could grant an unrelated plugin this newly reserved name.
       // Accept that old data, but never grandfather its execution permission.
       && (!SUBAGENT_CONTROL_TOOLS.has(item) || item === "stop_subagent")
-      && (BUILTIN_TOOLS.has(item) || loadExtensions)
+      // Legacy upstream codemode snapshots reopen as ordinary tool lists only: the special
+      // codemode tool is recognized for validation but never granted or added to the allowlist.
+      && ((item === "codemode" && legacyCodemode) || BUILTIN_TOOLS.has(item) || loadExtensions)
     )
   ) {
     return {
       version: 1,
       appendSystemPrompt: [...snapshot.appendSystemPrompt],
-      tools: [...new Set(snapshot.tools)].filter((name) => !SUBAGENT_CONTROL_TOOLS.has(name)),
+      tools: [...new Set(snapshot.tools)].filter((name) => !SUBAGENT_CONTROL_TOOLS.has(name) && !(legacyCodemode && name === "codemode")),
       loadSkills,
       loadExtensions,
       ...(snapshot.skills !== undefined ? { skills: profileResourceSelection(snapshot.skills, snapshot.loadSkills) } : {}),
@@ -738,19 +742,21 @@ export const SDK_BUILTIN_TOOLS: readonly string[] = ["read", "bash", "powershell
 const MCP_TOOL_PATTERNS = ["mcp__*", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
 
 /**
- * The SDK tool options of a child, shared by spawn and reopen. A `tools` allowlist is fixed when
- * the session is created, so it admits only tools registered by then: one an extension registers
- * at `session_start` or later would never be callable (#883). A child that loads extensions
- * without `ext:` selectors therefore gets no allowlist: its built-ins are added to none
- * (`noTools: "builtin"`) and the rest excluded, so no extension can switch them on. `ext:`
- * selectors keep the allowlist, since the SDK admits tools by name, not by source.
+ * Compatibility helper for the SDK tool options of a child (existing callers and tests).
+ * Live spawn, restore and reload use `createSubagentSessionServices()` with the versioned
+ * resource/tool policy instead. A `tools` allowlist is fixed when the session is created, so
+ * it admits only tools registered by then: one an extension registers at `session_start` or
+ * later would never be callable (#883). A child that loads extensions without `ext:` selectors
+ * therefore gets no allowlist: its built-ins are added to none (`noTools: "builtin"`) and the
+ * rest excluded, so no extension can switch them on. `ext:` selectors keep the allowlist, since
+ * the SDK admits tools by name, not by source.
  */
 export function subagentToolOptions(resources: { tools: readonly string[]; allExtensionTools?: boolean; mcp?: boolean }) {
   const excludeTools: string[] = [...SUBAGENT_CONTROL_TOOL_NAMES];
   if (!resources.allExtensionTools && resources.mcp) {
-    // MCP tools register as their servers connect, long after the allowlist is fixed, so it
-    // admits them by name; `createSubagentMcpPolicyExtension()` keeps out those of extensions the
-    // profile did not select. Without Code mode, `codemode` servers register as `deferred`,
+    // MCP tools register as their servers connect, long after the allowlist is fixed, so this
+    // compatibility helper admits them by name; live scoped execution filters tool calls by the
+    // subagent resource/tool policy. Without Code mode, `codemode` servers register as `deferred`,
     // which only `tool_search` declares to the model.
     const discovery = resources.tools.includes("codemode") ? [] : ["tool_search"];
     return { tools: [...new Set([...resources.tools, ...discovery, ...MCP_TOOL_PATTERNS])], excludeTools };

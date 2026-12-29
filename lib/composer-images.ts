@@ -1,6 +1,6 @@
 import type { TextContent, UserMessage } from "@/lib/types";
 import type { ChatDraftImage } from "@/lib/draft-store";
-import { MAX_ATTACHED_IMAGES, isBase64ImageWithinLimits } from "@/lib/image-attachments";
+import { MAX_ATTACHED_IMAGE_BYTES, MAX_ATTACHED_IMAGES, isBase64ImageWithinLimits } from "@/lib/image-attachments";
 import { inlineImageData } from "@/lib/image-content";
 
 // Images attached in the composer: read for pi, kept in drafts, restored from a
@@ -97,6 +97,75 @@ export async function restoreHistoryUploads(message: UserMessage, signal: AbortS
 export function revokeImagePreview(image: AttachedImage): void {
   if (image.previewUrl.startsWith("blob:")) {
     URL.revokeObjectURL(image.previewUrl);
+  }
+}
+
+export interface DraftImageBatch {
+  /** Reads still pending for this draft; the draft object itself is the identity. */
+  pending: number;
+}
+
+export interface DraftImageFiles {
+  files: File[];
+  compact: boolean;
+  draft: DraftImageBatch;
+  attachedImages: () => readonly AttachedImage[];
+  isCurrentDraft: (draft: DraftImageBatch) => boolean;
+  appendImages: (images: AttachedImage[]) => void;
+  read?: (file: Blob, mimeType: string) => Promise<{ data: string; mimeType: string }>;
+  createPreviewUrl?: (file: Blob) => string;
+}
+
+/**
+ * Reads image files for one draft and appends them only if that draft object
+ * is still current. A read settling after a draft switch or unmount drops its
+ * images and revokes their object URLs; its pending count belongs to the
+ * captured draft object, never the current one.
+ */
+export async function processDraftImageFiles({
+  files,
+  compact,
+  draft,
+  attachedImages,
+  isCurrentDraft,
+  appendImages,
+  read = readImageFile,
+  createPreviewUrl = (file) => URL.createObjectURL(file),
+}: DraftImageFiles): Promise<void> {
+  if (compact) return;
+  const remaining = Math.max(
+    0,
+    MAX_ATTACHED_IMAGES - attachedImages().length - draft.pending,
+  );
+  const imageFiles = files
+    .filter((file) => file.type.startsWith("image/") && file.size <= MAX_ATTACHED_IMAGE_BYTES)
+    .slice(0, remaining);
+  if (!imageFiles.length) return;
+  draft.pending += imageFiles.length;
+  try {
+    const results = await Promise.allSettled(imageFiles.map(async (file) => ({
+      ...await read(file, file.type),
+      previewUrl: createPreviewUrl(file),
+    })));
+    const loaded: AttachedImage[] = [];
+    let failure: { reason: unknown } | null = null;
+    for (const result of results) {
+      if (result.status === "fulfilled") loaded.push(result.value);
+      else if (!failure) failure = { reason: result.reason };
+    }
+    if (failure) {
+      loaded.forEach(revokeImagePreview);
+      throw failure.reason;
+    }
+    if (!isCurrentDraft(draft)) {
+      loaded.forEach(revokeImagePreview);
+      return;
+    }
+    const accepted = loaded.slice(0, Math.max(0, MAX_ATTACHED_IMAGES - attachedImages().length));
+    loaded.slice(accepted.length).forEach(revokeImagePreview);
+    if (accepted.length) appendImages(accepted);
+  } finally {
+    draft.pending -= imageFiles.length;
   }
 }
 

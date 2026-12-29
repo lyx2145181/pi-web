@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -20,16 +20,17 @@ test.after(async () => {
   await rm(scratch, { recursive: true, force: true });
 });
 
-const route = await createJiti(import.meta.url, { alias: { "@": process.cwd() } }).import("./route.ts");
+const { POST, DELETE } = await createJiti(import.meta.url, { alias: { "@": process.cwd() } }).import("./route.ts");
 
 const SUBSCRIPTION = {
   endpoint: "https://push.example.com/browser-1",
   keys: { p256dh: "p256dh-1", auth: "auth-1" },
 };
 
-function request(body) {
-  return route.POST(new Request("http://localhost/api/push/subscribe", {
-    method: "POST",
+function request(method, body) {
+  const handler = method === "POST" ? POST : DELETE;
+  return handler(new Request("http://localhost/api/push/subscribe", {
+    method,
     headers: { "Content-Type": "application/json" },
     body: typeof body === "string" ? body : JSON.stringify(body),
   }));
@@ -39,29 +40,41 @@ async function stored() {
   return JSON.parse(await readFile(join(agentDir, "web-push.json"), "utf8")).subscriptions;
 }
 
-const LEGACY = { ...SUBSCRIPTION, endpoint: "https://push.example.com/existing", locale: "en" };
+test("a subscription records the kinds the browser asked for, both on when it names none", async () => {
+  assert.equal((await request("POST", { subscription: SUBSCRIPTION, locale: "zh-CN" })).status, 200);
+  assert.deepEqual(await stored(), [{ ...SUBSCRIPTION, locale: "zh-CN", turnComplete: true, needsInput: true }]);
 
-test("registration upserts by endpoint without migrating stored subscriptions or applying preferences", async () => {
-  await mkdir(agentDir, { recursive: true });
-  const stateFile = join(agentDir, "web-push.json");
-  const vapidKeys = { publicKey: "fixture-public", privateKey: "fixture-private" };
-  await writeFile(stateFile, JSON.stringify({ vapidKeys, subscriptions: [LEGACY] }));
+  // A switch turned off re-sends the same subscription: it replaces the record.
+  assert.equal((await request("POST", { subscription: SUBSCRIPTION, locale: "zh-CN", turnComplete: false, needsInput: true })).status, 200);
+  assert.deepEqual(await stored(), [{ ...SUBSCRIPTION, locale: "zh-CN", turnComplete: false, needsInput: true }]);
 
-  const response = await request({ subscription: SUBSCRIPTION, locale: "zh-CN" });
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { ok: true });
-  assert.deepEqual(await stored(), [LEGACY, { ...SUBSCRIPTION, locale: "zh-CN" }]);
-
-  assert.equal((await request({ subscription: SUBSCRIPTION, locale: "en", turnComplete: false, needsInput: false })).status, 200);
-  assert.deepEqual(await stored(), [LEGACY, { ...SUBSCRIPTION, locale: "en" }]);
-  assert.deepEqual(JSON.parse(await readFile(stateFile, "utf8")).vapidKeys, vapidKeys);
-  assert.equal(route.DELETE, undefined);
+  // Only `false` turns a kind off.
+  await request("POST", { subscription: SUBSCRIPTION, locale: "en", turnComplete: "no", needsInput: false });
+  assert.deepEqual(await stored(), [{ ...SUBSCRIPTION, locale: "en", turnComplete: true, needsInput: false }]);
 });
 
-test("invalid registration requests do not write subscription state", async () => {
-  const before = await stored();
+test("DELETE forgets the subscription of the endpoint it names", async () => {
+  const other = { ...SUBSCRIPTION, endpoint: "https://push.example.com/browser-2" };
+  await request("POST", { subscription: SUBSCRIPTION, locale: "en" });
+  await request("POST", { subscription: other, locale: "en" });
+
+  const response = await request("DELETE", { endpoint: SUBSCRIPTION.endpoint });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { ok: true });
+  assert.deepEqual((await stored()).map((s) => s.endpoint), [other.endpoint]);
+
+  // Already gone: nothing to do, still ok.
+  assert.equal((await request("DELETE", { endpoint: SUBSCRIPTION.endpoint })).status, 200);
+  assert.deepEqual((await stored()).map((s) => s.endpoint), [other.endpoint]);
+});
+
+test("requests that name no valid subscription or endpoint are refused", async () => {
   for (const body of ["{", "null", { subscription: { ...SUBSCRIPTION, endpoint: "http://push.example.com/x" } }, { subscription: { endpoint: SUBSCRIPTION.endpoint } }]) {
-    assert.equal((await request(body)).status, 400, JSON.stringify(body));
+    assert.equal((await request("POST", body)).status, 400, JSON.stringify(body));
+  }
+  const before = await stored();
+  for (const body of ["{", "null", {}, { endpoint: 42 }, { endpoint: "http://push.example.com/browser-2" }]) {
+    assert.equal((await request("DELETE", body)).status, 400, JSON.stringify(body));
   }
   assert.deepEqual(await stored(), before);
 });

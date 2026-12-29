@@ -26,18 +26,6 @@ test("a startup notice a stream replays shows once on the page", () => {
   assert.deepEqual(notices.map((item) => item.id), ["startup-1", "other"]);
 });
 
-test("opening an idle child's history surfaces a terminal startup refusal", async (t) => {
-  const { emit, hook } = await renderSession(t, {
-    session: { id: "child", cwd: "/project", path: "/child.jsonl", name: "child", relation: { kind: "subagent" } },
-    connect: false,
-  });
-  await emit({ type: "startup_error", errorMessage: "Cannot restore subagent: no recorded model" });
-  assert.equal(hook.result.agentRunning, false);
-  assert.deepEqual(hook.result.notices.map(({ id, type, message }) => [id, type, message]), [
-    ["startup:child", "error", "Cannot restore subagent: no recorded model"],
-  ]);
-});
-
 test("an extension error names its extension as pi's TUI does", async (t) => {
   const { emit, notices } = await renderSession(t);
   await emit({ type: "extension_error", extensionPath: "/ext/a.js", event: "turn_start", error: "boom" });

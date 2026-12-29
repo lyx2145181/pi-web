@@ -3,7 +3,7 @@ import test from "node:test";
 import { createJiti } from "jiti";
 
 const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
-const { mergeCatalogRow, checkCatalogActivity } = await jiti.import("./session-catalog-helpers.ts");
+const { mergeCatalogRow, checkUnlistedRunningSessions } = await jiti.import("./session-catalog-helpers.ts");
 
 function row(overrides = {}) {
   return {
@@ -60,48 +60,63 @@ test("a persisted row clears the transient flag of a fresh session", () => {
   assert.equal(merged.path, "/s.jsonl");
 });
 
-function catalogActivity() {
-  let state = { checkedAfterInitialLoad: false, deferredCompletion: false };
-  return ({
-    loading = false,
-    running = [],
-    started = [],
-    listed = [],
-    completed = false,
-  } = {}) => {
-    const { shouldReload, next } = checkCatalogActivity(state, {
-      loading,
-      hasBackgroundCompletion: completed,
-      runningSessionIds: new Set(running),
-      newlyRunningSessionIds: started,
-      listedSessionIds: new Set(listed),
-    });
-    state = next;
-    return shouldReload;
-  };
-}
+test("checkUnlistedRunningSessions waits for initial summary load before checking running sessions", () => {
+  // 1. Cold load: summary still in flight (loading=true, allSessions empty), poll sees A running.
+  const duringColdLoad = checkUnlistedRunningSessions({
+    loading: true,
+    checkedAfterInitialLoad: false,
+    runningSessionIds: new Set(["A"]),
+    newlyRunningSessionIds: ["A"],
+    listedSessionIds: new Set(),
+  });
+  assert.deepEqual(duringColdLoad, { shouldReload: false, nextCheckedAfterInitialLoad: false });
 
-test("a background run that starts and finishes before the summary lands leaves one deferred reload", () => {
-  const check = catalogActivity();
-  // Two running polls and a second completion arrive while the summary is pending.
-  assert.equal(check({ loading: true, running: ["A", "B"], started: ["A", "B"] }), false);
-  assert.equal(check({ loading: true, running: ["B"], completed: true }), false);
-  assert.equal(check({ loading: true, completed: true }), false);
-  assert.equal(check({ loading: true }), false);
-  // A may already have a row, but its last activity can still be stale. B is gone
-  // from the running set, so rechecking just that set could miss both completions.
-  assert.equal(check({ listed: ["A"] }), true);
-  assert.equal(check({ listed: ["A", "B"] }), false);
-  assert.equal(check({ listed: ["A", "B"], completed: true }), true);
-});
+  // 2. Summary lands containing A -> no reload needed.
+  const landedWithA = checkUnlistedRunningSessions({
+    loading: false,
+    checkedAfterInitialLoad: false,
+    runningSessionIds: new Set(["A"]),
+    newlyRunningSessionIds: [],
+    listedSessionIds: new Set(["A", "B"]),
+  });
+  assert.deepEqual(landedWithA, { shouldReload: false, nextCheckedAfterInitialLoad: true });
 
-test("the first summary checks all still-running IDs once; later checks only consider new runs", () => {
-  for (const listed of [["A"], ["B"]]) {
-    const check = catalogActivity();
-    assert.equal(check({ loading: true, running: ["A"], started: ["A"] }), false);
-    assert.equal(check({ running: ["A"], listed }), !listed.includes("A"));
-    assert.equal(check({ running: ["A"], listed }), false);
-    assert.equal(check({ running: ["A", "C"], started: ["C"], listed }), true);
-    assert.equal(check({ running: ["A", "B", "C"], started: ["B"], listed: ["A", "B", "C"] }), false);
-  }
+  // 3. Summary lands missing A -> reload once, then stay quiet without looping.
+  const landedMissingA = checkUnlistedRunningSessions({
+    loading: false,
+    checkedAfterInitialLoad: false,
+    runningSessionIds: new Set(["A"]),
+    newlyRunningSessionIds: [],
+    listedSessionIds: new Set(["B"]),
+  });
+  assert.deepEqual(landedMissingA, { shouldReload: true, nextCheckedAfterInitialLoad: true });
+
+  const afterReloadWait = checkUnlistedRunningSessions({
+    loading: false,
+    checkedAfterInitialLoad: true,
+    runningSessionIds: new Set(["A"]),
+    newlyRunningSessionIds: [],
+    listedSessionIds: new Set(["B"]),
+  });
+  assert.deepEqual(afterReloadWait, { shouldReload: false, nextCheckedAfterInitialLoad: true });
+
+  // 4. Steady state: new unlisted running session C triggers reload.
+  const steadyNewUnlisted = checkUnlistedRunningSessions({
+    loading: false,
+    checkedAfterInitialLoad: true,
+    runningSessionIds: new Set(["A", "C"]),
+    newlyRunningSessionIds: ["C"],
+    listedSessionIds: new Set(["A", "B"]),
+  });
+  assert.deepEqual(steadyNewUnlisted, { shouldReload: true, nextCheckedAfterInitialLoad: true });
+
+  // 5. Steady state: already-listed session B starts running -> no reload needed.
+  const steadyListed = checkUnlistedRunningSessions({
+    loading: false,
+    checkedAfterInitialLoad: true,
+    runningSessionIds: new Set(["A", "B"]),
+    newlyRunningSessionIds: ["B"],
+    listedSessionIds: new Set(["A", "B"]),
+  });
+  assert.deepEqual(steadyListed, { shouldReload: false, nextCheckedAfterInitialLoad: true });
 });

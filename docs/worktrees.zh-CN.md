@@ -52,7 +52,7 @@ Pi Web 会把 checkout 放在：
 /Users/alex/Documents/Workspace/pi-web-worktrees/codex-worktree-help
 ```
 
-`PI_WEB_WORKTREE_BASE_SUFFIX` 可将 `-worktrees` 换成同级目录名的后缀，例如 `_wt`。只支持 ASCII 字母、数字、点、下划线和连字符，且不能以点结尾。空白或不支持的值（例如 `/wt/`）使用 `-worktrees`。修改后需要重启服务；已有 worktree 的位置不变。仍存在的 worktree 由 Git 分组，不受位置限制。删除后，Pi Web 只能按当前的同级目录命名规则推断分组，这不会授予仓库浏览权限。旧的仓库内路径删除后不作推断，因为无法可靠地区分它与普通子目录。
+`PI_WEB_WORKTREE_BASE_SUFFIX` 就是路径里那个 `-worktrees`，未设置或是空白时它还是 `-worktrees`。同级目录后缀只能使用 ASCII 字母、数字、点、下划线和连字符，且不能以点结尾；不支持的同级后缀使用 `-worktrees`。以 `/` 开头的路径值仍会把 checkout 放进仓库内部；包含 `..` 的相对路径不接受。修改后需要重启服务；已有的 worktree 位置不变。仍存在的 worktree 由 Git 分组，不受位置限制。删除后，Pi Web 只能按当前可移植的同级目录命名规则推断分组：放在仓库内部的旧 checkout 不作推断，因为它无法可靠地区分于普通仓库子目录。推断分组只用于显示，不会授予仓库浏览权限。
 
 以 `/` 开头的值会把这个文件夹放进仓库内部，适合不想让上级目录混入其他文件夹的情况：
 
@@ -84,7 +84,7 @@ Pi Web 按 project root 分组会话，所以 main checkout 和 linked worktree 
 
 - 在某个 worktree 创建的会话，会继续使用那个 worktree path。
 - 在 main checkout 创建的会话，会继续使用 main checkout。
-- 如果已删除的 worktree 符合当前的同级目录命名规则，它的历史会话仍显示在项目下；否则显示在原工作目录的分组下。
+- 如果已删除的 worktree 符合当前可移植的同级目录命名规则，它的历史会话仍显示在项目下；否则显示在原工作目录的分组下。
 
 ## 常见问题
 

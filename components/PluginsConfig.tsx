@@ -583,11 +583,6 @@ function StandaloneExtensionDetail({
         )}
       </div>
       <ConfigDetailGrid>
-        {extension.description && (
-          <ConfigDetailGridRow label={t("i18n.description")}>
-            {extension.description}
-          </ConfigDetailGridRow>
-        )}
         <ConfigDetailGridRow
           label={t("i18n.status")}
           tone="plain"

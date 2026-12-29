@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from "react"
 import type { AgentWireEvent } from "@/lib/agent-events";
 import {
   AgentEventConnection,
-  type AgentEventConnectionError,
   canReleaseHiddenEventStream,
   SESSION_LEASE_TIMEOUT_MS,
   sessionLeaseShowsActivity,
@@ -56,7 +55,6 @@ export interface UseSessionEventStreamOptions {
   isCompactingRef: RefObject<boolean>;
   extensionUiCountRef: RefObject<number>;
   onEvent: (event: AgentWireEvent) => void;
-  onStartupError?: (sid: string, error: AgentEventConnectionError) => void;
   /**
    * Reads the server's state at the end of a left session's grace and shows a
    * run it finds. `isCurrent()` turns false once the grace is cancelled: show
@@ -124,7 +122,6 @@ export function useSessionEventStream(options: UseSessionEventStreamOptions) {
       ),
       // The wire boundary: the stream's JSON is the server's `AgentWireEvent`.
       onEvent: (event) => callbacksRef.current.onEvent(event),
-      onStartupError: (sid, error) => callbacksRef.current.onStartupError?.(sid, error),
       // A dropped stream lost every event sent until it reconnected: a tool's
       // result, whole assistant messages, a run that settled. Read them as a
       // released stream that opens again does.

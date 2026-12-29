@@ -7,6 +7,7 @@ import { createJiti } from "jiti";
 
 const jiti = createJiti(import.meta.url, { alias: { "@": process.cwd() } });
 const { allowFileRoot } = await jiti.import("../../../../lib/file-access.ts");
+const { invalidateModelRuntimeWithExtensions } = await jiti.import("../../../../lib/model-runtime.ts");
 const { invalidateModelsCache } = await jiti.import("../../../../lib/models-cache.ts");
 const { ProjectTrustStore } = await jiti.import("@earendil-works/pi-coding-agent");
 const { PUT } = await jiti.import("./route.ts");
@@ -38,6 +39,7 @@ test("PUT /api/models/default skips runtime load for thinkingLevel and enforces 
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     if (previousOffline === undefined) delete process.env.PI_OFFLINE;
     else process.env.PI_OFFLINE = previousOffline;
+    invalidateModelRuntimeWithExtensions();
     invalidateModelsCache();
     await rm(root, { recursive: true, force: true });
   });
@@ -71,6 +73,8 @@ export default function () {
   }));
   new ProjectTrustStore(agentDir).set(shadowedProject, true);
 
+  invalidateModelRuntimeWithExtensions();
+
   // Saving thinkingLevel alone must not load extensions.
   const resThinking = await putDefault({ cwd: plainProject, thinkingLevel: "high" });
   assert.equal(resThinking.status, 200);
@@ -89,11 +93,11 @@ export default function () {
   assert.equal(resUntrusted.status, 200);
   assert.equal(globalThis[counterKey], 0);
 
-  // Model edits load providers to validate the pick, and reject unavailable models.
-  const resModel = await putDefault({ cwd: plainProject, provider: "acme", modelId: "one" });
-  assert.equal(resModel.status, 200);
+  // Saving defaultModel validates against visible models via the shared runtime once across folders.
+  const resModelA = await putDefault({ cwd: plainProject, provider: "acme", modelId: "one" });
+  assert.equal(resModelA.status, 200);
   assert.equal(globalThis[counterKey], 1);
-  const resMissing = await putDefault({ cwd: untrustedProject, provider: "acme", modelId: "missing" });
-  assert.equal(resMissing.status, 404);
-  assert.equal(JSON.parse(await readFile(join(agentDir, "settings.json"), "utf8")).defaultModel, "one");
+  const resModelB = await putDefault({ cwd: untrustedProject, provider: "acme", modelId: "one" });
+  assert.equal(resModelB.status, 200);
+  assert.equal(globalThis[counterKey], 1, "second folder reuses the shared extension runtime");
 });

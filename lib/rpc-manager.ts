@@ -1110,6 +1110,13 @@ export async function startRpcSession(
         : {}),
       ...(chatOnlyExtensionModel ? { chatOnlyExtensionModel } : {}),
       sideChat: isSideChat,
+      // An extension command's ctx.newSession(): a session of its own, started as any other (#2155).
+      ...(subagentResources || isSideChat || chatOnly
+        ? {}
+        : {
+          startNewSession: async (newSessionId: string, newSessionFile: string, newOptions: RpcSessionStartOptions) =>
+            (await startRpcSession(newSessionId, newSessionFile, undefined, newOptions)).session,
+        }),
       // A subagent's or side chat's tab would say again what its parent's page said.
       ...(subagentResources || isSideChat ? {} : { startupIssues: limitStartupNotices(startupIssues) }),
       ...(switchToDeferredModel && deferredModel

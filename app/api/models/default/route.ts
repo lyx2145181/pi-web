@@ -11,7 +11,7 @@ import { getAllowedFileRoots, isExistingFilePathAllowed } from "@/lib/file-acces
 import { resolveVisibleModels } from "@/lib/model-scope";
 import { withDeferredProviderModels } from "@/lib/deferred-provider-models";
 import { invalidateModelsCache } from "@/lib/models-cache";
-import { createModelRuntimeForCwd, createSettingsManagerForCwd } from "@/lib/model-runtime";
+import { createSettingsManagerForCwd, getModelRuntimeForCwd } from "@/lib/model-runtime";
 import { isThinkingLevel } from "@/lib/thinking-levels";
 import { errorMessage } from "@/lib/errors";
 
@@ -91,7 +91,7 @@ export async function PUT(req: Request) {
     if (edit.model) {
       // Only a model the selector can offer is a default that actually takes
       // effect: startup falls back to the first scoped model otherwise.
-      const modelRuntime = await createModelRuntimeForCwd(cwd, settingsManager, agentDir);
+      const modelRuntime = await getModelRuntimeForCwd(cwd, settingsManager, agentDir);
       const scope = await resolveVisibleModels(withDeferredProviderModels(modelRuntime), settingsManager.getEnabledModels());
       const { provider, modelId } = edit.model;
       if (!scope.visible.some((model) => model.provider === provider && model.id === modelId)) {

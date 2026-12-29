@@ -530,3 +530,24 @@ test("every way of opening a session reveals its row through one effect keyed on
   // Only the open session's effect and a moved group ask the main tree for a row.
   assert.equal(source.match(/\bsetTreeReveal\(\{/g)?.length, 2);
 });
+
+test("single-project bulk archive waits for session details and saved flags", () => {
+  // A failed or unfinished ui-state load leaves pins and archives unknown:
+  // counting or applying a project's bulk archive then would archive pinned
+  // sessions and drop them from Undo's snapshot.
+  assert.match(source, /const canBulkArchive = sessionDetailsLoaded && uiStateSynced && !error;/);
+  assert.match(source, /\{ kind: "group"; project: SidebarProject; openedAt: number;/);
+  assert.doesNotMatch(callbackBody("openGroupMenu"), /familiesToArchive/);
+  const groupMenu = between('} else if (menu?.kind === "group") {', '} else if (menu?.kind === "archive-group") {');
+  assert.match(groupMenu, /const older = canBulkArchive\s*\?\s*familiesToArchive\(treeSelectionInput, ARCHIVE_OLDER_THAN_MS, menu\.openedAt, project\.key\)\s*:\s*\[\];/);
+  assert.match(groupMenu, /const all = canBulkArchive\s*\?\s*familiesToArchive\(treeSelectionInput, "all", menu\.openedAt, project\.key\)\s*:\s*\[\];/);
+  assert.match(groupMenu, /olderCount: older\.length,/);
+  assert.match(groupMenu, /allCount: all\.length,/);
+  assert.match(groupMenu, /archiveOlder: \(\) => archiveFamilies\(familiesOf\(older\)\),/);
+  assert.match(groupMenu, /archiveAll: \(\) => archiveFamilies\(familiesOf\(all\)\),/);
+  assert.match(groupMenu, /projectDeleteQuestion\(project, deletable, all\.length, t\)/);
+  assert.doesNotMatch(source, /const archiveProjectSessions = /);
+  // The cross-project archive entry keeps the same guard.
+  const archiveMenu = between('} else if (menu?.kind === "archive") {', 'const scope = menu.askDelete;');
+  assert.match(archiveMenu, /const archivable = canBulkArchive\s*\?\s*familiesToArchive\(treeSelectionInput, ARCHIVE_OLDER_THAN_MS, menu\.openedAt\)\s*:\s*\[\];/);
+});
