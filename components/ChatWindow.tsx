@@ -493,10 +493,10 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   }, [clearBranchLocation, runBranchAction]);
   const locateBranchMark = useCallback((entryId: string) => {
     if (!branchBook || !branchSessionId) return;
-    const mark = branchBook.marks.find((item) => item.entryId === entryId);
-    if (!mark || hiddenBy(branchBook, mark.routeId, entryId)) return;
+    const owner = branchBook.routes.find(route => route.turns.includes(entryId));
+    if (!owner || hiddenBy(branchBook, owner.id, entryId)) return;
     // A hidden tail can leave its shared prefix visible on the trunk.
-    const routeId = hiddenBy(branchBook, mark.routeId) ? branchBook.trunk : mark.routeId;
+    const routeId = hiddenBy(branchBook, owner.id) ? branchBook.trunk : owner.id;
     const sameRoute = routeId === branchBook.current;
     if (!sameRoute && branchSwitchLocked) return;
     const nonce = ++locateNonce.current;

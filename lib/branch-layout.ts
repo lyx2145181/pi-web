@@ -7,17 +7,19 @@ export interface BranchLayoutRow {
   entryLabels?: string[];
   kind: "shared" | "branch" | "tail" | "mark";
   depth: number;
-  parent: string | null;
-  onPath: boolean;
+  forks?: number;
+  automatic?: boolean;
+  handoff?: string;
+  switched?: boolean;
+  resumed?: boolean;
   hiddenBy: string | null;
   count: number;
   expandable: boolean;
   expanded: boolean;
 }
 
-type Node = Omit<BranchLayoutRow, "depth" | "parent" | "expandable" | "expanded"> & {
+type Node = Omit<BranchLayoutRow, "depth" | "expandable" | "expanded"> & {
   children: Node[];
-  inline?: boolean;
 };
 
 export function layoutBranches(book: BranchBook, options: {
@@ -30,29 +32,34 @@ export function layoutBranches(book: BranchBook, options: {
   const routes = new Map(book.routes.map((route) => [route.id, route]));
   const children = new Map<string | null, BranchRoute[]>();
   const marks = new Map<string, BranchMark[]>();
+  const forks = new Map<string, number>();
   const hidden = new Map(book.routes.map((route) => [route.id, hiddenBy(book, route.id)]));
   const hiddenMarks = new Map(book.marks.map((mark) => [mark.entryId, hiddenBy(book, mark.routeId, mark.entryId)]));
   const visibleMarks = book.marks.filter((mark) => options.showHidden || !hiddenMarks.get(mark.entryId));
   for (const route of book.routes) {
     const parent = route.parentId;
+    if (route.forkId && (options.showHidden || !hidden.get(route.id))) {
+      forks.set(route.forkId, (forks.get(route.forkId) ?? 0) + 1);
+    }
     if (!children.has(parent)) children.set(parent, []);
     children.get(parent)!.push(route);
   }
-  for (const mark of options.showMarks ? visibleMarks : []) {
+  const points = new Map(visibleMarks.map(mark => [mark.entryId, mark]));
+  for (const route of book.routes) {
+    for (const entryId of route.turns) {
+      if (forks.has(entryId) && !points.has(entryId)) points.set(entryId, { entryId, routeId: route.id, name: "" });
+    }
+  }
+  for (const mark of points.values()) {
+    if (!options.showMarks && !forks.has(mark.entryId)) continue;
     if (!marks.has(mark.routeId)) marks.set(mark.routeId, []);
     marks.get(mark.routeId)!.push(mark);
   }
 
   const preferred = new Map<string, string>();
-  const activeEnd = new Map<string, string | null>();
   for (let route = routes.get(book.trunk); route?.parentId != null; route = routes.get(route.parentId)) {
     preferred.set(route.parentId, route.id);
   }
-  for (let route = routes.get(book.current), end: string | null = null; route; route = routes.get(route.parentId ?? "")) {
-    activeEnd.set(route.id, end);
-    end = route.forkId;
-  }
-
   function node(route: BranchRoute, tail = false): Node {
     const id = route.id;
     const next = preferred.get(id);
@@ -62,8 +69,6 @@ export function layoutBranches(book: BranchBook, options: {
     const indices = new Map(route.turns.map((entryId, index) => [entryId, index]));
     const index = (entryId: string | null) => entryId == null ? -1 : (indices.get(entryId) ?? (entryId === route.tipId ? route.turns.length - 1 : -1));
     const cut = index(cutId);
-    const end = activeEnd.get(id);
-    const until = end === undefined ? -Infinity : id === book.current ? Infinity : index(end);
     const includes = (at: number) => tail ? at > cut : !shared || at <= cut;
     const points = new Map<number, { marks: BranchMark[]; branches: BranchRoute[] }>();
     function point(at: number) {
@@ -83,15 +88,16 @@ export function layoutBranches(book: BranchBook, options: {
     const descendants: Node[] = [];
     for (const [at, point] of [...points].sort(([a], [b]) => a - b)) {
       for (const mark of point.marks) {
-        descendants.push({ key: `mark:${mark.entryId}`, route, mark, kind: "mark", onPath: at <= until,
-          children: [], inline: true, hiddenBy: hiddenMarks.get(mark.entryId) ?? null, count: 0 });
+        descendants.push({ key: `mark:${mark.entryId}`, route, mark,
+          automatic: !mark.name, forks: forks.get(mark.entryId), kind: "mark",
+          children: [], hiddenBy: shared ? null : hidden.get(id) ?? null, count: 1 });
       }
       for (const child of point.branches) descendants.push(node(child));
       if (shared && at === cut) {
         if (options.showHidden || !hidden.get(id)) descendants.push(node(route, true));
         const continuation = routes.get(next);
         if (continuation && (options.showHidden || !hidden.get(next) || preferred.has(next))) {
-          descendants.push({ ...node(continuation), inline: true });
+          descendants.push(node(continuation));
         }
       }
     }
@@ -103,56 +109,149 @@ export function layoutBranches(book: BranchBook, options: {
     }) : [];
     return { key: `${shared ? "shared" : "branch"}:${id}`, route, kind: shared ? "shared" : tail ? "tail" : "branch",
       ...(entryLabels.length ? { entryLabels } : {}),
-      onPath: until !== -Infinity && (!tail || until > cut), hiddenBy: shared ? null : (hidden.get(id) ?? null), children: descendants,
+      hiddenBy: shared ? null : (hidden.get(id) ?? null), children: descendants,
       count: shared ? cut + 1 : tail ? route.turns.length - cut - 1 : route.turns.length };
   }
 
   const query = options.query.trim().toLowerCase();
   function matches(n: Node): boolean {
-    n.children = n.children.filter(matches);
-    return !query || options.label(n).toLowerCase().includes(query) ||
+    if (!query) return true;
+    const matching = new Set(n.children.filter(matches));
+    // A filtered child still branches at the historical answer, not at the
+    // beginning of its parent. Keep that junction even for a name-only hit.
+    const cuts = new Set([...matching].map(child => child.route.forkId));
+    n.children = n.children.filter(child => matching.has(child) || (child.mark && cuts.has(child.mark.entryId)));
+    return (n.mark && !options.showMarks ? n.route.name : options.label(n)).toLowerCase().includes(query) ||
       !!n.entryLabels?.some((label) => label.toLowerCase().includes(query)) || n.children.length > 0;
   }
   const rows: BranchLayoutRow[] = [];
-  function flatten(n: Node, parent: string | null, parentDepth: number) {
-    const { children, inline, ...row } = n;
-    const depth = parentDepth + (inline ? 0 : 1);
+  function flatten(n: Node) {
+    const { children, ...row } = n;
     const expandable = children.length > 0;
-    const expanded = expandable && (!!query || !options.folded.has(row.key));
-    rows.push({ ...row, parent, depth, expandable, expanded });
-    if (!expanded) return;
-    let anchor = n.key;
-    for (const child of children) {
-      flatten(child, anchor, depth);
-      if (child.inline) anchor = child.key;
-    }
+    const expanded = expandable && (!!query || !options.folded.has(row.kind === "shared" ? "branch:" + row.route.id : row.key));
+    rows.push({ ...row, depth: 0, expandable, expanded });
+    if (expanded) children.forEach(flatten);
   }
   for (const route of children.get(null) ?? []) {
     if (!options.showHidden && hidden.get(route.id) && !preferred.has(route.id)) continue;
     const root = node(route);
-    if (matches(root)) flatten(root, null, -1);
+    if (matches(root)) flatten(root);
   }
-  return { rows, hiddenCount: [...hidden.values()].filter(Boolean).length, markCount: visibleMarks.length };
+  return { rows, hiddenCount: [...hidden.values()].filter(Boolean).length, markCount: points.size };
 }
 
-/** Geometry shares the CSS row height, indent and marker center. */
-export function branchWires(rows: readonly BranchLayoutRow[], compact: boolean) {
-  const step = compact ? 19 : 27;
-  const height = compact ? 42 : 30;
-  const positions = new Map<string, [number, number]>();
-  const paths = { normal: "", active: "" };
-  for (const [i, row] of rows.entries()) {
-    const x = 14 + row.depth * step;
-    const y = (i + 0.5) * height;
-    positions.set(row.key, [x, y]);
-    const parent = row.parent == null ? undefined : positions.get(row.parent);
-    if (!parent) continue;
-    const [px, py] = parent;
-    paths[row.onPath ? "active" : "normal"] += px === x
-      ? `M${px} ${py}V${y}`
-      : `M${px} ${py}V${y - 6}Q${px} ${y} ${px + 6} ${y}H${x}`;
+// Visibility, folds and label ownership follow the ancestry above. Only the
+// visible segments participate in chronology; a fork can be much older than
+// the entry which actually created the new route.
+export function timeline(visible: BranchLayoutRow[], book: BranchBook) {
+  const points = new Map(visible.flatMap(row => row.mark ? [[row.mark.entryId, row] as const] : []));
+  const events: { order: number; row: BranchLayoutRow; turn?: boolean }[] = [];
+  const lanes = new Map<string, number>();
+  const byRoute = new Map<string, BranchLayoutRow[]>();
+  for (const row of visible) {
+    if (row.mark) continue;
+    if (!byRoute.has(row.route.id)) byRoute.set(row.route.id, []);
+    byRoute.get(row.route.id)!.push(row);
   }
-  return paths;
+  if (byRoute.has(book.trunk)) lanes.set(book.trunk, 0);
+  let fallback = 0;
+  for (const route of book.routes) {
+    const segments = byRoute.get(route.id);
+    if (!segments) continue;
+    if (!lanes.has(route.id)) lanes.set(route.id, lanes.size);
+    const start = route.startOrder ?? fallback;
+    fallback += route.turns.length + 2;
+    // A promoted trunk splits visibility, not history. Keep one route header
+    // at its actual creation; only logged work can extend it past the cut.
+    const header = segments[0];
+    const tail = segments.find(row => row.kind === "tail");
+    const folded = header.expandable && !header.expanded;
+    const sharedOnly = header.kind === "shared" && !tail && (!folded || !!hiddenBy(book, route.id));
+    events.push({ order: start, row: {
+      ...header, key: "branch:" + route.id, kind: sharedOnly ? "shared" : "branch",
+      entryLabels: segments.flatMap(row => row.entryLabels ?? []),
+      hiddenBy: tail?.hiddenBy ?? header.hiddenBy,
+      count: folded ? (sharedOnly ? header.count : route.turns.length) : 0,
+    } });
+    if (folded) continue;
+    for (const row of segments) {
+      const first = row.kind === "tail" ? route.turns.length - row.count : 0;
+      const end = first + row.count;
+      const orderAt = (i: number) => route.turnOrders?.[i] ?? start + i + 1;
+      const activity = (key: string): BranchLayoutRow => ({
+        key, route, hiddenBy: row.hiddenBy, kind: row.kind === "shared" ? "shared" : "branch", count: 0, resumed: true,
+        depth: 0, expandable: false, expanded: false,
+      });
+      for (let i = first; i < end; i++) {
+        const id = route.turns[i];
+        const point = points.get(id);
+        events.push({ order: orderAt(i), row: point ?? activity("run:" + id), turn: !point });
+      }
+      const includes = (at: number) => at >= first && (row.kind !== "shared" || at < end);
+      for (const move of route.switches ?? []) {
+        if (includes(move.at)) events.push({ order: move.order, row: { ...activity("switch:" + move.order), switched: true } });
+      }
+      for (const gift of route.handoffs ?? []) {
+        if (!includes(gift.at) || !byRoute.get(gift.from)?.some(source => source.kind !== "shared")) continue;
+        events.push({ order: gift.order, row: { ...activity("handoff:" + gift.order), handoff: gift.from } });
+      }
+    }
+  }
+
+  events.sort((a, b) => a.order - b.order);
+  const rows: BranchLayoutRow[] = [];
+  for (const { row, turn } of events) {
+    const prev = rows.at(-1);
+    if (turn && prev?.route === row.route && !prev.mark) {
+      prev.count++;
+      continue;
+    }
+    if (prev?.switched && row.handoff && prev.route === row.route && !prev.count) rows.pop();
+    rows.push({ ...row, depth: lanes.get(row.route.id)!, count: turn ? 1 : row.count });
+  }
+  return rows;
+}
+
+export function branchWires(rows: readonly BranchLayoutRow[], selected: string) {
+  const last = new Map<string, number>();
+  const anchors = new Map<string, number>();
+  const forks = new Set<number>();
+  const paths: { lane: number; d: string; active: boolean; faint: boolean }[] = [];
+  const arrows: string[] = [];
+  // SVG units: 24 per track, 40 per row. CSS scales the whole graph, not
+  // individual offsets, to keep junctions aligned on narrow panels.
+  const x = (i: number) => 14 + rows[i].depth * 24;
+  const y = (i: number) => i * 40 + 20;
+  function line(i: number, d: string, faint = false) {
+    paths.push({ lane: rows[i].depth, d, active: rows[i].route.id === selected, faint });
+  }
+  for (const [i,row] of rows.entries()) {
+    const { id, forkId, parentId } = row.route;
+    const before = last.get(id);
+    if (before !== undefined) {
+      line(i, `M${x(i)} ${y(before)}V${y(i)}`, i > before + 1);
+    } else if (parentId) {
+      const p = forkId ? anchors.get(forkId) : undefined;
+      const parent = p ?? anchors.get("branch:" + parentId);
+      if (parent !== undefined) {
+        forks.add(parent);
+        const a = x(parent), b = x(i), v = y(parent) + 16, r = Math.sign(b-a)*7;
+        line(i, `M${a} ${v-7}Q${a} ${v} ${a+r} ${v}H${b-r}Q${b} ${v} ${b} ${v+7}V${y(i)}`);
+      }
+    }
+    const source = row.handoff ? last.get(row.handoff) : undefined;
+    if (source !== undefined && !rows[source].hiddenBy && !row.hiddenBy) {
+      const a = x(source), b = x(i), v = y(i), dir = Math.sign(a-b);
+      arrows.push(`M${a} ${y(source)}C${a} ${v-15} ${b+dir*16} ${v-15} ${b+dir*6} ${v-5}m0 -7v7h${dir*7}`);
+    }
+    if (!last.has(id)) anchors.set("branch:" + id, i);
+    last.set(id, i);
+    if (row.mark) anchors.set(row.mark.entryId, i);
+  }
+  for (const i of forks) {
+    if (last.get(rows[i].route.id) === i) line(i, `M${x(i)} ${y(i)}v28`);
+  }
+  return { paths: paths.sort((a, b) => Number(a.active)-Number(b.active)), arrows };
 }
 
 export function branchMenuPosition(
