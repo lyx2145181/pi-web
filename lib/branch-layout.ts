@@ -10,7 +10,6 @@ export interface BranchLayoutRow {
   forks?: number;
   automatic?: boolean;
   handoff?: string;
-  switched?: boolean;
   resumed?: boolean;
   hiddenBy: string | null;
   count: number;
@@ -188,9 +187,6 @@ export function timeline(visible: BranchLayoutRow[], book: BranchBook) {
         events.push({ order: orderAt(i), row: point ?? activity("run:" + id), turn: !point });
       }
       const includes = (at: number) => at >= first && (row.kind !== "shared" || at < end);
-      for (const move of route.switches ?? []) {
-        if (includes(move.at)) events.push({ order: move.order, row: { ...activity("switch:" + move.order), switched: true } });
-      }
       for (const gift of route.handoffs ?? []) {
         if (!includes(gift.at) || !byRoute.get(gift.from)?.some(source => source.kind !== "shared")) continue;
         events.push({ order: gift.order, row: { ...activity("handoff:" + gift.order), handoff: gift.from } });
@@ -206,7 +202,6 @@ export function timeline(visible: BranchLayoutRow[], book: BranchBook) {
       prev.count++;
       continue;
     }
-    if (prev?.switched && row.handoff && prev.route === row.route && !prev.count) rows.pop();
     rows.push({ ...row, depth: lanes.get(row.route.id)!, count: turn ? 1 : row.count });
   }
   return rows;

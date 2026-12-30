@@ -340,6 +340,11 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
           const isEditing = editing?.key === key;
           return <div key={key} data-node={key} style={{ "--bp-d": row.depth, "--bp-color": color(row.depth) } as CSSProperties}
             className={["bp-row", shared && "bp-shared", active && "bp-active", mark && "bp-point", row.forks && "bp-fork", picked === row && "bp-picked", ghost && "bp-ghost", mark?.entryId === located && mark && "bp-located", reflowed === route.id && !shared && !mark && "bp-reflowed"].filter(Boolean).join(" ")}
+            onDoubleClick={(event) => {
+              if (isEditing || readOnly || hiddenBy(book, route.id)) return;
+              if (event.target instanceof Element && event.target.closest("button:not(.bp-name),input,form")) return;
+              switchTo(route.id);
+            }}
             onClick={(event) => { if (!isEditing && event.target instanceof Element && !event.target.closest("button,input,form")) nameAction(row); }}>
             <span className="bp-junction" aria-hidden="true">{mark && showMarks && !row.automatic && !active ? <Icon name="mark" /> : <span />}</span>
             {isEditing ? <form className="bp-rename" onSubmit={async (event) => {
@@ -359,7 +364,6 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
                 <span className="bp-cut">{name}</span>
                 {row.forks && <small>{copy.fork}{row.forks > 1 && ` ×${row.forks}`}</small>}
                 {row.handoff && <small className="bp-gift">{copy.handoff}</small>}
-                {row.switched && <small>{copy.switched}</small>}
               </button>
               {!!row.entryLabels?.length && <span className="bp-entry-labels" data-entry-label="">
                 {row.entryLabels.map((text, index) => <span key={index} className="bp-entry-label" title={t("chat.entryLabel", { label: text })}>

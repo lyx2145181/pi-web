@@ -16,7 +16,6 @@ export interface BranchRoute {
   turnOrders?: number[];
   /** Explicit arrivals; at counts completed answers on this route before the entry. */
   handoffs?: { order: number; from: string; at: number }[];
-  switches?: { order: number; at: number }[];
   star: boolean;
   hidden: boolean;
   hiddenTail?: string;
@@ -219,9 +218,6 @@ export function buildBranchBook(entries: readonly Entry[], leafId: string | null
       case "switch":
       case "create":
         previous = typeof event.from === "string" && routes.has(event.from) ? event.from : null;
-        if (event.kind === "switch" && previous !== null && previous !== r.id) {
-          (r.switches ??= []).push({ order, at });
-        }
         break;
       case "trunk":
         if (target) {
