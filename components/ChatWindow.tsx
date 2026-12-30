@@ -493,8 +493,13 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
   }, [clearBranchLocation, runBranchAction]);
   const locateBranchMark = useCallback((entryId: string) => {
     if (!branchBook || !branchSessionId) return;
-    const owner = branchBook.routes.find(route => route.turns.includes(entryId));
-    if (!owner || hiddenBy(branchBook, owner.id, entryId)) return;
+    const owner = branchBook.routes.find(route => route.turns.includes(entryId)
+      || route.handoffs?.some(gift => gift.entryId === entryId));
+    if (!owner) return;
+    const gift = owner.handoffs?.find(item => item.entryId === entryId);
+    // Like the timeline, assign a handoff to the segment of the next answer.
+    const position = gift ? owner.turns[gift.at] : entryId;
+    if (hiddenBy(branchBook, owner.id, position)) return;
     // A hidden tail can leave its shared prefix visible on the trunk.
     const routeId = hiddenBy(branchBook, owner.id) ? branchBook.trunk : owner.id;
     const sameRoute = routeId === branchBook.current;
@@ -727,9 +732,13 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     }), options?.container, transcriptRowsRef.current);
     const page = { window, done };
     pagingInFlight.current = page;
-    return done.finally(() => {
+    const clear = () => {
       if (pagingInFlight.current === page) pagingInFlight.current = null;
-    });
+    };
+    // The sentinel releases its paging lock in .finally(end). Return the same
+    // promise the locator awaits so that release runs before the locator resumes.
+    void done.then(clear, clear);
+    return done;
   }, [historyPaging, loadContext, readHistorySearchPosition]);
   useLayoutEffect(() => {
     historyPaging.syncCursor(historyPaging.getWindow(), historyCursor);

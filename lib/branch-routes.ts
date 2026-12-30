@@ -15,7 +15,7 @@ export interface BranchRoute {
   startOrder?: number;
   turnOrders?: number[];
   /** Explicit arrivals; at counts completed answers on this route before the entry. */
-  handoffs?: { order: number; from: string; at: number }[];
+  handoffs?: { entryId?: string; order: number; from: string; at: number }[];
   star: boolean;
   hidden: boolean;
   hiddenTail?: string;
@@ -202,7 +202,7 @@ export function buildBranchBook(entries: readonly Entry[], leafId: string | null
     if (e.type === "custom_message" && e.customType === "session-chat" && object(e.details)) {
       const from = e.details.fromBranchId;
       if (typeof from === "string" && from !== r.id && routes.has(from)) {
-        (r.handoffs ??= []).push({ order, from, at });
+        (r.handoffs ??= []).push({ order, from, at, entryId: e.display ? e.id : undefined });
       }
     }
     if (answer(e)) {

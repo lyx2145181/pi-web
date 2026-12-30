@@ -45,6 +45,9 @@ export function BranchActionsProvider({ controls, target, onClear, children }: {
       };
       for (const route of book.routes) {
         for (const turn of route.turns) owner.set(turn, route);
+        for (const gift of route.handoffs ?? []) {
+          if (gift.entryId) owner.set(gift.entryId, route);
+        }
         if (route.parentId === book.current && !hiddenBy(book, route.id)) {
           const key = anchor(route);
           const siblings = childrenAt.get(key) ?? [];

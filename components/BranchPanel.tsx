@@ -104,6 +104,13 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
     else if (item.bottom > bounds.bottom) scroll.scrollTop += item.bottom - bounds.bottom;
   }, [activeKey, reflowed]);
 
+  // Opening always starts at the newest activity, even on an older branch.
+  // Subsequent switches can still reveal the active row without resetting the list.
+  useLayoutEffect(() => {
+    const scroll = tree.current;
+    if (scroll) scroll.scrollTop = scroll.scrollHeight;
+  }, []);
+
   useLayoutEffect(() => {
     if (pending || !nextFocus.current) return;
     const target = nextFocus.current === `current:${book.current}` ? activeKey : nextFocus.current;
@@ -341,9 +348,10 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
           return <div key={key} data-node={key} style={{ "--bp-d": row.depth, "--bp-color": color(row.depth) } as CSSProperties}
             className={["bp-row", shared && "bp-shared", active && "bp-active", mark && "bp-point", row.forks && "bp-fork", picked === row && "bp-picked", ghost && "bp-ghost", mark?.entryId === located && mark && "bp-located", reflowed === route.id && !shared && !mark && "bp-reflowed"].filter(Boolean).join(" ")}
             onDoubleClick={(event) => {
-              if (isEditing || readOnly || hiddenBy(book, route.id)) return;
+              if (isEditing || readOnly) return;
               if (event.target instanceof Element && event.target.closest("button:not(.bp-name),input,form")) return;
-              switchTo(route.id);
+              if (row.entryId) locate(row.entryId);
+              else if (!hiddenBy(book, route.id)) switchTo(route.id);
             }}
             onClick={(event) => { if (!isEditing && event.target instanceof Element && !event.target.closest("button,input,form")) nameAction(row); }}>
             <span className="bp-junction" aria-hidden="true">{mark && showMarks && !row.automatic && !active ? <Icon name="mark" /> : <span />}</span>

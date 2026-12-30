@@ -10,6 +10,8 @@ export interface BranchLayoutRow {
   forks?: number;
   automatic?: boolean;
   handoff?: string;
+  /** Exact transcript target; never a cursor or a branch metadata entry. */
+  entryId?: string;
   resumed?: boolean;
   hiddenBy: string | null;
   count: number;
@@ -171,6 +173,7 @@ export function timeline(visible: BranchLayoutRow[], book: BranchBook) {
       entryLabels: segments.flatMap(row => row.entryLabels ?? []),
       hiddenBy: tail?.hiddenBy ?? header.hiddenBy,
       count: folded ? (sharedOnly ? header.count : route.turns.length) : 0,
+      entryId: folded ? route.turns[(sharedOnly ? header.count : route.turns.length) - 1] : undefined,
     } });
     if (folded) continue;
     for (const row of segments) {
@@ -184,12 +187,12 @@ export function timeline(visible: BranchLayoutRow[], book: BranchBook) {
       for (let i = first; i < end; i++) {
         const id = route.turns[i];
         const point = points.get(id);
-        events.push({ order: orderAt(i), row: point ?? activity("run:" + id), turn: !point });
+        events.push({ order: orderAt(i), row: { ...(point ?? activity("run:" + id)), entryId: id }, turn: !point });
       }
       const includes = (at: number) => at >= first && (row.kind !== "shared" || at < end);
       for (const gift of route.handoffs ?? []) {
         if (!includes(gift.at) || !byRoute.get(gift.from)?.some(source => source.kind !== "shared")) continue;
-        events.push({ order: gift.order, row: { ...activity("handoff:" + gift.order), handoff: gift.from } });
+        events.push({ order: gift.order, row: { ...activity("handoff:" + gift.order), handoff: gift.from, entryId: gift.entryId } });
       }
     }
   }
@@ -200,6 +203,8 @@ export function timeline(visible: BranchLayoutRow[], book: BranchBook) {
     const prev = rows.at(-1);
     if (turn && prev?.route === row.route && !prev.mark) {
       prev.count++;
+      // A visible handoff is an event in its own right, not the reply after it.
+      if (!prev.handoff || !prev.entryId) prev.entryId = row.entryId;
       continue;
     }
     rows.push({ ...row, depth: lanes.get(row.route.id)!, count: turn ? 1 : row.count });
