@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useI18n } from "@/hooks/useI18n";
-import { branchMenuPosition, branchWires, layoutBranches, type BranchLayoutRow } from "@/lib/branch-layout";
+import { branchMenuPosition, branchWires, timeline, layoutBranches, type BranchLayoutRow } from "@/lib/branch-layout";
 import { canHide, hiddenBy, trunkFork, type BranchAction, type BranchControls } from "@/lib/branch-routes";
 import { branchPanelCopy } from "./branch-panel-copy";
 import { EntryLabelIcon } from "./EntryLabel";
@@ -37,7 +37,8 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
   const [query, setQuery] = useState("");
   const [showMarks, setShowMarks] = useState(true);
   const [showHidden, setShowHidden] = useState(false);
-  const [showRounds, setShowRounds] = useState(false);
+  const [showRounds, setShowRounds] = useState(true);
+  const [selection, setSelection] = useState<{ key: string; current: string } | null>(null);
   const [fold, setFold] = useState<{ current: string; keys: ReadonlySet<string> }>(() => ({ current: book.current, keys: new Set() }));
   const [editor, setEditor] = useState<Editor | null>(null);
   const [actions, setActions] = useState<OpenActions | null>(null);
@@ -56,14 +57,21 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
   const suggestVersion = useRef(0);
   const inFlight = useRef(false);
   const nextFocus = useRef<string | null>(null);
-  const label = useMemo(() => (row: Pick<BranchLayoutRow, "kind" | "mark" | "route">) => row.mark?.name ?? (
+  const label = useMemo(() => (row: Pick<BranchLayoutRow, "kind" | "mark" | "route">) => row.mark ? row.mark.name || row.route.name : (
     row.kind !== "shared" ? row.route.name : row.route.parentId == null ? copy.shared : `${row.route.name} · ${copy.before}`
   ), [copy]);
-  const { rows, hiddenCount, markCount } = useMemo(() => layoutBranches(book, {
+  const { rows: visible, hiddenCount, markCount } = useMemo(() => layoutBranches(book, {
     query, showMarks, showHidden, folded: fold.current === book.current ? fold.keys : new Set(), label,
   }), [book, query, showMarks, showHidden, fold, label]);
-  const wires = useMemo(() => [branchWires(rows, false), branchWires(rows, true)], [rows]);
-  const activeKey = `branch:${book.current}`;
+  const rows = useMemo(() => timeline(visible, book), [visible, book]);
+  const activeKey = rows.findLast(row => row.route.id === book.current)?.key;
+  const picked = selection?.current === book.current ? rows.find(row => row.key === selection.key) : undefined;
+  const selected = picked?.route.id ?? book.current;
+  const displayedName = (row: BranchLayoutRow) => !showMarks && row.mark ? row.route.name : label(row);
+  const { paths, arrows } = useMemo(() => branchWires(rows, selected), [rows, selected]);
+  const depth = rows.reduce((max, row) => Math.max(max, row.depth), 0);
+  const graphWidth = 28 + depth * 24;
+  const color = (lane: number) => `var(--bp-c${lane % 6})`;
   const previous = book.routes.find(({ id }) => id === book.previous);
   const previousHidden = previous && hiddenBy(book, previous.id);
   const openRow = actions && rows.find((row) => row.key === actions.key);
@@ -98,10 +106,11 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
 
   useLayoutEffect(() => {
     if (pending || !nextFocus.current) return;
-    const row = [...(tree.current?.querySelectorAll<HTMLElement>(".bp-row") ?? [])].find((element) => element.dataset.node === nextFocus.current);
+    const target = nextFocus.current === `current:${book.current}` ? activeKey : nextFocus.current;
+    const row = [...(tree.current?.querySelectorAll<HTMLElement>(".bp-row") ?? [])].find((element) => element.dataset.node === target);
     nextFocus.current = null;
     row?.querySelector<HTMLButtonElement>(".bp-name")?.focus({ preventScroll: true });
-  }, [activeKey, reflowed, pending]);
+  }, [activeKey, reflowed, pending, book]);
 
   useLayoutEffect(() => {
     if (!editingKey) return;
@@ -209,10 +218,11 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
   }
   function switchTo(id: string) {
     if (id === book.current || blocked) return;
+    setSelection(null);
     setLocated(null);
     setReflowed(null);
     closeEditor();
-    nextFocus.current = `branch:${id}`;
+    nextFocus.current = `current:${id}`;
     void act({ kind: "switch", id });
   }
   function locate(entryId: string) {
@@ -240,17 +250,12 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
   function begin(row: BranchLayoutRow, origin: HTMLButtonElement, generate = false) {
     closeActions();
     editOrigin.current = { key: row.key, selector: origin.classList.contains("bp-pencil") ? ".bp-pencil" : ".bp-dots" };
-    const value = label(row);
+    const value = row.automatic ? "" : label(row);
     if (generate) void suggest(row, value);
     else { suggestVersion.current++; setEditor({ key: row.key, value, busy: false }); }
   }
   function nameAction(row: BranchLayoutRow) {
-    if (row.kind === "shared") {
-      if (row.expandable && !query.trim()) toggle(row.key);
-    } else if (!blocked && !row.hiddenBy) {
-      if (row.mark) locate(row.mark.entryId);
-      else switchTo(row.route.id);
-    }
+    setSelection({ key: row.key, current: book.current });
   }
 
   function actionButtons(row: BranchLayoutRow): ReactNode {
@@ -267,9 +272,9 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
         closeActions(true);
         if (await act({ kind: "create", entryId: mark.entryId })) { setQuery(""); setLocated(null); closeEditor(); }
       })}
-      {command("pencil", copy.rename, () => begin(row, anchor))}
-      {command("magic", copy.suggestMark, () => begin(row, anchor, true))}
-      {command("unmark", copy.unmark, () => { closeActions(true); void act({ kind: "mark", entryId: mark.entryId, name: null }); }, false, "bp-divider")}
+      {command("pencil", row.automatic ? copy.add : copy.rename, () => begin(row, anchor))}
+      {!row.automatic && command("magic", copy.suggestMark, () => begin(row, anchor, true))}
+      {!row.automatic && command("unmark", copy.unmark, () => { closeActions(true); void act({ kind: "mark", entryId: mark.entryId, name: null }); }, false, "bp-divider")}
     </>;
     const target = row.hiddenBy ?? id;
     const after = trunkFork(book, target) ?? undefined;
@@ -281,6 +286,7 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
     const reset = id === book.trunk || id === root?.id;
     return <>
       {!row.hiddenBy && <>
+        {id !== book.current && command("branch", copy.go, () => { closeActions(); switchTo(id); })}
         {command("pencil", copy.rename, () => begin(row, anchor))}
         {command("magic", copy.suggest, () => begin(row, anchor, true), !turns.length, undefined, turns.length ? copy.suggest : copy.noTurns)}
         {command("star", star ? copy.unstar : copy.star, () => { closeActions(true); void act({ kind: "star", id, value: !star }); }, false, star ? "bp-gold" : undefined)}
@@ -313,27 +319,29 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
       onChange={(event) => { closeEditor(); closeActions(); setQuery(event.currentTarget.value); }} /></label>
     {error && <div className="bp-notice" role="status">{error}</div>}
     <div className="bp-tree" ref={tree} onScroll={() => closeActions()}>
-      {rows.length === 0 ? <div className="bp-notice">{copy.empty}</div> : <div className="bp-routes" style={{ "--bp-depth": rows.reduce((max, row) => Math.max(max, row.depth), 0) } as CSSProperties}>
-        {wires.map((paths, compact) => <svg key={compact} className={`bp-wires ${compact ? "bp-wires-compact" : ""}`} aria-hidden="true">
-          <path className="bp-wire" d={paths.normal} /><path className="bp-wire-active" d={paths.active} />
-        </svg>)}
+      {rows.length === 0 ? <div className="bp-notice">{copy.empty}</div> : <div className="bp-routes" style={{ "--bp-depth": depth } as CSSProperties}>
+        <svg className="bp-wires" viewBox={`0 0 ${graphWidth} ${rows.length * 40}`} preserveAspectRatio="none" aria-hidden="true">
+          {paths.map(({ lane, d, active, faint }, i) =>
+            <path key={i} stroke={color(lane)} className={active ? "bp-wire-active" : faint ? "bp-faint" : "bp-wire"} d={d} />)}
+          {arrows.map((d,i) => <path key={i} className="bp-handoff" d={d} />)}
+        </svg>
         {rows.map((row) => {
           const { route, mark, kind, key } = row;
-          const name = label(row);
+          const name = displayedName(row);
           const shared = kind === "shared";
           const active = key === activeKey;
           const ghost = !!row.hiddenBy;
           const starred = route.star;
           const starLabel = starred ? copy.unstar : copy.star;
           const expand = `${row.expanded ? copy.collapse : copy.expand}: ${name}`;
-          const readOnly = !shared && (ghost || blocked);
-          const renameLabel = `${copy.rename}: ${name}`;
+          const readOnly = ghost || blocked;
+          const renameLabel = `${row.automatic ? copy.add : copy.rename}: ${name}`;
           const manage = `${copy.manage}: ${name}`;
           const isEditing = editing?.key === key;
-          return <div key={key} data-node={key} style={{ "--bp-d": row.depth } as CSSProperties}
-            className={["bp-row", shared && "bp-shared", active && "bp-active", mark && "bp-point", row.onPath && "bp-path", ghost && "bp-ghost", mark?.entryId === located && mark && "bp-located", reflowed === route.id && !shared && !mark && "bp-reflowed"].filter(Boolean).join(" ")}
+          return <div key={key} data-node={key} style={{ "--bp-d": row.depth, "--bp-color": color(row.depth) } as CSSProperties}
+            className={["bp-row", shared && "bp-shared", active && "bp-active", mark && "bp-point", row.forks && "bp-fork", picked === row && "bp-picked", ghost && "bp-ghost", mark?.entryId === located && mark && "bp-located", reflowed === route.id && !shared && !mark && "bp-reflowed"].filter(Boolean).join(" ")}
             onClick={(event) => { if (!isEditing && event.target instanceof Element && !event.target.closest("button,input,form")) nameAction(row); }}>
-            <span className="bp-junction" aria-hidden="true">{mark ? <Icon name="mark" /> : <span />}</span>
+            <span className="bp-junction" aria-hidden="true">{mark && showMarks && !row.automatic && !active ? <Icon name="mark" /> : <span />}</span>
             {isEditing ? <form className="bp-rename" onSubmit={async (event) => {
               event.preventDefault();
               const value = editing.value.trim();
@@ -342,27 +350,30 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
             }}>
               <input ref={editorInput} aria-label={mark ? copy.markName : copy.branchName} aria-busy={editing.busy} value={editing.value} required maxLength={60} disabled={blocked}
                 onChange={(event) => { suggestVersion.current++; setEditor({ ...editing, busy: false, value: event.currentTarget.value }); }} />
-              <button type="button" className={editing.busy ? "bp-busy" : undefined} aria-label={mark ? copy.suggestMark : copy.suggest} title={!mark && !route.turns.length ? copy.noTurns : mark ? copy.suggestMark : copy.suggest} disabled={blocked || editing.busy || (!mark && !route.turns.length)} onClick={() => void suggest(row)}><Icon name="magic" /></button>
+              {!row.automatic && <button type="button" className={editing.busy ? "bp-busy" : undefined} aria-label={mark ? copy.suggestMark : copy.suggest} title={!mark && !route.turns.length ? copy.noTurns : mark ? copy.suggestMark : copy.suggest} disabled={blocked || editing.busy || (!mark && !route.turns.length)} onClick={() => void suggest(row)}><Icon name="magic" /></button>}
               <button type="submit" aria-label={copy.save} title={copy.save} disabled={blocked || !editing.value.trim()}><Icon name="yes" /></button>
               <button type="button" aria-label={copy.cancel} title={copy.cancel} disabled={pending} onClick={() => closeEditor(true)}><Icon name="close" /></button>
             </form> : <>
-              <button type="button" className="bp-name" disabled={readOnly || (shared && (!row.expandable || !!query.trim()))} title={ghost ? copy.restoreFirst : name}
-                aria-current={active ? "true" : undefined} aria-expanded={shared && row.expandable ? row.expanded : undefined} onClick={() => nameAction(row)}>
-                <span className="bp-cut">{name}</span>{kind === "tail" && <small>{row.count ? copy.tail : copy.pending}</small>}
+              <button type="button" className="bp-name" disabled={readOnly} title={ghost ? copy.restoreFirst : name}
+                aria-pressed={picked === row} aria-current={active ? "true" : undefined} onClick={() => nameAction(row)}>
+                <span className="bp-cut">{name}</span>
+                {row.forks && <small>{copy.fork}{row.forks > 1 && ` ×${row.forks}`}</small>}
+                {row.handoff && <small className="bp-gift">{copy.handoff}</small>}
+                {row.switched && <small>{copy.switched}</small>}
               </button>
               {!!row.entryLabels?.length && <span className="bp-entry-labels" data-entry-label="">
                 {row.entryLabels.map((text, index) => <span key={index} className="bp-entry-label" title={t("chat.entryLabel", { label: text })}>
                   <EntryLabelIcon size={11} /><span className="bp-cut" dir="auto">{text}</span>
                 </span>)}
               </span>}
-              {!shared && !mark && !ghost && <button type="button" className={`bp-favorite ${starred ? "bp-gold" : ""}`} aria-pressed={starred} title={starLabel} aria-label={`${starLabel}: ${name}`} disabled={blocked} onClick={() => void act({ kind: "star", id: route.id, value: !starred })}><Icon name="star" /></button>}
+              {!shared && !mark && !ghost && !row.resumed && <button type="button" className={`bp-favorite ${starred ? "bp-gold" : ""}`} aria-pressed={starred} title={starLabel} aria-label={`${starLabel}: ${name}`} disabled={blocked} onClick={() => void act({ kind: "star", id: route.id, value: !starred })}><Icon name="star" /></button>}
               {row.expandable && <button type="button" className="bp-disclose" title={expand} aria-label={expand} aria-expanded={row.expanded} disabled={!!query.trim()} onClick={() => toggle(key)}><Icon name={row.expanded ? "down" : "right"} /></button>}
               <span className="bp-grow" />
               {ghost && <span className="bp-ghost-tag"><Icon name="blind" />{!mark && row.hiddenBy === route.id && copy.hidden}</span>}
-              {showRounds && !mark && <span className="bp-rounds">{copy.rounds(row.count)}</span>}
-              {!shared && !mark && route.id === book.trunk && <span className="bp-spine">{copy.trunk}</span>}
+              {showRounds && !mark && row.count > 0 && <span className="bp-rounds">{copy.rounds(row.count)}</span>}
+              {!shared && !mark && !row.resumed && route.id === book.trunk && <span className="bp-spine">{copy.trunk}</span>}
               {active && <span className="bp-badge">{copy.current}</span>}
-              {!shared && !ghost && <button type="button" className="bp-pencil" aria-label={renameLabel} title={renameLabel} disabled={blocked} onClick={(event) => begin(row, event.currentTarget)}><Icon name="pencil" /></button>}
+              {!shared && !ghost && !row.resumed && <button type="button" className="bp-pencil" aria-label={renameLabel} title={renameLabel} disabled={blocked} onClick={(event) => begin(row, event.currentTarget)}><Icon name="pencil" /></button>}
               {!shared && !(mark && ghost) && <button type="button" className="bp-dots" aria-label={manage} title={manage} aria-expanded={openRow?.key === key}
                 aria-controls={openRow?.key === key ? actionsId : undefined} disabled={blocked} onClick={(event) => setActions(openRow?.key === key ? null : { key, anchor: event.currentTarget })}>···</button>}
             </>}
@@ -374,6 +385,13 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
       <button type="button" disabled={blocked || !previous || previous.id === book.current || !!previousHidden} onClick={() => { if (previous) switchTo(previous.id); }}>
       <Icon name="back" />{copy.previous}<span className="bp-cut">{previousHidden ? copy.hidden : previous?.name ?? copy.none}</span>
       </button>
+      {picked && !picked.hiddenBy && (picked.mark || !hiddenBy(book, picked.route.id)) && !blocked && <button type="button" className="bp-go" title={picked.route.name} onClick={() => {
+        if (picked.mark) locate(picked.mark.entryId);
+        else switchTo(picked.route.id);
+      }} disabled={!picked.mark && picked.route.id === book.current}>
+        {picked.mark ? copy.locate : picked.route.id === book.current ? copy.current : copy.go}
+        <span dir="auto">{picked.route.name}</span>
+      </button>}
       {showLocked && <span className="bp-lock-status bp-cut" role="status" title={copy.locked}>{copy.locked}</span>}
     </div>
     {undo && (trunkFork(book, undo.action.id) ?? undefined) === undo.action.after && <div className="bp-undo"><span className="bp-cut" role="status">{undo.action.value ? copy.didRestore : copy.didHide} · {undo.name}</span>

@@ -11,6 +11,12 @@ export interface BranchRoute {
   forkId: string | null;
   tipId: string;
   turns: string[];
+  /** Zero-based positions in the full session entry log. */
+  startOrder?: number;
+  turnOrders?: number[];
+  /** Explicit arrivals; at counts completed answers on this route before the entry. */
+  handoffs?: { order: number; from: string; at: number }[];
+  switches?: { order: number; at: number }[];
   star: boolean;
   hidden: boolean;
   hiddenTail?: string;
@@ -164,8 +170,9 @@ export function buildBranchBook(entries: readonly Entry[], leafId: string | null
     if (e.type === "custom" && e.customType === BRANCH_ENTRY && object(e.data)
       && e.data.kind === "create" && typeof e.data.startId === "string") starts.set(e.data.startId, e.id);
   }
-  const owners = new Map<string, BranchRoute>();
-  const routes = new Map<string, BranchRoute>();
+  type ProjectedRoute = BranchRoute & { turnOrders: number[] };
+  const owners = new Map<string, ProjectedRoute>();
+  const routes = new Map<string, ProjectedRoute>();
   const marks = new Map<string, BranchMark>();
   const hiddenCuts = new Set<string>();
   let previous: string | null = null;
@@ -173,7 +180,7 @@ export function buildBranchBook(entries: readonly Entry[], leafId: string | null
   let hasAnswer = false;
   let managed = false;
   const lastAnswer = new Map<string, string | null>();
-  for (const e of entries) {
+  for (const [order, e] of entries.entries()) {
     const parent = e.parentId ? owners.get(e.parentId) : undefined;
     const event = e.type === "custom" && e.customType === BRANCH_ENTRY && object(e.data) ? e.data : undefined;
     let r = parent;
@@ -184,15 +191,24 @@ export function buildBranchBook(entries: readonly Entry[], leafId: string | null
       r = {
         id, parentId: parent?.id ?? (routes.size ? "root" : null),
         forkId: e.parentId ? lastAnswer.get(e.parentId) ?? null : null, tipId: e.id, turns: [],
+        startOrder: order, turnOrders: [],
         name: routes.size ? "新分支 " + routes.size : "原讨论", star: false, hidden: false,
       };
       routes.set(id, r);
     }
     owners.set(e.id, r);
     r.tipId = e.id;
-    if (labels?.[e.id]) (r.labelPositions ??= []).push({ entryId: e.id, at: r.turns.length });
+    const at = r.turns.length;
+    if (labels?.[e.id]) (r.labelPositions ??= []).push({ entryId: e.id, at });
+    if (e.type === "custom_message" && e.customType === "session-chat" && object(e.details)) {
+      const from = e.details.fromBranchId;
+      if (typeof from === "string" && from !== r.id && routes.has(from)) {
+        (r.handoffs ??= []).push({ order, from, at });
+      }
+    }
     if (answer(e)) {
       r.turns.push(e.id);
+      r.turnOrders.push(order);
       hasAnswer = true;
     }
     lastAnswer.set(e.id, r.turns.at(-1) ?? null);
@@ -203,6 +219,9 @@ export function buildBranchBook(entries: readonly Entry[], leafId: string | null
       case "switch":
       case "create":
         previous = typeof event.from === "string" && routes.has(event.from) ? event.from : null;
+        if (event.kind === "switch" && previous !== null && previous !== r.id) {
+          (r.switches ??= []).push({ order, at });
+        }
         break;
       case "trunk":
         if (target) {
