@@ -104,7 +104,7 @@ import { sideChatHit } from "@/lib/session-search-hit";
 import { getAgentStripMembers, getAgentsBadge, getSessionFamily, isHiddenRelation, sideChatTitle } from "@/lib/session-family";
 import { getLastSettingsSection, settingsSectionRequiresProject, type ModelsSettingsTarget, type SettingsSection } from "@/lib/settings-navigation";
 import { focusIfLost } from "@/lib/stacked-dialog";
-import { closesOnOutsidePress, createTopPanelEscapeListener, isPressOutside, type TopPanel } from "@/lib/top-panel-dismiss";
+import { closesOnOutsidePress, createTopPanelEscapeListener, isPressOutside, rejectOccludedBranchPress, type TopPanel } from "@/lib/top-panel-dismiss";
 import { loadAgentStripLocked, saveAgentStripLocked } from "@/lib/agent-strip-lock";
 import { claimDoneChime } from "@/lib/done-chime";
 import { loadPagePart } from "@/lib/page-part";
@@ -590,15 +590,18 @@ export function AppShell() {
         topBarRef.current?.querySelector<HTMLElement>(`[data-top-panel-button="${activeTopPanel}"]`) ?? null,
       ));
     });
-    const handlePointerDown = (event: PointerEvent) => {
-      if (isPressOutside(event, topBarRef.current)) close();
-    };
+    const branchesOpen = activeTopPanel === "branches";
     const outsidePress = closesOnOutsidePress(activeTopPanel, branchPanelPinned);
+    const handlePointerDown = (event: PointerEvent) => {
+      // Check the original touch before outside dismissal can remove the panel.
+      if (branchesOpen) rejectOccludedBranchPress(event, topBarRef.current);
+      if (outsidePress && isPressOutside(event, topBarRef.current)) close();
+    };
     document.addEventListener("keydown", handleKeyDown);
-    if (outsidePress) document.addEventListener("pointerdown", handlePointerDown, true);
+    if (outsidePress || branchesOpen) document.addEventListener("pointerdown", handlePointerDown, true);
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
-      if (outsidePress) document.removeEventListener("pointerdown", handlePointerDown, true);
+      if (outsidePress || branchesOpen) document.removeEventListener("pointerdown", handlePointerDown, true);
     };
   }, [activeTopPanel, branchPanelPinned, closeBranchPanel]);
 

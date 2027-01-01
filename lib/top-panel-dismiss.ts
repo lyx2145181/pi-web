@@ -19,6 +19,19 @@ export function isPressOutside(event: Pick<Event, "composedPath">, topBar: Event
   return topBar !== null && !event.composedPath().includes(topBar);
 }
 
+/** Touch adjustment can pick a clipped transcript action from nearby blank space. */
+export function rejectOccludedBranchPress(event: PointerEvent, topBar: Element | null): void {
+  if (event.pointerType !== "touch" || !(event.target instanceof Element)) return;
+  const button = event.target.closest("button[data-transcript-branch-write]");
+  const panel = button && topBar?.querySelector(".branch-panel");
+  if (!button || !panel) return;
+  const hit = button.ownerDocument.elementFromPoint(event.clientX, event.clientY);
+  const action = button.getBoundingClientRect();
+  const edge = panel.getBoundingClientRect();
+  if (!button.contains(hit) || (action.left < edge.right && action.right > edge.left
+    && action.top < edge.bottom && action.bottom > edge.top)) event.preventDefault();
+}
+
 export interface EscapeEvent {
   key: string;
   defaultPrevented: boolean;

@@ -27,7 +27,7 @@ import type { DroppedItem } from "@/lib/file-upload-client";
 import { attachFilesToChat, dropIntoChat, type ChatDropTarget } from "@/lib/chat-drop";
 import type { SessionReferenceTarget } from "@/lib/session-reference-target";
 import { MessageView, type OpenSubagent } from "./MessageView";
-import { BranchActionsProvider, BranchTranscriptPaths } from "./BranchActions";
+import { BranchActionsProvider, BranchReturnToLatestButton, BranchTranscriptPaths } from "./BranchActions";
 import { hiddenBy, type BranchAction, type BranchControls } from "@/lib/branch-routes";
 import { MarkdownBody } from "./MarkdownBody";
 import { ChatInput, type ChatInputHandle } from "./ChatInput";
@@ -1572,7 +1572,7 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
               zIndex: 20,
             }}
           >
-            <button
+            <BranchReturnToLatestButton
               type="button"
               className={`chat-scroll-to-bottom${showScrollToBottom && !pendingScrollRestore ? " is-visible" : ""}`}
               title={t("chat.scrollToLatest")}
@@ -1582,7 +1582,7 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M12 5v14M5 12l7 7 7-7" />
               </svg>
-            </button>
+            </BranchReturnToLatestButton>
           </div>
         )}
         {/* The brand (the logo, "Pi Web" and its versions line), then the
