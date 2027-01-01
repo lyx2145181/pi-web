@@ -129,8 +129,11 @@ try {
   // Turns of user, assistant tool call, tool result, assistant answer: the
   // 50-entry tail starts at an assistant tool call, so the loaded page begins
   // with a Process details group that the landing merges into its turn.
-  const shapeEntries = [];
-  let shapeParent = null;
+  // Otherwise SDK startup appends missing settings and races the leaf check.
+  const shapeEntries = [
+    { type: "thinking_level_change", id: "shape-thinking", parentId: null, timestamp, thinkingLevel: "off" },
+  ];
+  let shapeParent = shapeEntries[0].id;
   let shapeId = 0;
   const shapeMessage = (role, content, extra = {}) => {
     const id = `sh${shapeId++}`;
@@ -574,6 +577,7 @@ try {
       assert.equal(await answer.count(), 0);
       const leaf = async () => (await api(`/api/sessions/${SHAPE}?tree=summary`)).leafId;
       const originalLeaf = await leaf();
+      assert.equal(originalLeaf, "saved-shape");
       await page.locator('[data-top-panel-button="branches"]:visible').click();
       await page.locator('[data-node="mark:sh11"] .bp-name').dblclick();
       await page.locator(".branch-location-hint").waitFor();
