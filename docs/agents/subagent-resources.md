@@ -1,5 +1,7 @@
 # Subagent resource selections
 
+Files: `lib/subagent-resources.ts`, `lib/subagent-resource-catalog.ts`, `lib/subagent-resource-selection.ts`, `lib/subagent-extension-grants.ts`, `lib/subagent-extension-owner.ts`, `lib/subagent-tool-policy.ts`, `lib/subagents.ts`, `lib/subagent-runtime.ts`, `lib/agent-session-wrapper.ts`, `lib/rpc-manager.ts`, `lib/builtin-extensions.ts`, `lib/mcp-host.ts`, `app/api/subagents/profiles/route.ts`, `app/api/subagents/resources/route.ts`, `components/AgentsConfig.tsx`, `components/AgentResourceControls.tsx`, `components/AgentExtensionToolGrants.tsx`, `components/AgentMcpControls.tsx`.
+
 Subagent profiles use the existing YAML aliases and SDK resource loader. Selections control resource loading and tool authorization; they are **not a filesystem or extension-JavaScript sandbox**.
 
 ## Profile and API contract

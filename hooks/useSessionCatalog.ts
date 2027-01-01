@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { applyCatalogAnswer } from "@/components/session-catalog-helpers";
 import { keepListedSessions } from "@/lib/listed-sessions";
+import { fetchWithEarlyRead, SESSION_SUMMARIES_URL } from "@/lib/early-reads";
 import { isSignedOutResponse, loginUrlFor } from "@/lib/login-destination";
 import { noteRunningPoll } from "@/lib/page-debug";
 import { initialProjectRoot } from "@/lib/project-groups";
@@ -19,10 +21,14 @@ const FIRST_DETAILS_WAIT_MS = 1_000;
 // How long the running poll leaves an unknown list version to the first summary (a cold disk).
 const INITIAL_SUMMARY_WAIT_MS = 15_000;
 
-function sessionListUrl(summary: boolean, force: boolean): string {
-  if (summary) return "/api/sessions?summary=1";
-  if (force) return "/api/sessions?force=1";
-  return "/api/sessions";
+function sessionListUrl(summary: boolean, force: boolean, since: string | null): string {
+  if (summary) return SESSION_SUMMARIES_URL;
+  const params = new URLSearchParams();
+  if (force) params.set("force", "1");
+  // The server answers only what changed since the list this page holds, when it still has it.
+  if (since) params.set("since", since);
+  const query = params.toString();
+  return query ? `/api/sessions?${query}` : "/api/sessions";
 }
 
 /**
@@ -41,9 +47,9 @@ export function sameIdsOr(previous: Set<string>, ids: readonly string[]): Set<st
 
 type ListedCatalog = { sessions: SessionInfo[]; summary: boolean };
 
-/** Restore or choose a project only from a server snapshot, never from local rows. */
+/** A direct read or a list can restore the session; only a full list can rule it out. */
 export function useInitialCatalogSelection({
-  listedCatalog, loading, detailsSettled, selectedCwd, initialSessionId, skip,
+  listedCatalog, loading, detailsSettled, selectedCwd, initialSessionId, initialSession, skip,
   setSelectedCwd, onSelectSession, onMissing,
 }: {
   listedCatalog: ListedCatalog | null;
@@ -51,6 +57,8 @@ export function useInitialCatalogSelection({
   detailsSettled: boolean;
   selectedCwd: string | null;
   initialSessionId?: string | null;
+  /** Session info from the upstream direct view read, not an optimistic row. */
+  initialSession?: SessionInfo | null;
   skip?: boolean;
   setSelectedCwd: (cwd: string) => void;
   onSelectSession: (session: SessionInfo, initial?: boolean) => void;
@@ -58,12 +66,13 @@ export function useInitialCatalogSelection({
 }) {
   const restoredRef = useRef(false);
   useEffect(() => {
-    if (loading || !listedCatalog || skip || selectedCwd !== null) return;
+    if (skip || selectedCwd !== null) return;
 
     if (initialSessionId && !restoredRef.current) {
-      const target = listedCatalog.sessions.find((session) => session.id === initialSessionId);
-      // A bounded header scan can find the target but cannot rule it out.
-      if (!target && listedCatalog.summary) return;
+      const opened = initialSession?.id === initialSessionId ? initialSession : null;
+      const target = listedCatalog?.sessions.find((session) => session.id === initialSessionId) ?? opened;
+      // A failed direct read or a bounded header scan cannot rule out the session.
+      if (!target && (loading || !listedCatalog || listedCatalog.summary)) return;
       restoredRef.current = true;
       if (target) {
         setSelectedCwd(target.cwd);
@@ -72,9 +81,10 @@ export function useInitialCatalogSelection({
       }
       onMissing();
     }
+    if (loading || !listedCatalog) return;
     const root = initialProjectRoot(listedCatalog.sessions, Boolean(initialSessionId) || detailsSettled);
     if (root) setSelectedCwd(root);
-  }, [listedCatalog, loading, detailsSettled, selectedCwd, initialSessionId, skip, setSelectedCwd, onSelectSession, onMissing]);
+  }, [listedCatalog, loading, detailsSettled, selectedCwd, initialSessionId, initialSession, skip, setSelectedCwd, onSelectSession, onMissing]);
   return restoredRef;
 }
 
@@ -104,6 +114,9 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
   // Tracked in a ref only: the version is compared against the polled value to
   // decide whether the list needs reloading, and no render reads it.
   const sessionListVersionRef = useRef<number | null>(null);
+  // The list as the server last answered it, under its token: `?since=` answers apply to it,
+  // not to `allSessions`, which the sidebar may have added rows to.
+  const answeredListRef = useRef<{ token: string | null; sessions: SessionInfo[] }>({ token: null, sessions: [] });
   const sessionLoadIdRef = useRef(0);
   // While the first summary list is in flight, the running poll must not take the
   // unknown list version for an invalidation and supersede it with a full scan.
@@ -144,30 +157,44 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
 
   // `alongside` runs in the same render as the new list, when it lands: the
   // running poll's answer, so the two never show one state each.
-  const loadSessions = useCallback(async (showLoading = false, force = false, summary = false, alongside?: () => void): Promise<boolean> => {
+  const loadSessions = useCallback(async (showLoading = false, force = false, summary = false, alongside?: () => void, signal?: AbortSignal): Promise<boolean> => {
     const loadId = ++sessionLoadIdRef.current;
+    const answered = answeredListRef.current;
     try {
       if (showLoading) setLoading(true);
-      const res = await fetch(sessionListUrl(summary, force), {
+      const res = await fetchWithEarlyRead(sessionListUrl(summary, force, answered.token), {
         cache: "no-store",
+        signal,
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json() as {
         sessions: SessionInfo[];
+        /** Only in an answer to `since`: `sessions` then holds the rows added or changed. */
+        removedSessionIds?: string[];
+        /** With it: the id each of those rows comes right after, null for the first. */
+        afterSessionIds?: (string | null)[];
+        listToken?: string;
         sessionListVersion: number;
         runningSessionIds?: string[];
         awaitingInputSessionIds?: string[];
         completionNotificationSuppressedSessionIds?: string[];
       };
-      if (loadId !== sessionLoadIdRef.current) return false;
+      if (signal?.aborted || loadId !== sessionLoadIdRef.current) return false;
+      // Only the latest load lands, so the list it was asked against is still the one held.
+      const sessions = applyCatalogAnswer(answered.sessions, data.sessions, data.removedSessionIds && {
+        removedIds: data.removedSessionIds,
+        afterIds: data.afterSessionIds ?? [],
+      });
+      answeredListRef.current = { token: data.listToken ?? null, sessions };
+      sessionListVersionRef.current = data.sessionListVersion;
+      setAllSessions(sessions);
+      setListedCatalog((previous) => previous?.sessions === sessions && previous.summary === summary
+        ? previous : { sessions, summary });
+      keepListedSessions(sessions);
+      alongside?.();
       // A summary row whose file changed since the last scan is the only one
       // without its details; the others were checked against their file's stat.
-      const needsDetails = data.sessions.some((session) => session.detailsPending === true);
-      sessionListVersionRef.current = data.sessionListVersion;
-      setAllSessions(data.sessions);
-      setListedCatalog({ sessions: data.sessions, summary });
-      keepListedSessions(data.sessions);
-      alongside?.();
+      const needsDetails = summary && sessions.some((session) => session.detailsPending === true);
       if (!summary || !needsDetails) setSessionDetailsLoaded(true);
       // Treat the fetched running set as an initial fallback only. Once the
       // lightweight poll is live, a slow session-list fetch cannot overwrite it.
@@ -179,15 +206,15 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
         setRunningSessionIds((previous) => sameIdsOr(previous, data.runningSessionIds ?? []));
         setAwaitingInputSessionIds((previous) => sameIdsOr(previous, data.awaitingInputSessionIds ?? []));
       }
-      onSessionsLoadedRef.current?.(data.sessions);
+      onSessionsLoadedRef.current?.(sessions);
       setError(null);
       const restoreId = initialSessionIdRef.current;
-      return summary && (needsDetails || Boolean(restoreId && !data.sessions.some((session) => session.id === restoreId)));
+      return summary && (needsDetails || Boolean(restoreId && !sessions.some((session) => session.id === restoreId)));
     } catch (e) {
       if (loadId === sessionLoadIdRef.current) {
-        // A failed full read after a summary must still retry at the same version.
+        // Retry a failed full read even at the summary's version, keeping its delta base.
         sessionListVersionRef.current = null;
-        setError(String(e));
+        if (!signal?.aborted) setError(String(e));
       }
       return false;
     } finally {
@@ -318,7 +345,10 @@ export function useSessionCatalog({ refreshKey, initialSessionId, noteUiRevision
         const summaryInFlight = summaryStartedAt !== null && Date.now() - summaryStartedAt < INITIAL_SUMMARY_WAIT_MS;
         if (!summaryInFlight && data.sessionListVersion !== sessionListVersionRef.current) {
           // Reuse the invalidated cache; forcing a scan would change the version again.
-          await loadSessions(false, false, false, applyRunning);
+          // A stalled list must not hold up this answer and every poll after it.
+          const refresh = new AbortController();
+          const deadline = setTimeout(() => refresh.abort(), 15_000);
+          await loadSessions(false, false, false, applyRunning, refresh.signal).finally(() => clearTimeout(deadline));
         }
         // No list to wait for, or its load failed or was overtaken.
         applyRunning();

@@ -21,6 +21,7 @@ import {
 } from "@/lib/file-types";
 import { resolveDirentIsDirectory } from "@/lib/file-dirent";
 import { getFileTreeHiddenReasons } from "@/lib/file-tree-visibility";
+import { editRootsFor, isInstructionFile } from "@/lib/instruction-files";
 import { isFilePathReferencedBySession } from "@/lib/session-file-references";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
 import {
@@ -32,7 +33,7 @@ import {
 } from "@/lib/file-upload";
 import { parseFormDataWithinLimit, readBodyWithinLimit, RequestBodyTooLargeError } from "@/lib/bounded-form-data";
 import { filePathFromApiSegments, samePath } from "@/lib/paths";
-import { hasParentDirectorySegment } from "@/lib/path-security";
+import { hasParentDirectorySegment, hasWindowsStreamSegment } from "@/lib/path-security";
 import { readTextPreviewChunk } from "@/lib/text-preview";
 import { registerFileWatch } from "@/lib/file-watch-registry";
 import { FILE_WATCH_HEARTBEAT_MS } from "@/lib/file-version";
@@ -150,11 +151,12 @@ async function writeTextFile(request: NextRequest, segments: string[]): Promise<
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
   try {
+    const filePath = filePathFromApiSegments(segments);
     const result = await writeEditedTextFile(
-      filePathFromApiSegments(segments),
+      filePath,
       body?.text,
       body?.base,
-      await getAllowedFileRoots(),
+      editRootsFor(filePath, await getAllowedFileRoots()),
     );
     return NextResponse.json(result);
   } catch (error) {
@@ -378,7 +380,7 @@ ${bodyHtml}
 
 function isEditableFile(filePath: string, allowedRoots: Set<string>): boolean {
   try {
-    resolveEditableFile(filePath, allowedRoots);
+    resolveEditableFile(filePath, editRootsFor(filePath, allowedRoots));
     return true;
   } catch {
     return false;
@@ -397,8 +399,8 @@ export async function GET(
     // target, outside the roots. URL parsing already drops real `..` segments;
     // only an encoded slash inside a segment still carries one here. The
     // existing-path check refuses them too, but a file referenced by the
-    // session skips that check.
-    if (hasParentDirectorySegment(filePath)) {
+    // session skips that check. An NTFS stream is not a file path either.
+    if (hasParentDirectorySegment(filePath) || hasWindowsStreamSegment(filePath)) {
       return NextResponse.json({ error: "Access denied" }, { status: 403 });
     }
     const rawType = request.nextUrl.searchParams.get("type") ?? "list";
@@ -410,11 +412,13 @@ export async function GET(
 
     const allowedRoots = await getAllowedFileRoots();
     const allowedByRoot = isFilePathAllowed(filePath, allowedRoots);
-    const allowedBySessionReference =
+    // One file outside the roots, never a folder: an instruction file pi reads
+    // for a project, or a file the session referenced.
+    const allowedByName =
       !allowedByRoot &&
       type !== "list" &&
-      await isFilePathReferencedBySession(filePath, sessionId);
-    if (!allowedByRoot && !allowedBySessionReference) {
+      (isInstructionFile(filePath, allowedRoots) || await isFilePathReferencedBySession(filePath, sessionId));
+    if (!allowedByRoot && !allowedByName) {
       return NextResponse.json({ error: "Access denied" }, { status: 403 });
     }
 
@@ -429,15 +433,15 @@ export async function GET(
 
     const existingAuthorizationPath = stat ? filePath : path.dirname(filePath);
     if (
-      !allowedBySessionReference
+      !allowedByName
       && !isExistingFilePathAllowed(existingAuthorizationPath, allowedRoots)
     ) {
       return NextResponse.json({ error: "Access denied" }, { status: 403 });
     }
 
     if (type === "html-preview") {
-      // Session-only reads stay in the original srcDoc frame.
-      if (allowedBySessionReference) {
+      // A file authorized only by name stays in the standalone srcDoc frame.
+      if (!allowedByRoot) {
         return NextResponse.json({ error: "Access denied" }, { status: 403 });
       }
       if (!stat?.isFile() || languageOfFile(filePath) !== "html") {
@@ -619,7 +623,10 @@ export async function GET(
             });
             // Counted, and listed under the page that opened it (`?holder=`).
             const releaseCount = registerFileWatch();
-            const releasePage = registerPageStream(pageStreamLabel("file-watch", request));
+            const releasePage = registerPageStream(pageStreamLabel("file-watch", request), (error) => {
+              controller.error(error);
+              onAbort();
+            });
             releaseWatch = () => {
               releaseCount();
               releasePage();

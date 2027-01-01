@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { createJiti } from "jiti";
+import ts from "typescript";
+import * as reactShim from "../hooks/__fixtures__/react-hook-shim.mjs";
 
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { editableProfile } = await jiti.import("./AgentsConfig.tsx");
@@ -38,6 +40,82 @@ test("resource and model permissions affect draft equality, but tool order does 
   assert.equal(sameAsSaved({ loadMcp: true }), false);
   assert.equal(sameAsSaved({ mcpServers: [{ scope: "project", name: "docs" }] }), false);
   assert.equal(sameAsSaved({ allowParentModelOverride: true }), false);
+});
+
+test("one subagent limit save at a time; failure rolls back and permits retry", async (t) => {
+  const jsx = (type, props) => ({ type, props });
+  const modules = {
+    react: { ...reactShim, useId: () => "limit-test" },
+    "react/jsx-runtime": { jsx, jsxs: jsx },
+    "@/hooks/useI18n": { useI18n: () => ({ t: (key) => key }) },
+    "@/hooks/useIsMobile": { useIsMobile: () => false },
+  };
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+  });
+  const exported = {};
+  new Function("require", "exports", outputText)((id) => modules[id] ?? jiti(id), exported);
+
+  const writes = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url.startsWith("/api/subagents/profiles?")) return Response.json({ profiles: [] });
+    if (url.startsWith("/api/models?")) return Response.json({ modelList: [] });
+    assert.equal(url, "/api/subagents/settings");
+    if (options.method !== "PUT") return Response.json({ enabled: true, maxConcurrent: 10 });
+    const { promise, resolve } = Promise.withResolvers();
+    writes.push({ value: JSON.parse(options.body).maxConcurrent, resolve });
+    return promise;
+  });
+  const panel = reactShim.renderHook(exported.AgentsConfig, { cwd: "/fixture", onClose() {} });
+  t.after(() => panel.unmount());
+  const findLimit = (node) => node?.props?.["aria-label"] === "agents.maxConcurrent" ? node.props
+    : [node?.props?.children].flat(Infinity).filter(Boolean).map(findLimit).find(Boolean);
+  const input = () => findLimit(panel.result);
+  const flush = async () => {
+    await new Promise(setImmediate);
+    panel.flush();
+  };
+  const change = (value) => {
+    const target = { value: String(value) };
+    input().onChange({ target });
+    panel.flush();
+    return target;
+  };
+  const blur = (target) => input().onBlur({ currentTarget: target });
+
+  await flush();
+  assert.equal(input().value, 10);
+  blur({ value: "10" });
+  assert.equal(writes.length, 0);
+
+  const first = change(4);
+  blur(first);
+  panel.flush();
+  assert.equal(input().disabled, true, "cannot change back to 10 while the 4 PUT is pending");
+  blur(first);
+  assert.deepEqual(writes.map(({ value }) => value), [4]);
+  writes[0].resolve(Response.json({ error: "save refused" }, { status: 400 }));
+  await flush();
+  assert.equal(input().disabled, false);
+  assert.equal(input().value, 10);
+
+  const retry = change(4);
+  const retryInput = input();
+  retry.blur = () => retryInput.onBlur({ currentTarget: retry });
+  retryInput.onKeyDown({ key: "Enter", nativeEvent: { isComposing: false }, currentTarget: retry, preventDefault() {} });
+  // A second event on the same render must not wait for disabled=true to take effect.
+  retryInput.onBlur({ currentTarget: retry });
+  assert.deepEqual(writes.map(({ value }) => value), [4, 4]);
+  writes[1].resolve(Response.json({ maxConcurrent: 4 }));
+  await flush();
+  assert.equal(input().disabled, false);
+  assert.equal(input().value, 4);
+
+  blur(change(10));
+  assert.deepEqual(writes.map(({ value }) => value), [4, 4, 10]);
+  writes[2].resolve(Response.json({ maxConcurrent: 10 }));
+  await flush();
+  assert.equal(input().value, 10);
 });
 
 test("editor draft preserves named and empty selections independently of activation", () => {
@@ -80,7 +158,7 @@ test("offers a persisted built-in sub-agent switch with explicit session reload"
 });
 
 test("marks profiles shadowed by a higher-precedence source", () => {
-  assert.match(source, /isSubagentProfileOverridden\(profile, profiles\)/);
+  assert.match(source, /isSubagentProfileOverridden\(profile, profiles, \{ projectTrusted \}\)/);
   assert.match(source, /overridden && <span className="agents-overridden-label">\{t\("agents\.overridden"\)\}<\/span>/);
   assert.match(cssSource, /\.agents-overridden-label \{[\s\S]*?white-space: nowrap;/);
 });
@@ -301,4 +379,15 @@ test("a profile model's pi :level suffix names its base model; a listed colon id
   assert.equal(base("local/tuned:high", isListed), "local/tuned:high");
   assert.equal(base("openai/gpt-5:turbo", isListed), "openai/gpt-5:turbo");
   assert.equal(base("openai/gpt-5:", isListed), "openai/gpt-5:");
+});
+
+test("an untrusted project's profiles neither mark active ones overridden nor open by default", () => {
+  assert.match(source, /const projectTrusted = trust \? trust\.trusted : projectResourcesLoaded;/);
+  assert.match(source, /isSubagentProfileOverridden\(profile, profiles, \{ projectTrusted \}\)/);
+  const start = source.indexOf("const loadProfiles = useCallback");
+  const block = source.slice(start, source.indexOf("  }, [cwd]);", start));
+  assert.match(block, /const loadedTrusted = data\.projectResourcesLoaded \?\? true;/);
+  assert.match(block, /setProjectResourcesLoaded\(loadedTrusted\);/);
+  assert.match(block, /\(loadedTrusted \? next\.find\(\(profile\) => profile\.scope === "project"\) : undefined\)/);
+  assert.match(block, /\(loadedTrusted \? undefined : next\.find\(\(profile\) => profile\.scope === "builtin"\)\)/);
 });

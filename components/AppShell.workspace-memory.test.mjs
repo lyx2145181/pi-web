@@ -51,7 +51,7 @@ test("a linked session that is gone gets no other session in its place (#1168)",
         newSessionCwd: null,
         newSessionDraftId: "initial",
         selectedSession: null,
-        sessionCatalog: [lastOpen, otherLastOpen],
+        sessionCatalog: [lastOpen, otherLastOpen], sessionCatalogRef: { current: [lastOpen, otherLastOpen] },
         sessionKey: 0,
       });
       context.invalidateWorkspaceRestore = () => context.workspaceRestoreTokenRef.current++;
@@ -136,7 +136,7 @@ test("New restores the draft after session navigation and workspace auto-restore
         newSessionCwd: cwd,
         newSessionDraftId: "initial",
         selectedSession: null,
-        sessionCatalog: [],
+        sessionCatalog: [], sessionCatalogRef: { current: [] },
         sessionKey: 0,
       });
       context.invalidateWorkspaceRestore = () => context.workspaceRestoreTokenRef.current++;
@@ -244,7 +244,7 @@ test("New in another project adopts it up front and parks the composer's draft",
     newSessionCwd: "/p1",
     newSessionDraftId: "first",
     selectedSession: null,
-    sessionCatalog: [],
+    sessionCatalog: [], sessionCatalogRef: { current: [] },
     sessionKey: 0,
   });
   context.invalidateWorkspaceRestore = () => context.workspaceRestoreTokenRef.current++;
@@ -332,7 +332,7 @@ test("the composer's bar moves the fresh composer's draft and model picks instea
     newSessionCwd: "/p1",
     newSessionDraftId: "first",
     selectedSession: null,
-    sessionCatalog: [],
+    sessionCatalog: [], sessionCatalogRef: { current: [] },
     sessionKey: 0,
   });
   context.invalidateWorkspaceRestore = () => context.workspaceRestoreTokenRef.current++;
@@ -503,7 +503,7 @@ test("a new session puts the caret in the fresh composer on desktop only (#1313)
     newSessionCwd: "/p1",
     newSessionDraftId: "first",
     selectedSession: null,
-    sessionCatalog: [],
+    sessionCatalog: [], sessionCatalogRef: { current: [] },
     sessionKey: 0,
   });
   context.invalidateWorkspaceRestore = () => context.workspaceRestoreTokenRef.current++;
@@ -561,7 +561,7 @@ test("a new session or a fork reads no session list of its own: the sidebar's re
     router: { replace() {} },
   });
   vm.runInContext(stripTypeScriptTypes(`${callbackBody("handleSessionCreated", "deliverSessionNotification")}
-    ${callbackBody("handleSessionForked", "handleInitialRestoreDone")}
+    ${callbackBody("handleSessionForked", "linkedSourceCwd")}
     globalThis.created = handleSessionCreated;
     globalThis.forked = handleSessionForked;`), context);
 
@@ -574,4 +574,44 @@ test("a new session or a fork reads no session list of its own: the sidebar's re
   const merged = mergeCatalogRow(selected, row);
   assert.equal(merged.projectKey, "/p-key");
   assert.equal(merged.transient, false);
+});
+
+test("linking a moved project's folder keeps the chat, but adopts the new file workspace", () => {
+  const moved = { id: "moving", cwd: "/old", projectKey: "old" };
+  const calls = [];
+  const context = vm.createContext({
+    useCallback: (callback) => callback,
+    invalidateWorkspaceRestore() {},
+    setActiveCwd: (cwd) => calls.push(["cwd", cwd]),
+    setLinkedFolderKey: () => calls.push("trust"),
+    setRefreshKey: () => calls.push("catalog"),
+    setExplorerRefreshKey: () => calls.push("files"),
+    setSessionKey: () => calls.push("chat"),
+    setSelectedSession: () => assert.fail("linking must not close the session"),
+    changeFileWorkspace: (from, to) => calls.push(["workspace", from, to]),
+    restoreWorkspaceContext: () => assert.fail("linking must not restore another session"),
+    activeCwd: moved.cwd,
+    selectedSession: moved,
+    selectedSessionRef: { current: moved },
+    linkedSourceCwd: moved.cwd,
+    activeProjectKeyRef: { current: moved.projectKey },
+    skipWorkspaceRestoreRef: { current: false },
+    suppressCwdBumpRef: { current: false },
+    newSessionCwd: null,
+    router: { replace() { assert.fail("the existing deep link must stay put"); } },
+  });
+  vm.runInContext(stripTypeScriptTypes(`${callbackBody("handleCwdChange", "handleSelectSession")}
+    ${callbackBody("handleMissingFolderLinked", "handleInitialRestoreDone")}
+    globalThis.linked = handleMissingFolderLinked;
+    globalThis.cwdChanged = handleCwdChange;`), context);
+
+  context.linked();
+  context.cwdChanged(moved.cwd, "/new", "new");
+  assert.deepEqual(calls, ["catalog", "trust", "files", "chat", ["cwd", "/old"], ["workspace", "old", "new"]]);
+  assert.equal(context.activeProjectKeyRef.current, "new");
+
+  calls.length = 0;
+  context.selectedSessionRef.current = { id: "elsewhere", cwd: "/elsewhere" };
+  context.linked();
+  assert.deepEqual(calls, ["catalog"], "a delayed answer must not remount an unrelated chat");
 });

@@ -1,6 +1,6 @@
 # Pi Web
 
-[English](../README.md) | [简体中文](./README.zh-CN.md) | [Русский](./README.ru.md)
+[English](../README.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | [Русский](./README.ru.md)
 
 [pi コーディングエージェント](https://github.com/earendil-works/pi) のローカルブラウザー UI です。Pi Web は pi と同じローカル設定とセッションファイルを使用し、ブラウザーから会話の検索と再開、エージェントの実行、モデルやリソースの設定、プロジェクトファイルの確認を行えます。
 
@@ -16,19 +16,16 @@
 - **プロジェクトファイルツール**：ファイルの閲覧とアップロード、Git Diff の確認、ソース、Markdown、画像、音声、PDF、DOCX のプレビューに対応し、変更時は自動更新されます。
 - **Git worktree**：同じリポジトリのセッションをまとめたまま、サイドバーからチェックアウトを切り替えられます。
 - **Web での設定**：Pi Web を離れずに、Provider のログインと API Key、モデル、モデルテスト、プラグインパッケージ、スキルを管理できます。
-- **英語、簡体字中国語、繁体字中国語、韓国語、ロシア語の UI**：初回はブラウザーの言語に従い、設定 → 一般 → 言語から切り替えられます。
+- **英語、簡体字中国語、繁体字中国語、韓国語、ロシア語、アラビア語、フランス語の UI**：初回はブラウザーの言語に従い、設定 → 一般 → 言語から切り替えられます。
 
 ## クイックスタート
 
 ### デスクトップアプリ
 
-| | ダウンロード | 動作環境 |
-| --- | --- | --- |
-| **Mac** | [Apple シリコン](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-macos-arm64.zip) · [Intel](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-macos-x64.zip) | macOS 13.5 以降 |
-| **Windows** | [x64](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-windows-x64.zip) · [Arm64](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-windows-arm64.zip) | Windows 10 または 11 |
-
-- **Mac**：zip を開き、**Pi Web** を「アプリケーション」にドラッグして開きます。初回は「システム設定」→「プライバシーとセキュリティ」で**このまま開く**を一度クリックします。詳しくは [Pi Web for Mac](./macos-app.md) を参照してください。
-- **Windows**：zip を残しておくフォルダー（Program Files 以外）に展開し、**Pi Web.exe** を実行します。SmartScreen に「Windows によって PC が保護されました」と表示されたら、**詳細情報**、**実行**の順に一度クリックします。詳しくは [Pi Web for Windows](./windows-app.md) を参照してください。
+| | ダウンロード | 動作環境 | 注意事項 |
+| --- | --- | --- | --- |
+| **Mac** | [Apple シリコン](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-macos-arm64.zip) · [Intel](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-macos-x64.zip) | macOS 13.5 以降 | 「アプリケーション」にドラッグして開きます。初回にブロックされたら、「システム設定」→「プライバシーとセキュリティ」で**このまま開く**をクリックするか、ターミナルで `xattr -dr com.apple.quarantine "/Applications/Pi Web.app"` を実行します。[詳細](./macos-app.md) |
+| **Windows** | [x64](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-windows-x64.zip) · [Arm64](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-windows-arm64.zip) | Windows 10 または 11 | 残しておくフォルダー（Program Files 以外）に展開します。SmartScreen の警告が出たら、**詳細情報** → **実行**をクリックします。[詳細](./windows-app.md) |
 
 ### npm から
 
@@ -96,7 +93,7 @@ PI_WEB_PASSWORD='十分に長いランダムなパスワード' pi-web --hostnam
 
 パスワードは接続を暗号化しません。インターネット経由で使う場合は、リバースプロキシによる HTTPS か VPN を使い、プロキシのホスト名を `PI_WEB_ALLOWED_HOSTS` に追加してください。
 
-平文 HTTP ではブラウザーの接続は 6 本までなので、チャット、ターミナル、プレビューを多数開くとリクエストが待たされます。[Serving Pi Web over HTTP/2](./http2.md) を参照してください。
+Shared Worker に対応していないブラウザー（一部の Android ブラウザー）では、平文 HTTP でチャット、ターミナル、プレビューを多数開くとリクエストが待たされます。[Serving Pi Web over HTTP/2](./http2.md) を参照してください。
 
 ### Docker
 
@@ -129,16 +126,20 @@ npx @agegr/pi-web@latest
 - **pi と共有**：Pi Web は pi の `~/.pi/agent`（または `PI_CODING_AGENT_DIR`）を使うので、セッション、モデル、設定、ログイン状態は両方で同じです。セッションを共有するには、pi と同じ場所（同じマシン、コンテナー、WSL）で Pi Web を実行してください。
 - **ファイルアクセス**：ファイルブラウザーに表示されるのは Pi Web が知っているプロジェクトフォルダーだけで、ディスク全体ではありません。
 - **Git worktree**：[Worktrees in Pi Web](./worktrees.md) を参照してください。
-- **拡張機能の Web カード**：pi 拡張機能はツール呼び出しやコマンドを、チャット内やサイドのタブにカードとして描けます。pi CLI では従来どおり TUI です。2 つの例をインストールして新しいセッションを開くと、何を試せばよいか表示されます：
-
-  ```bash
-  pi install npm:@agegr/pi-ask-user
-  pi install npm:@agegr/pi-tic-tac-toe
-  ```
-
-  `/ask-user-demo` ではエージェントがカードで選択式の質問をし、`/tic-tac-toe` ではエージェントと対戦する盤面が開きます。自作するには [Integration Hooks](./integrations.md#web-cards-for-extension-tools-and-commands) を参照してください。
-- **pi プラグイン**：pi CLI 向けのプラグインはそのまま使えます。インストール方法、表示される場所、ターミナルとの違いは [Using pi Plugins in Pi Web](./extensions.md) を参照してください。
 - **連携フック**：Pi Web を組み込むアプリはセッション行のコンテキストメニューを置き換えられ、サーバー側の pi 拡張機能はセッションのアイドル終了を防げます。[Integration Hooks](./integrations.md) を参照してください。
+
+## プラグイン
+
+Pi Web では [pi のプラグイン](./extensions.md)がそのまま使えます。さらに、ターミナルではできない表示もできます。チャット内やサイドのタブに、操作できる[Web カード](./integrations.md#web-cards-for-extension-tools-and-commands)を描けます。Pi Web 独自の次のプラグインが、その例です：
+
+| Pi Web で加わる機能 | プラグインの例 | 内容 |
+| --- | --- | --- |
+| ツール呼び出しがチャット内の操作できるカードに | [`npm:@agegr/pi-ask-user`](../examples/pi-ask-user/README.md) | エージェントが選択式の質問をします。まず `/ask-user-demo` をお試しください |
+| チャットの横で、あなたとエージェントが同じカードを操作 | [`npm:@agegr/pi-tic-tac-toe`](../examples/pi-tic-tac-toe/README.md) | `/tic-tac-toe`：エージェントと三目並べで対戦 |
+| サイドのタブの 3D 表示が、エージェントの状態にリアルタイムで追従 | [`npm:@agegr/pi-buddy`](../examples/pi-buddy/README.md) | `/buddy`：エージェントに反応する 3D ロボット |
+| カード内のライブ映像、音声、タッチ操作 | [`npm:@agegr/pi-remote-desktop`](../examples/pi-remote-desktop/README.md) | `/desktop`：Pi Web を実行している Mac や PC をスマートフォンから見て操作 |
+
+インストールするには、**Settings › Plugins** で表の名前を入力するか、`pi install <名前>` を実行し、新しいセッションを開いてください。
 
 ## 開発
 
@@ -155,7 +156,7 @@ node_modules/.bin/tsc --noEmit
 npm run lint
 ```
 
-通常の開発中は `next build` または `npm run build` を実行しないでください。`.next/` に書き込まれ、開発サーバーに影響する可能性があります。ビルドはリリース作業時にのみ実行してください。
+`npm run build` は `.next/` の本番ビルドを置き換えます。`npm start` のサーバーが動作中のチェックアウトでは実行しないでください。
 
 新機能に取りかかる前に、[Contributing](../CONTRIBUTING.md) で対象範囲とプルリクエスト前のチェック項目を確認してください。
 

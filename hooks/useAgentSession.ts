@@ -2,7 +2,6 @@
 
 import type { AgentWireEvent } from "@/lib/agent-events";
 import { useExtensionUi, type ExtensionUiDialogRequest } from "./useExtensionUi";
-import { restoreHistoryUploads } from "@/lib/composer-images";
 import { useNoticeQueue } from "./useNoticeQueue";
 import { useSessionEventStream, type EventStreamGraceCheck } from "./useSessionEventStream";
 import { useSessionModels, type NewSessionChoices, type SelectedModel, type ThinkingLevelOption } from "./useSessionModels";
@@ -23,16 +22,20 @@ import { normalizeToolCalls } from "@/lib/normalize";
 import { AgentCommandError, agentStatusUrl, EXTENSION_REPORTED_CODE, isPromptRejectedError, sendAgentCommand } from "@/lib/agent-client";
 import { createSideChat, SIDE_REFUSAL_MESSAGES } from "@/lib/side-chat-client";
 import { missingCwdFromBody } from "@/lib/missing-cwd";
-import { forkFailureMessage } from "@/lib/sidebar-actions";
+import { copyFailureMessage, linkFolderFailureMessage } from "@/lib/sidebar-actions";
 import {
   deleteSessionViewSnapshot,
   getSessionViewSnapshot,
+  runningWindowTooWide,
   setSessionViewSnapshot,
   snapshotCoversLoadedEntries,
+  type SessionViewSnapshot,
 } from "@/lib/session-view-cache";
-import { sessionViewReadUrl, snapshotOfSessionRead } from "@/lib/session-view-prefetch";
-import { fromLoadedStart, VISIBLE_PAGE_SIZE } from "@/lib/chat-lazy-load";
+import { sessionViewFlight, sessionViewReadUrl, snapshotOfSessionRead } from "@/lib/session-view-prefetch";
+import { fromLoadedStart, HISTORY_PAGE_SIZE } from "@/lib/chat-lazy-load";
 import type { EntryLabels } from "@/lib/entry-labels";
+import { getUserMessageDraftImages, getUserMessageText, restoreHistoryUploads } from "@/lib/composer-images";
+import { skillExpansionToCommand } from "@/lib/slash-display";
 import { clearDraft, getDraft, holdStoredDraft, parkedNewSessionDraftKey, rekeyDraft, restoreDraftSubmission, routeDraftKey, setDraft, type ChatDraft } from "@/lib/draft-store";
 import { getPreferredToolPreset, setPreferredToolPreset } from "@/lib/tool-preset-preference";
 import { workspaceKeyOf } from "@/lib/workspace-memory";
@@ -46,6 +49,7 @@ import { createIdleMessageReads, entriesAfter } from "@/lib/idle-message-read";
 import { withImageUrls } from "@/lib/live-images";
 import { isBlankUserMessage, isHiddenCustomMessage } from "@/lib/message-display";
 import type { DebugClientSession } from "@/lib/debug-types";
+import { runNotice } from "@/lib/notification-reply";
 import { peekPageId } from "@/lib/page-debug";
 import type { Translate } from "@/lib/i18n/types";
 import { isNestedToolExecutionEvent, isSystemMessageEvent, toolResultFromExecutionEnd } from "@/lib/agent-event-wire";
@@ -67,6 +71,7 @@ import type { BranchAction, BranchBook } from "@/lib/branch-routes";
 export interface SessionData {
   branchBook?: BranchBook;
   sessionId: string;
+  info?: SessionInfo | null;
   filePath: string;
   totalActiveMs: number;
   tree: SessionTreeNode[];
@@ -91,6 +96,34 @@ export interface SessionData {
   stats?: SessionFileStats;
   /** True when GET ?force=1 dropped a stale live wrapper and rebuilt from disk. */
   wrapperRebuilt?: boolean;
+}
+
+/** The answer to a read that named the revision on screen (`known`), while the session is still at it. */
+type UnchangedSessionRead = Pick<SessionData, "sessionId" | "filePath" | "leafId" | "toolNames" | "snapshotRevision"> & { unchanged: true };
+
+function sessionDataOfSnapshot(sid: string, cached: SessionViewSnapshot): SessionData {
+  return {
+    sessionId: sid,
+    filePath: "",
+    totalActiveMs: cached.totalActiveMs ?? 0,
+    tree: cached.summaryTree as SessionData["tree"],
+    leafId: cached.leafId,
+    treeFormat: "summary",
+    snapshotRevision: cached.revision,
+    ...(cached.info ? { info: cached.info } : {}),
+    ...(cached.branchBook ? { branchBook: cached.branchBook } : {}),
+    ...(cached.labels ? { labels: cached.labels } : {}),
+    context: {
+      messages: cached.messages,
+      entryIds: cached.entryIds,
+      oldestEntryId: cached.oldestEntryId,
+      hasMore: cached.hasMore,
+      turnsBefore: cached.turnsBefore,
+      thinkingLevel: cached.thinkingLevel,
+      model: cached.model,
+    },
+    stats: cached.stats as SessionData["stats"],
+  };
 }
 
 interface CompactCommandResult {
@@ -118,6 +151,7 @@ type AgentStateResponse = {
   extensionWidgets?: ExtensionWidgetItem[];
   extensionFooter?: string[] | null;
   extensionHeader?: string[] | null;
+  editorSuggestion?: string | null;
   queuedMessages?: { steering?: string[]; followUp?: string[] } | null;
 };
 
@@ -196,6 +230,8 @@ export interface AgentEndInfo {
   aborted: boolean;
   /** The run ended on an error (a refused key, a quota, retries used up): announced as such. */
   failed?: boolean;
+  /** How the run's answer begins (runNotice()), for the notification. */
+  reply?: string;
   /**
    * Subagents of this session are still at work and will report back with a run of their own:
    * the task is not done yet, so nothing to announce either (#1434).
@@ -218,6 +254,7 @@ export interface UseAgentSessionOptions {
   onSessionCreated?: (session: SessionInfo, sourceDraftKey: string) => void;
   /** A fork to open. `session` is its row when it may belong to another project (a fork into another folder). */
   onSessionForked?: (newSessionId: string, session?: SessionInfo) => void;
+  onMissingFolderLinked?: () => void;
   /** `/side`: a side chat was forked from this session; open its tab. The
    *  prompt argument, if any, seeds the new chat's composer. */
   onSideSession?: (session: SessionInfo, prompt: string | null) => void;
@@ -280,10 +317,11 @@ function delay(ms: number): Promise<void> {
 }
 
 /** How the run behind a `prompt_done` or `agent_settled` ended, as the wrapper marked it. */
-function agentEndInfo(event: { aborted?: boolean; failed?: true; subagentsActive?: true }): AgentEndInfo {
+function agentEndInfo(event: { aborted?: boolean; failed?: true; reply?: string; subagentsActive?: true }): AgentEndInfo {
   return {
     aborted: event.aborted === true,
     ...(event.failed === true ? { failed: true } : {}),
+    ...(event.reply ? { reply: event.reply } : {}),
     ...(event.subagentsActive === true ? { subagentsActive: true } : {}),
   };
 }
@@ -314,6 +352,8 @@ export interface AttachedImage {
   previewUrl: string;
 }
 
+type SubmittedImage = Pick<AttachedImage, "data" | "mimeType">;
+
 /**
  * A normal send whose prompt request failed without the server's refusal (#1432):
  * what to give back should the server turn out never to have got it.
@@ -322,7 +362,7 @@ type UnconfirmedSend = {
   runId: number;
   sid: string;
   message: string;
-  images?: AttachedImage[];
+  images?: SubmittedImage[];
   draftKey: string | undefined;
   /** A fresh composer's: the cwd's parked draft, which the next fresh composer there takes back. */
   parkedDraftKey: string | null;
@@ -350,7 +390,8 @@ type LoadedAgentState = { running: boolean; state?: AgentStateResponse };
 /**
  * What a session read came to: its history `loaded` (with the state read, when asked for and
  * answered), the session `missing` (404), `stale` (the hook moved to another session while it
- * ran), or an `error`. A caller that acts on a read having happened checks `loaded`.
+ * ran, or a newer read landed first), or an `error`. A caller that acts on a read having happened
+ * checks `loaded`.
  */
 type SessionLoad =
   | { status: "loaded"; agentState: LoadedAgentState | null }
@@ -358,7 +399,7 @@ type SessionLoad =
 
 export function useAgentSession(opts: UseAgentSessionOptions) {
   const {
-    session, newSessionCwd, newSessionDraftKey, onAgentEnd, onSessionEnded, onToolEnd, onAttentionNeeded, onSessionCreated, onSessionForked, onSideSession,
+    session, newSessionCwd, newSessionDraftKey, onAgentEnd, onSessionEnded, onToolEnd, onAttentionNeeded, onSessionCreated, onSessionForked, onMissingFolderLinked, onSideSession,
     modelsRefreshKey, onBranchDataChange, onSystemPromptChange, onSystemToolsChange, onSystemInfoLoaderChange, onSessionStatsPanelOpen,
     onOpenSettings, onDebugSnapshotReaderChange, onPromptSent, onStreamOutput, isReadingHistory,
   } = opts;
@@ -419,9 +460,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const sessionIdRef = useRef<string | null>(session?.id ?? null);
   const {
     openExtensionUiCount, awaitsAnswer, extensionDialog, waitingExtensionDialogCount, waitingCustomUis, longLivedCustomUis,
-    extensionStatuses, extensionWidgets, extensionFooter, extensionHeader, webCardWaits, webCardFallbacks, webCardsRevision,
+    extensionStatuses, extensionWidgets, extensionFooter, extensionHeader, editorSuggestion, webCardWaits, webCardFallbacks, webCardsRevision,
     handleExtensionUiRequest, removeExtensionDialog, extensionUiConnected, dropExtensionUiRequests, applyExtensionDisplays,
-    sendExtensionCustomInput, resizeExtensionCustomUi, resizeExtensionFooter, answerWebCard, messageWebCard, fallBackWebCard,
+    sendExtensionCustomInput, resizeExtensionCustomUi, resizeExtensionFooter, dismissEditorSuggestion, answerWebCard, messageWebCard, fallBackWebCard,
   } = useExtensionUi({ sessionIdRef, addNotice, onAttentionNeeded, chatInputRef: opts.chatInputRef });
   // The id commands go to, as state: a fresh composer's session has one before the page's
   // `session` does (its first prompt may still be out, held by a command's custom UI).
@@ -486,6 +527,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // Reads started up to this one predate a run's end (invalidateSessionReads()).
   const readsBeforeRunEndRef = useRef(0);
   const lastReadContextRef = useRef<{ sid: string; seq: number; messages: AgentMessage[]; entryIds: string[] } | null>(null);
+  const lastReadStateRef = useRef<{ sid: string; seq: number } | null>(null);
   const markPromptLanded = useCallback(() => {
     landedPromptRunIdRef.current = promptRunIdRef.current;
     if (unconfirmedSendRef.current?.runId === promptRunIdRef.current) unconfirmedSendRef.current = null;
@@ -579,7 +621,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   };
   const readAfterReattachRef = useRef<(sid: string) => void>(() => {});
   const {
-    ensureEventsConnected, maintainEventsConnected, closeEvents,
+    ensureEventsConnected, maintainEventsConnected, closeEvents, showReconnectNotice,
     cancelEventStreamGrace, scheduleEventStreamClose, withSessionStartStream, readAgain,
   } = useSessionEventStream({
     selectedSessionId: session?.id,
@@ -815,208 +857,222 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const liveSeq = beginLiveStateRead();
     const runId = promptRunIdRef.current;
     const sameRun = () => promptRunIdRef.current === runId;
-  const flight = (async (): Promise<SessionLoad> => {
-    let messagesLoaded = false;
-    let answered = false;
-    const isCurrentSession = () => sessionHookMountedRef.current && sessionIdRef.current === sid && endedSessionRef.current !== sid;
-    const isValidRead = () => isCurrentSession() && readSeq > historyReadFloorRef.current;
-    const predatesRunEnd = () => readSeq <= readsBeforeRunEndRef.current;
-    const canPublishHistory = () => isValidRead() && !predatesRunEnd() && sameRun() && readSeq > historyAppliedReadRef.current;
-    // The end event has started its own summary. Only callers that still need
-    // a loading or state result retry; a superseded branch read never retries.
-    const recoverOvertakenRead = (): Promise<SessionLoad> | SessionLoad => (
-      isValidRead() && promptRunIdRef.current === runId && (showLoading || includeState)
-    )
-      ? loadSessionRef.current(sid, showLoading && !messagesLoaded, includeState) as Promise<SessionLoad>
-      : { status: "stale" };
-    // pi writes a `!` result held during a run before the run settles: a read
-    // started once the run is over has it, and the card that showed it goes.
-    const afterRun = !agentRunningRef.current;
-    try {
-      if (showLoading) setLoading(true);
-      // For a reader up in the history the read goes below what is loaded (fromLoadedStart()), so it
-      // must reach back past what a run added since: messages with no entry id yet. A window counts
-      // user and assistant messages only.
-      const preserveHistory = !navigationConfirmingRef.current && isReadingHistoryRef.current?.();
-      const added = preserveHistory
-        ? messagesRef.current.slice(entryIdsRef.current.length).filter(({ role }) => role === "user" || role === "assistant").length
-        : 0;
-      const res = await fetch(sessionViewReadUrl(sid, options?.force, added ? VISIBLE_PAGE_SIZE + added : undefined));
-      if (!isValidRead()) return { status: "stale" };
-      if (predatesRunEnd()) return await recoverOvertakenRead();
-      if (res.status === 404) {
-        if (!canPublishHistory()) return { status: "stale" };
-        historyAppliedReadRef.current = readSeq;
-        ++historyWindowRef.current;
-        if (showLoading) {
-          dataRef.current = null;
-          activeLeafIdRef.current = null;
-          messagesRef.current = [];
-          entryIdsRef.current = [];
-          setData(null);
-          setActiveLeafId(null);
-          setMessages([]);
-          setEntryIds([]);
-          applyHistoryCursor({ oldestEntryId: null, hasMore: false, turnsBefore: 0 });
-          setError(null);
-          shownRevisionRef.current = null;
-        }
-        deleteSessionViewSnapshot(sid);
-        return { status: "missing" };
-      }
-      if (!res.ok) {
-        // Above 500 a proxy says that the server behind it does not answer.
-        answered = res.status <= 500;
-        throw new Error(`HTTP ${res.status}`);
-      }
-      const d = await res.json() as SessionData;
-      answered = true;
-      if (!isValidRead()) return { status: "stale" };
-      // A run ended or another run began while this read was out: its snapshot
-      // is not the one to show, so read again when the caller still needs it.
-      if (predatesRunEnd() || !sameRun()) return await recoverOvertakenRead();
-      if (!canPublishHistory() && lastReadContextRef.current?.seq !== historyAppliedReadRef.current) {
-        // A newer 404 beat this response; it cannot confirm a navigation.
-        return { status: "stale" };
-      }
-      if (canPublishHistory()) {
-        const readContext = { sid, seq: readSeq, messages: d.context.messages, entryIds: d.context.entryIds ?? [] };
-        historyAppliedReadRef.current = readSeq;
-        lastReadContextRef.current = readContext;
-        // Freshness check: when the window on screen has the disk's revision,
-        // keep any history the user already paged in instead of collapsing back
-        // to the fresh 50-entry window. The state hooks then only need the
-        // server's tree/leaf/stats — never a history reset. With new entries it
-        // does collapse, so a chat left open does not grow with every run, but
-        // not under a reader who scrolled up: they would lose their place.
-        const cached = getSessionViewSnapshot(sid);
-        const shown = shownRevisionRef.current;
-        const sameRevision = Boolean(
-          d.snapshotRevision
-          && shown?.sid === sid
-          && shown.revision === d.snapshotRevision
-          && activeLeafIdRef.current === d.leafId
-          && entryIdsRef.current.length >= (d.context.entryIds ?? []).length,
-        );
-        const hasUnbackedMessages = messagesRef.current.length !== entryIdsRef.current.length;
-        const keepPendingBubble = sameRevision
-          && hasUnbackedMessages
-          && ((unconfirmedSendRef.current?.sid === sid && unconfirmedSendRef.current.runId === promptRunIdRef.current)
-            || optimisticUserMessageKeyRef.current !== null);
-        const revisionUnchanged = sameRevision && !hasUnbackedMessages;
-        shownRevisionRef.current = d.snapshotRevision ? { sid, revision: d.snapshotRevision } : null;
-        const loaded = {
-          messages: messagesRef.current,
-          entryIds: entryIdsRef.current,
-          oldestEntryId: historyCursorRef.current,
-          hasMore: hasEarlierMessagesRef.current,
-          turnsBefore: earlierTurnCountRef.current,
-        };
-        const preserveLoaded = revisionUnchanged || keepPendingBubble;
-        const view: SessionData = preserveLoaded
-          ? { ...d, context: { ...d.context, ...loaded } }
-          : preserveHistory ? { ...d, context: fromLoadedStart(d.context, loaded) } : d;
-        // An already outstanding summary can predate the edit's saved entry.
-        setLiveEditBranch((branch) => branch && branch.sid === sid && readSeq > branch.afterRead ? null : branch);
-        setData(view);
-        activeLeafIdRef.current = d.leafId;
-        setActiveLeafId(d.leafId);
-        if (revisionUnchanged) {
-          // Refresh the cached snapshot with the newest leaf/tree/stats while
-          // preserving the wider loaded window.
-          setSessionViewSnapshot({
-            sessionId: sid,
-            revision: d.snapshotRevision!,
-            messages: messagesRef.current,
-            entryIds: entryIdsRef.current,
-            leafId: d.leafId,
-            oldestEntryId: historyCursorRef.current,
-            hasMore: hasEarlierMessagesRef.current,
-            turnsBefore: earlierTurnCountRef.current,
-            summaryTree: d.treeFormat === "summary" ? d.tree : cached?.summaryTree,
-            ...(d.branchBook ? { branchBook: d.branchBook } : {}),
-            ...(d.labels ? { labels: d.labels } : {}),
-            thinkingLevel: d.context.thinkingLevel,
-            model: d.context.model,
-            stats: d.stats,
-            totalActiveMs: d.totalActiveMs,
-            loadedEntryIds: entryIdsRef.current,
-          });
-        } else if (!keepPendingBubble) {
+      const flight = (async (): Promise<SessionLoad> => {
+      let messagesLoaded = false;
+      let answered = false;
+      const isCurrentSession = () => sessionHookMountedRef.current && sessionIdRef.current === sid && endedSessionRef.current !== sid;
+      const isValidRead = () => isCurrentSession() && readSeq > historyReadFloorRef.current;
+      const predatesRunEnd = () => readSeq <= readsBeforeRunEndRef.current;
+      const canPublishHistory = () => isValidRead() && !predatesRunEnd() && sameRun() && readSeq > historyAppliedReadRef.current;
+      // The end event has started its own summary. Only callers that still need
+      // a loading or state result retry; a superseded branch read never retries.
+      const recoverOvertakenRead = (): Promise<SessionLoad> | SessionLoad => (
+        isValidRead() && promptRunIdRef.current === runId && (showLoading || includeState)
+      )
+        ? loadSessionRef.current(sid, showLoading && !messagesLoaded, includeState) as Promise<SessionLoad>
+        : { status: "stale" };
+      // pi writes a `!` result held during a run before the run settles: a read
+      // started once the run is over has it, and the card that showed it goes.
+      const afterRun = !agentRunningRef.current;
+      try {
+        if (showLoading) setLoading(true);
+        // For a reader up in the history the read goes below what is loaded (fromLoadedStart()), so it
+        // must reach back past what a run added since: messages with no entry id yet. A window counts
+        // user and assistant messages only.
+        const preserveHistory = !navigationConfirmingRef.current && isReadingHistoryRef.current?.();
+        const added = preserveHistory
+          ? messagesRef.current.slice(entryIdsRef.current.length).filter(({ role }) => role === "user" || role === "assistant").length
+          : 0;
+        // The view on screen came from the cache a moment ago: the read then only has to say so.
+        const onScreen = options?.force && !navigationConfirmingRef.current && !added && messagesRef.current.length === entryIdsRef.current.length ? getSessionViewSnapshot(sid) : null;
+        const known = onScreen && onScreen.leafId === activeLeafIdRef.current && shownRevisionRef.current?.sid === sid && shownRevisionRef.current.revision === onScreen.revision ? onScreen : null;
+        const res = await fetch(sessionViewReadUrl(sid, options?.force, added ? HISTORY_PAGE_SIZE + added : undefined, known?.revision));
+        if (!isValidRead()) return { status: "stale" };
+        if (predatesRunEnd()) return await recoverOvertakenRead();
+        if (res.status === 404) {
+          if (!canPublishHistory()) return { status: "stale" };
+          historyAppliedReadRef.current = readSeq;
           ++historyWindowRef.current;
-          const next = { messages: view.context.messages, entryIds: view.context.entryIds ?? [] };
-          setMessageKeyAliases((aliases) => carryMessageKeys({ ...loaded, aliases }, next));
-          // The read has their entry ids in `entryIds`.
-          setLiveUserEntryIds(new Map());
-          messagesRef.current = next.messages;
-          entryIdsRef.current = next.entryIds;
-          setMessages(next.messages);
-          setEntryIds(next.entryIds);
-          applyHistoryCursor(view.context);
+          if (showLoading) {
+            dataRef.current = null;
+            activeLeafIdRef.current = null;
+            messagesRef.current = [];
+            entryIdsRef.current = [];
+            setData(null);
+            setActiveLeafId(null);
+            setMessages([]);
+            setEntryIds([]);
+            applyHistoryCursor({ oldestEntryId: null, hasMore: false, turnsBefore: 0 });
+            setError(null);
+            shownRevisionRef.current = null;
+          }
+          deleteSessionViewSnapshot(sid);
+          return { status: "missing" };
         }
-        // Tool-preset state is independent of the view cache: it must be applied
-        // on every read, cached window or not (#700).
-        sessionToolsPinnedRef.current = d.toolNames !== undefined;
-        setToolPresetState(d.toolNames !== undefined ? getPresetFromToolNames(d.toolNames) : CONFIGURED_TOOL_PRESET);
-        // Without the live state, the read's own reasoning level shows.
-        applySessionRead(liveSeq, includeState ? null : d.context.thinkingLevel);
-        setError(null);
-        const readSnapshot = preserveLoaded ? null : snapshotOfSessionRead(sid, view);
-        if (readSnapshot) setSessionViewSnapshot(readSnapshot);
+        if (!res.ok) {
+          // Above 500 a proxy says that the server behind it does not answer.
+          answered = res.status <= 500;
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const read = await res.json() as SessionData | UnchangedSessionRead;
+        const { unchanged, ...rest } = read as UnchangedSessionRead;
+        const d: SessionData = known && unchanged
+          ? { ...sessionDataOfSnapshot(sid, known), treeFormat: "summary", ...rest }
+          : read as SessionData;
+        answered = true;
+        if (!isValidRead()) return { status: "stale" };
+        // A run ended or another run began while this read was out: its snapshot
+        // is not the one to show, so read again when the caller still needs it.
+        if (predatesRunEnd() || !sameRun()) return await recoverOvertakenRead();
+        // Rebuilding the wrapper changes where the stream belongs even if a
+        // newer history read has already supplied the visible transcript.
         if (d.wrapperRebuilt) {
           closeEvents("rebuilt");
           maintainEventsConnected(sid);
         }
-      }
-
-      messagesLoaded = true;
-      if (afterRun && lastReadContextRef.current?.seq === readSeq && readSeq > deferredBashReadSeqRef.current) {
-        setPendingBash((pending) => (pending?.result ? null : pending));
-      }
-      if (showLoading) setLoading(false);
-      if (!includeState) return { status: "loaded", agentState: null };
-
-      try {
-        const usageRequestId = ++contextUsageRequestIdRef.current;
-        const stateRes = await fetch(`/api/sessions/${encodeURIComponent(sid)}/state`);
-        if (!stateRes.ok) throw new Error(`HTTP ${stateRes.status}`);
-        const agentState = await stateRes.json() as LoadedAgentState;
-        if (!isValidRead()) return { status: "stale" };
-        // Taken before the run's end, it would show that run as still going.
-        if (predatesRunEnd()) return await recoverOvertakenRead();
-        if (!sameRun()) return { status: "loaded", agentState: null };
-
-        const liveState = agentState.state;
-        applyLiveState(liveSeq, liveState);
-        if (liveState) {
-          applyLiveUsage(liveState, sid, runId, usageRequestId);
-          if (liveState.systemPrompt !== undefined) setSystemPrompt(liveState.systemPrompt ?? null);
-          applyExtensionDisplays(liveState);
-          if (liveState.queuedMessages !== undefined) setQueuedMessages(normalizeQueuedMessages(liveState.queuedMessages));
-          if (liveState.autoCompactionEnabled !== undefined) setAutoCompactionEnabled(liveState.autoCompactionEnabled ?? true);
-        } else if (!agentState.running) {
-          setQueuedMessages({ steering: [], followUp: [] });
+        if (!canPublishHistory() && lastReadContextRef.current?.seq !== historyAppliedReadRef.current) {
+          // A newer 404 beat this response; it cannot confirm a navigation.
+          return { status: "stale" };
         }
-        return { status: "loaded", agentState };
+        if (canPublishHistory()) {
+          const readContext = { sid, seq: readSeq, messages: d.context.messages, entryIds: d.context.entryIds ?? [] };
+          historyAppliedReadRef.current = readSeq;
+          lastReadContextRef.current = readContext;
+          // Freshness check: when the window on screen has the disk's revision,
+          // keep any history the user already paged in instead of collapsing back
+          // to the fresh 50-entry window. The state hooks then only need the
+          // server's tree/leaf/stats — never a history reset. With new entries it
+          // does collapse, so a chat left open does not grow with every run, but
+          // not under a reader who scrolled up: they would lose their place.
+          const cached = getSessionViewSnapshot(sid);
+          const shown = shownRevisionRef.current;
+          const sameRevision = Boolean(
+            d.snapshotRevision
+            && shown?.sid === sid
+            && shown.revision === d.snapshotRevision
+            && activeLeafIdRef.current === d.leafId
+            && entryIdsRef.current.length >= (d.context.entryIds ?? []).length,
+          );
+          const hasUnbackedMessages = messagesRef.current.length !== entryIdsRef.current.length;
+          const keepPendingBubble = sameRevision
+            && hasUnbackedMessages
+            && ((unconfirmedSendRef.current?.sid === sid && unconfirmedSendRef.current.runId === promptRunIdRef.current)
+              || optimisticUserMessageKeyRef.current !== null);
+          const revisionUnchanged = sameRevision && !hasUnbackedMessages;
+          shownRevisionRef.current = d.snapshotRevision ? { sid, revision: d.snapshotRevision } : null;
+          const loaded = {
+            messages: messagesRef.current,
+            entryIds: entryIdsRef.current,
+            oldestEntryId: historyCursorRef.current,
+            hasMore: hasEarlierMessagesRef.current,
+            turnsBefore: earlierTurnCountRef.current,
+          };
+          const preserveLoaded = revisionUnchanged || keepPendingBubble;
+          const view: SessionData = preserveLoaded
+            ? { ...d, context: { ...d.context, ...loaded } }
+            : preserveHistory ? { ...d, context: fromLoadedStart(d.context, loaded) } : d;
+          // An already outstanding summary can predate the edit's saved entry.
+          setLiveEditBranch((branch) => branch && branch.sid === sid && readSeq > branch.afterRead ? null : branch);
+          dataRef.current = view;
+          setData(view);
+          activeLeafIdRef.current = d.leafId;
+          setActiveLeafId(d.leafId);
+          if (revisionUnchanged) {
+            // Refresh the cached snapshot with the newest leaf/tree/stats while
+            // preserving the wider loaded window.
+            setSessionViewSnapshot({
+              sessionId: sid,
+              revision: d.snapshotRevision!,
+              ...(d.info?.id === sid ? { info: d.info } : cached?.info ? { info: cached.info } : {}),
+              messages: messagesRef.current,
+              entryIds: entryIdsRef.current,
+              leafId: d.leafId,
+              oldestEntryId: historyCursorRef.current,
+              hasMore: hasEarlierMessagesRef.current,
+              turnsBefore: earlierTurnCountRef.current,
+              summaryTree: d.treeFormat === "summary" ? d.tree : cached?.summaryTree,
+              ...(d.branchBook ? { branchBook: d.branchBook } : {}),
+              ...(d.labels ? { labels: d.labels } : {}),
+              thinkingLevel: d.context.thinkingLevel,
+              model: d.context.model,
+              stats: d.stats,
+              totalActiveMs: d.totalActiveMs,
+              loadedEntryIds: entryIdsRef.current,
+            });
+          } else if (!keepPendingBubble) {
+            ++historyWindowRef.current;
+            const next = { messages: view.context.messages, entryIds: view.context.entryIds ?? [] };
+            setMessageKeyAliases((aliases) => carryMessageKeys({ ...loaded, aliases }, next));
+            // The read has their entry ids in `entryIds`.
+            setLiveUserEntryIds(new Map());
+            messagesRef.current = next.messages;
+            entryIdsRef.current = next.entryIds;
+            setMessages(next.messages);
+            setEntryIds(next.entryIds);
+            applyHistoryCursor(view.context);
+          }
+          // Tool-preset state is independent of the view cache: it must be applied
+          // on every read, cached window or not (#700).
+          sessionToolsPinnedRef.current = d.toolNames !== undefined;
+          setToolPresetState(d.toolNames !== undefined ? getPresetFromToolNames(d.toolNames) : CONFIGURED_TOOL_PRESET);
+          // Without the live state, the read's own reasoning level shows.
+          applySessionRead(liveSeq, includeState ? null : d.context.thinkingLevel);
+          setError(null);
+          const readSnapshot = preserveLoaded ? null : snapshotOfSessionRead(sid, view);
+          if (readSnapshot) setSessionViewSnapshot(readSnapshot);
+        }
+
+        messagesLoaded = true;
+        if (afterRun && lastReadContextRef.current?.seq === readSeq && readSeq > deferredBashReadSeqRef.current) {
+          setPendingBash((pending) => (pending?.result ? null : pending));
+        }
+        setLoading(false);
+        if (!includeState) return { status: "loaded", agentState: null };
+
+        try {
+          const usageRequestId = ++contextUsageRequestIdRef.current;
+          const stateRes = await fetch(`/api/sessions/${encodeURIComponent(sid)}/state`);
+          if (!stateRes.ok) throw new Error(`HTTP ${stateRes.status}`);
+          const agentState = await stateRes.json() as LoadedAgentState;
+          if (!isValidRead()) return { status: "stale" };
+          // Taken before the run's end, it would show that run as still going.
+          if (predatesRunEnd()) return await recoverOvertakenRead();
+          if (!sameRun() || (lastReadStateRef.current?.sid === sid && lastReadStateRef.current.seq > readSeq)) {
+            return { status: "stale" };
+          }
+          lastReadStateRef.current = { sid, seq: readSeq };
+
+          const liveState = agentState.state;
+          applyLiveState(liveSeq, liveState);
+          if (liveState) {
+            applyLiveUsage(liveState, sid, runId, usageRequestId);
+            if (liveState.systemPrompt !== undefined) setSystemPrompt(liveState.systemPrompt ?? null);
+            applyExtensionDisplays(liveState);
+            if (liveState.queuedMessages !== undefined) setQueuedMessages(normalizeQueuedMessages(liveState.queuedMessages));
+            if (liveState.autoCompactionEnabled !== undefined) setAutoCompactionEnabled(liveState.autoCompactionEnabled ?? true);
+          } else if (!agentState.running) {
+            setQueuedMessages({ steering: [], followUp: [] });
+          }
+          return { status: "loaded", agentState };
+        } catch (e) {
+          if (predatesRunEnd()) return await recoverOvertakenRead();
+          if (!isValidRead()) return { status: "stale" };
+          console.error("Failed to load agent state:", e);
+          return { status: "loaded", agentState: null };
+        }
       } catch (e) {
         if (predatesRunEnd()) return await recoverOvertakenRead();
-        if (!isValidRead()) return { status: "stale" };
-        console.error("Failed to load agent state:", e);
-        return { status: "loaded", agentState: null };
+        if (!canPublishHistory()) return { status: "stale" };
+        // No answer (a page back before the network, a server restarting) says nothing about the
+        // session: the chat on screen stays, and is read again once the server can be reached. The
+        // error takes the chat's place only if Pi Web did answer, or while nothing is shown yet.
+        if (!answered && sessionIdRef.current === sid) readAgain(sid);
+        if (answered || (!dataRef.current && messagesRef.current.length === 0)) setError(String(e));
+        else console.error("Failed to read the session:", e);
+        return { status: "error" };
+      } finally {
+        if (showLoading && !messagesLoaded && isCurrentSession()) setLoading(false);
       }
-    } catch (e) {
-      if (predatesRunEnd()) return await recoverOvertakenRead();
-      if (!canPublishHistory()) return { status: "stale" };
-      // No answer (a page back before the network, a server restarting) says nothing about the
-      // session: the chat on screen stays, and is read again once the server can be reached. The
-      // error takes the chat's place only if Pi Web did answer, or while nothing is shown yet.
-      if (!answered && sessionIdRef.current === sid) readAgain(sid);
-      if (answered || (!dataRef.current && messagesRef.current.length === 0)) setError(String(e));
-      else console.error("Failed to read the session:", e);
-      return { status: "error" };
-    } finally {
-      if (showLoading && !messagesLoaded && isCurrentSession()) setLoading(false);
-    }
     })();
     loadFlightsRef.current.set(readSeq, {
       sid, force: Boolean(options?.force), includeState, sameRun, promise: flight,
@@ -1458,10 +1514,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       optimisticUserMessageKeyRef.current = null;
       optimisticUserMessageRef.current = null;
       const wasRunning = settleUiStage();
+      // The end came by no event: the reply just read says what the server's notification does.
+      const end: AgentEndInfo = { aborted: false, ...runNotice(messagesRef.current.at(-1)) };
       if (promptWasPending) {
-        notifyPromptStage(runId);
+        notifyPromptStage(runId, end);
       } else if (agentWasActive && wasRunning) {
-        onAgentEnd?.({ aborted: false });
+        onAgentEnd?.(end);
       }
       if (sid) scheduleEventStreamClose(sid);
     }
@@ -2096,6 +2154,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       case "extension_footer":
         applyExtensionDisplays({ extensionFooter: event.lines });
         break;
+      case "extension_editor_suggestion":
+        applyExtensionDisplays({ editorSuggestion: event.text });
+        break;
+      case "extension_displays":
+        applyExtensionDisplays(event);
+        break;
       case "extension_header":
         applyExtensionDisplays({ extensionHeader: event.lines });
         break;
@@ -2109,7 +2173,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [addNotice, applyExtensionDisplays, applyLiveState, applyLiveUsage, beginLiveStateRead, cancelEventStreamGrace, closeEvents, composerDraftKey, dispatch, extensionUiConnected, handleExtensionUiRequest, invalidateHistoryReads, loadSession, markPromptLanded, notifyPromptStage, onAgentEnd, onSessionEnded, onSessionForked, onToolEnd, opts.chatInputRef, onStreamOutput, refreshContextUsage, removeExtensionDialog, scheduleEventStreamClose, settleUiStage]);
   handleAgentEventRef.current = handleAgentEvent;
 
-  const handleSend = useCallback(async (message: string, images?: AttachedImage[]) => {
+  /** `branchFrom`: the user entry this prompt replaces, on a branch of its own. */
+  const handleSend = useCallback(async (message: string, images?: SubmittedImage[], branchFrom = editEntryId) => {
     abortHistoryEditRequest();
     const trimmedMessage = message.trim();
     if (!trimmedMessage && !images?.length) return;
@@ -2125,16 +2190,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       restoreSubmission(message, images, composerDraftKey);
       return;
     }
-    if (editEntryId) {
+    let submittingBranchId = expectedBranchId;
+    if (branchFrom) {
       // Navigate and prompt are two RPCs: a prompt rejected after navigating
       // keeps the new leaf until the server can apply both atomically.
-      const entryId = editEntryId;
       setEdit(null);
-      if (!(await handleNavigateRef.current?.(entryId))) {
-        setEdit(entryId);
+      if (!(await handleNavigateRef.current?.(branchFrom))) {
+        setEdit(branchFrom);
         restoreSubmission(message, images, composerDraftKey);
         return;
       }
+      submittingBranchId = dataRef.current?.branchBook?.current;
     }
     const isSlashCommandPrompt = !images?.length && trimmedMessage.startsWith("/");
 
@@ -2193,7 +2259,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
     // Broadcast deliveries can be transformed by extensions or originate
     // in another tab. Correlate edits by submission, not displayed text.
-    const editSubmissionId = editEntryId ? crypto.getRandomValues(new Uint32Array(4)).join("-") : undefined;
+    const tracksEditRoute = branchFrom && (editEntryId || expectedBranchId !== undefined);
+    const editSubmissionId = tracksEditRoute ? crypto.getRandomValues(new Uint32Array(4)).join("-") : undefined;
     let sentSessionId: string | null = null;
     let promptRequestStarted = false;
 
@@ -2234,7 +2301,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         editSubmissionRef.current = editSubmissionId;
         const queuedAck = await sendAgentCommand<{ queued?: boolean }>(session.id, {
           type: "prompt",
-          ...(editSubmissionId ? { editSubmissionId } : expectedBranchId !== undefined ? { expectedBranchId } : {}),
+          ...(editSubmissionId ? { editSubmissionId } : {}),
+          ...(submittingBranchId !== undefined ? { expectedBranchId: submittingBranchId } : {}),
           message,
           ...(piImages?.length ? { images: piImages } : {}),
         });
@@ -2306,6 +2374,43 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       dispatch({ type: "end" });
     }
   }, [abortHistoryEditRequest, isNew, newSessionCwd, newSessionModel, session, ensureNewSession, ensureEventsConnected, promoteNewSession, waitForPromptSettlement, addNotice, releaseUnconfirmedSend, cancelEventStreamGrace, closeEvents, composerDraftKey, dispatch, expectedBranchId, reconcileAgentState, restoreSubmission, editEntryId, setEdit, translate, setPendingModel, onPromptSent]);
+
+  const retryingRef = useRef(false);
+  /** Sends the last user message again as it was: "Edit from here" and Send in one step (#2466). */
+  const handleRetry = useCallback(async () => {
+    const index = messagesRef.current.findLastIndex((message) => message.role === "user");
+    const message = messagesRef.current[index];
+    const entryId = entryIdsRef.current[index];
+    if (message?.role !== "user" || !entryId || retryingRef.current) return;
+    const sid = sessionIdRef.current;
+    const window = historyWindowRef.current;
+    const run = promptRunIdRef.current;
+    const isCurrent = () => sid && sessionHookMountedRef.current && sessionIdRef.current === sid
+      && endedSessionRef.current !== sid && historyWindowRef.current === window
+      && !navigationWriteRef.current && navigationConfirmingRef.current === null
+      && promptRunIdRef.current === run && !agentRunningRef.current && !bashRunningRef.current && !isCompactingRef.current
+      && entryIdsRef.current[index] === entryId;
+    if (!isCurrent()) return;
+    abortHistoryEditRequest();
+    const request = new AbortController();
+    historyEditRequestRef.current = request;
+    retryingRef.current = true;
+    try {
+      let restored: UserMessage;
+      try {
+        restored = await restoreHistoryUploads(message, request.signal);
+      } catch {
+        if (!request.signal.aborted && isCurrent()) addNotice({ type: "error", message: translate("files.imageLoadFailed") });
+        return;
+      }
+      if (request.signal.aborted || !isCurrent()) return;
+      const text = getUserMessageText(restored);
+      await handleSend(skillExpansionToCommand(text) ?? text, getUserMessageDraftImages(restored), entryId);
+    } finally {
+      if (historyEditRequestRef.current === request) historyEditRequestRef.current = null;
+      retryingRef.current = false;
+    }
+  }, [abortHistoryEditRequest, addNotice, handleSend, translate]);
 
   const executeBash = useCallback(async (command: string, excludeFromContext: boolean) => {
     if (bashRunningRef.current) return;
@@ -2438,7 +2543,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       });
       const data = await res.json().catch(() => ({})) as { sessionId?: string; session?: SessionInfo; code?: string; error?: string };
       if (!res.ok || !data.sessionId || !data.session) {
-        const { key, params } = forkFailureMessage(data.code, data.error ?? `HTTP ${res.status}`);
+        const { key, params } = copyFailureMessage(data.code, data.error ?? `HTTP ${res.status}`);
         return translate(key, params);
       }
       const input = opts.chatInputRef?.current;
@@ -2450,11 +2555,39 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       onSessionForked?.(data.sessionId, data.session);
       return null;
     } catch (e) {
-      return translate("sidebar.forkFailed", { error: e instanceof Error ? e.message : String(e) });
+      return translate("sidebar.copyFailed", { error: e instanceof Error ? e.message : String(e) });
     }
   }, [onSessionForked, opts.chatInputRef, translate]);
   const canForkMissingCwd = Boolean(missingCwd) && !isNew && Boolean(session?.id)
     && session?.relation?.kind !== "subagent" && session?.relation?.kind !== "side";
+
+  /**
+   * The project was moved to `cwd`: its old path becomes a link there (POST
+   * /api/sessions/[id]/moved-folder), so every session of the project goes on
+   * under its own id (#2569). Resolves to an error to show, or null.
+   */
+  const linkMissingCwd = useCallback(async (cwd: string): Promise<string | null> => {
+    const sid = sessionIdRef.current;
+    if (!sid) return translate("sidebar.forkNotFound");
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/moved-folder`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cwd }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({})) as { code?: string; error?: string; path?: string };
+        const { key, params } = linkFolderFailureMessage(data, `HTTP ${res.status}`);
+        return translate(key, params);
+      }
+      onMissingFolderLinked?.();
+      return null;
+    } catch (e) {
+      return translate("chat.cwdMissingLinkFailed", { error: e instanceof Error ? e.message : String(e) });
+    }
+  }, [onMissingFolderLinked, translate]);
+  // A removed worktree was not moved: only Fork is for it.
+  const canLinkMissingCwd = canForkMissingCwd && !session?.isWorktree;
 
   const handleNavigate = useCallback(async (entryId: string, action?: BranchAction): Promise<boolean> => {
     let confirmedLeaf: string | undefined;
@@ -2854,7 +2987,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         }
       }
       clearSlashCommands();
-      applyExtensionDisplays({ extensionStatuses: [], extensionWidgets: [], extensionFooter: null, extensionHeader: null });
+      applyExtensionDisplays({ extensionStatuses: [], extensionWidgets: [], extensionFooter: null, extensionHeader: null, editorSuggestion: null });
       const liveSeq = beginLiveStateRead();
       const [state] = await Promise.all([
         sendAgentCommand<AgentStateResponse>(activeSessionId, { type: "get_state" }),
@@ -2924,32 +3057,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // settled history fields are restored — no streaming, queue, or run state —
   // and the background read below remains authoritative.
   const restoredFromCacheRef = useRef(false);
-  useLayoutEffect(() => {
+  const restoreCachedView = (cached: SessionViewSnapshot) => {
     if (!session) return;
-    sessionIdRef.current = session.id;
-    const cached = getSessionViewSnapshot(session.id);
-    if (!cached) return;
     restoredFromCacheRef.current = true;
     shownRevisionRef.current = { sid: session.id, revision: cached.revision };
-    setData({
-      sessionId: session.id,
-      filePath: "",
-      totalActiveMs: cached.totalActiveMs ?? 0,
-      tree: cached.summaryTree as SessionData["tree"],
-      leafId: cached.leafId,
-      branchBook: cached.branchBook,
-      ...(cached.labels ? { labels: cached.labels } : {}),
-      context: {
-        messages: cached.messages,
-        entryIds: cached.entryIds,
-        oldestEntryId: cached.oldestEntryId,
-        hasMore: cached.hasMore,
-        turnsBefore: cached.turnsBefore,
-        thinkingLevel: cached.thinkingLevel,
-        model: cached.model,
-      },
-      stats: cached.stats as SessionData["stats"],
-    });
+    const view = sessionDataOfSnapshot(session.id, cached);
+    dataRef.current = view;
+    setData(view);
     activeLeafIdRef.current = cached.leafId;
     messagesRef.current = cached.messages;
     entryIdsRef.current = cached.entryIds;
@@ -2959,21 +3073,47 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     applyHistoryCursor(cached);
     setError(null);
     setLoading(false);
+  };
+  useLayoutEffect(() => {
+    if (!session) return;
+    sessionIdRef.current = session.id;
+    const cached = getSessionViewSnapshot(session.id);
+    if (cached) restoreCachedView(cached);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Load session on mount
   useEffect(() => {
     sessionHookMountedRef.current = true;
+    let mounted = true;
     // Usage reads started before a remount are stale.
     contextUsageAppliedIdRef.current = contextUsageRequestIdRef.current;
     if (session) {
-      sessionIdRef.current = session.id;
-      loadSession(session.id, !restoredFromCacheRef.current, true, { force: true }).then((load) => {
-        applyLoadedAgentState(session.id, load.status === "loaded" ? load.agentState : null);
+      const sid = session.id;
+      sessionIdRef.current = sid;
+      const read = () => loadSession(sid, !restoredFromCacheRef.current, true, { force: true }).then((load) => {
+        applyLoadedAgentState(sid, load.status === "loaded" ? load.agentState : null);
       });
+      // A pick that stopped waiting for its prefetch (SELECT_WAIT_MS) leaves that read under way:
+      // its window shows when it lands, instead of downloading it again behind the forced read.
+      const flight = restoredFromCacheRef.current ? undefined : sessionViewFlight(sid);
+      if (flight) {
+        const window = historyWindowRef.current;
+        const run = promptRunIdRef.current;
+        void flight.then(() => {
+          if (!mounted || sessionIdRef.current !== sid || endedSessionRef.current === sid) return;
+          const landed = historyWindowRef.current === window && promptRunIdRef.current === run
+            && !restoredFromCacheRef.current && !dataRef.current && messagesRef.current.length === 0
+            ? getSessionViewSnapshot(sid) : null;
+          if (landed) restoreCachedView(landed);
+          void read();
+        });
+      } else {
+        void read();
+      }
     }
     return () => {
+      mounted = false;
       sessionHookMountedRef.current = false;
       const abandonedDraftKey = isNew ? newSessionDraftKey : null;
       if (abandonedDraftKey) {
@@ -2992,10 +3132,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const existing = getSessionViewSnapshot(sid);
         const entryIds = entryIdsRef.current;
         const coverable = !existing || snapshotCoversLoadedEntries(existing, entryIds);
-        if (coverable) {
+        // Coming back to the end of a long run takes the prefetch of its last page instead
+        // (runningWindowTooWide()). A reader further up keeps the pages they were in.
+        const tooWide = agentRunningRef.current && !isReadingHistoryRef.current?.()
+          && runningWindowTooWide(messagesRef.current);
+        const confirmedLeaf = !navigationWriteRef.current && navigationConfirmingRef.current === null
+          && currentData.leafId === activeLeafIdRef.current;
+        if (coverable && !tooWide && confirmedLeaf) {
           setSessionViewSnapshot({
             sessionId: sid,
             revision: currentData.snapshotRevision,
+            ...(currentData.info?.id === sid ? { info: currentData.info } : {}),
             messages: messagesRef.current,
             entryIds: entryIdsRef.current,
             leafId: activeLeafIdRef.current,
@@ -3074,12 +3221,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   return {
     // State
-    data, loading, error, activeLeafId, messages, activeToolResults, toolClocks, entryIds, messageKeys, liveUserEntryIds, historyCursor, historyWindowRef, hasEarlierMessages, earlierTurnCount, streamingStore,
-    agentRunning, modelNames, modelList, modelsListed, modelError, missingCwd, canForkMissingCwd, modelScopeWarnings, isModelScopeActive, allModelList, modelThinkingLevels, modelThinkingLevelMaps, newSessionModel, toolPreset, thinkingLevel,
+    data, loading, error, activeLeafId, messages, activeToolResults, toolClocks, entryIds, messageKeys, liveUserEntryIds, historyCursor, hasEarlierMessages, earlierTurnCount, streamingStore,
+    agentRunning, modelNames, modelList, modelsListed, modelError, missingCwd, canForkMissingCwd, canLinkMissingCwd, showReconnectNotice, modelScopeWarnings, isModelScopeActive, allModelList, modelThinkingLevels, modelThinkingLevelMaps, newSessionModel, toolPreset, thinkingLevel,
     retryInfo, contextUsage, systemPrompt, forkingEntryId,
     isCompacting, compactError, compactResult, currentModel, displayModel, modelSwitching, sessionStats, autoCompactionEnabled,
     slashCommands, slashCommandsLoading, queuedMessages,
-    notices, awaitsAnswer, extensionDialog, waitingExtensionDialogCount, waitingCustomUis, longLivedCustomUis, extensionStatuses, extensionWidgets, extensionFooter, extensionHeader, respondToExtensionUi, sendExtensionCustomInput, resizeExtensionCustomUi, resizeExtensionFooter,
+    notices, awaitsAnswer, extensionDialog, waitingExtensionDialogCount, waitingCustomUis, longLivedCustomUis, extensionStatuses, extensionWidgets, extensionFooter, extensionHeader, editorSuggestion, respondToExtensionUi, sendExtensionCustomInput, resizeExtensionCustomUi, resizeExtensionFooter, dismissEditorSuggestion,
     webCardWaits, webCardFallbacks, webCardsRevision, answerWebCard, messageWebCard, fallBackWebCard, commandSessionId,
     isAutoModelSelection: isNew && newSessionModel === null,
     isAutoThinkingSelection: isNew && newSessionThinkingLevel === null,
@@ -3089,9 +3236,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     isNew,
     editEntryId,
     // Refs
-    sessionIdRef, agentRunningRef,
+    sessionIdRef, agentRunningRef, historyWindowRef,
     // Actions
-    handleSend, handleAbort, startSideChat, handleFork, forkIntoCwd, handleNavigate, handleModelChange,
+    handleSend, handleRetry, handleAbort, startSideChat, handleFork, forkIntoCwd, linkMissingCwd, handleNavigate, handleModelChange,
     composerDraftKey, branchSwitchLocked, branchChanging, handleBranchAction,
     handleCompact, handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction,
     dismissCompactError,

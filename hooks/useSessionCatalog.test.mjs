@@ -14,7 +14,7 @@ const other = { id: "other", cwd: "/work/other", modified: "2026-12-02T00:00:00Z
 const ok = (sessions) => Response.json({ sessions, sessionListVersion: 1 });
 const failed = () => new Response(null, { status: 503 });
 
-async function runCatalog(t, { summary, next, initialSessionId = target.id }) {
+async function runCatalog(t, { summary, next, initialSessionId = target.id, initialSession = null }) {
   const document = Object.assign(new EventTarget(), { nodeType: 9, activeElement: null, visibilityState: "hidden" });
   const window = { document, HTMLIFrameElement: class {} };
   document.defaultView = window;
@@ -30,7 +30,7 @@ async function runCatalog(t, { summary, next, initialSessionId = target.id }) {
     requested.push(url);
     if (url === "/api/sessions?summary=1") return summary;
     if (url === "/api/agent/running") return Response.json({ sessionListVersion: 1 });
-    assert.match(url, /^\/api\/sessions(?:\?force=1)?$/);
+    assert.match(url, /^\/api\/sessions(?:\?.*)?$/);
     assert.ok(next.length, "unexpected additional catalog request");
     return next.shift();
   });
@@ -43,7 +43,7 @@ async function runCatalog(t, { summary, next, initialSessionId = target.id }) {
     const [selectedCwd, setSelectedCwd] = React.useState(null);
     const catalog = useSessionCatalog({ noteUiRevision: noop, initialSessionId });
     const restored = useInitialCatalogSelection({
-      ...catalog, selectedCwd, initialSessionId, setSelectedCwd, onSelectSession, onMissing,
+      ...catalog, selectedCwd, initialSessionId, initialSession, setSelectedCwd, onSelectSession, onMissing,
     });
     view = { ...catalog, selectedCwd, restored };
     return null;
@@ -96,7 +96,10 @@ test("a failed first summary preserves the deep link until the running poll reco
 
 test("a summary miss waits for a full list; a failed full read retries at the same version", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const app = await runCatalog(t, { summary: ok([other]), next: [failed(), ok([])] });
+  const app = await runCatalog(t, {
+    summary: Response.json({ sessions: [other], listToken: "summary", sessionListVersion: 1 }),
+    next: [failed(), Response.json({ sessions: [], removedSessionIds: [other.id], listToken: "full", sessionListVersion: 1 })],
+  });
   assert.equal(app.missing, 0);
   assert.equal(app.view.selectedCwd, null);
   assert.equal(app.onboarding, false);
@@ -104,7 +107,8 @@ test("a summary miss waits for a full list; a failed full read retries at the sa
   assert.equal(app.missing, 0);
   assert.match(app.view.error, /503/);
   await app.poll();
-  assert.deepEqual(app.requested, ["/api/sessions?summary=1", "/api/sessions?force=1", "/api/agent/running", "/api/sessions"]);
+  assert.deepEqual(app.requested, ["/api/sessions?summary=1", "/api/sessions?force=1&since=summary", "/api/agent/running", "/api/sessions?since=summary"]);
+  assert.deepEqual(app.view.listedCatalog, { sessions: [], summary: false });
   assert.equal(app.missing, 1);
   assert.equal(app.onboarding, true);
   assert.deepEqual(app.opened, []);
@@ -131,6 +135,37 @@ test("a summary hit opens immediately and detail hydration does not reopen it", 
   assert.equal(app.view.sessionDetailsLoaded, false);
   await app.hydrate();
   assert.equal(app.view.sessionDetailsLoaded, true);
+  assert.deepEqual(app.opened, [[target.id, true]]);
+  assert.equal(app.missing, 0);
+});
+
+test("a direct view hit opens the chat without waiting for the catalogue", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let finishSummary;
+  const app = await runCatalog(t, {
+    summary: new Promise((resolve) => { finishSummary = resolve; }),
+    initialSession: target,
+    next: [ok([other, target])],
+  });
+  assert.equal(app.view.loading, true);
+  assert.equal(app.view.listedCatalog, null);
+  assert.equal(app.view.selectedCwd, target.cwd);
+  assert.deepEqual(app.opened, [[target.id, true]]);
+  await React.act(async () => { finishSummary(ok([other])); });
+  await app.hydrate();
+  assert.deepEqual(app.opened, [[target.id, true]]);
+  assert.equal(app.missing, 0);
+});
+
+test("a linked row added by a delta restores against the full reconstructed list", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const app = await runCatalog(t, {
+    summary: Response.json({ sessions: [other], listToken: "summary", sessionListVersion: 1 }),
+    next: [Response.json({ sessions: [target], removedSessionIds: [], afterSessionIds: [other.id], listToken: "full", sessionListVersion: 1 })],
+  });
+  assert.deepEqual(app.opened, []);
+  await app.hydrate();
+  assert.deepEqual(app.view.listedCatalog, { sessions: [other, target], summary: false });
   assert.deepEqual(app.opened, [[target.id, true]]);
   assert.equal(app.missing, 0);
 });

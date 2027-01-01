@@ -54,13 +54,52 @@ export async function checkModelOrder(page) {
     await backToList();
   };
   try {
-    const showSidebar = page.getByRole("button", { name: "Show sidebar", exact: true });
-    if (await showSidebar.isVisible()) await showSidebar.click();
-    await page.getByRole("button", { name: "Settings", exact: true }).click();
-    const section = settings.getByRole("combobox", { name: "Settings", exact: true });
-    if (await section.isVisible()) await section.selectOption("models");
-    else await settings.getByRole("button", { name: "Models", exact: true }).click();
-    await modelRows.first().waitFor();
+    const openModels = async () => {
+      const showSidebar = page.getByRole("button", { name: "Show sidebar", exact: true });
+      if (await showSidebar.isVisible()) await showSidebar.click();
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      const section = settings.getByRole("combobox", { name: "Settings", exact: true });
+      if (await section.isVisible()) await section.selectOption("models");
+      else await settings.getByRole("button", { name: "Models", exact: true }).click();
+    };
+    await openModels();
+    // Every provider lists its models until it is folded (#2389); then it shows how many it has.
+    // The panel opens on the account provider the last check left it on.
+    const relayRow = settings.locator(".models-sidebar-provider-item").first();
+    await relayRow.waitFor();
+    assert.deepEqual(await labels(), ["Zulu", "alpha", "Model 10", "Model 2", "keep-last"]);
+    await relayRow.click();
+    await backToList();
+    const other = settings.locator(".models-sidebar-provider").filter({ hasText: "order-other" });
+    const fold = other.getByRole("button", { expanded: false });
+    await other.getByRole("button", { expanded: true }).click();
+    // The fold is kept when Settings opens again.
+    await settings.getByRole("button", { name: "Close", exact: true }).click();
+    await settings.waitFor({ state: "detached" });
+    await openModels();
+    await relayRow.waitFor();
+    assert.deepEqual(await labels(), ["Zulu", "alpha", "Model 10", "Model 2"]);
+    assert.equal(await other.innerText(), "order-other\n1");
+    assert.equal(await relayRow.getAttribute("aria-current"), "page");
+    // The chevron only folds: the selection stays, and a phone stays on the list.
+    await fold.click();
+    assert.equal(await other.innerText(), "order-other");
+    assert.equal(await relayRow.getAttribute("aria-current"), "page");
+    assert.equal(await relayRow.isVisible(), true);
+    await other.getByRole("button", { expanded: true }).click();
+    assert.deepEqual(await labels(), ["Zulu", "alpha", "Model 10", "Model 2"]);
+    // Folding a provider ends its selection mode, whose rows and Delete go with it.
+    await settings.getByRole("button", { name: "Select", exact: true }).click();
+    await settings.getByRole("button", { name: "Done", exact: true }).waitFor();
+    const relay = settings.locator(".models-sidebar-provider").first();
+    await relay.getByRole("button", { expanded: true }).click();
+    assert.deepEqual(await labels(), []);
+    // The row lists the models again, though its provider was selected all along.
+    await relayRow.click();
+    await backToList();
+    assert.deepEqual(await labels(), ["Zulu", "alpha", "Model 10", "Model 2"]);
+    assert.equal(await settings.getByRole("button", { name: "Done", exact: true }).count(), 0);
+    await fold.click();
     assert.deepEqual(await labels(), ["Zulu", "alpha", "Model 10", "Model 2", "keep-last"]);
     assert.equal(await settings.getByRole("button", { name: "Sort models by shown name (A–Z)", exact: true }).last().isDisabled(), true);
     await drag("alpha", "Zulu", false);
@@ -108,8 +147,20 @@ export async function checkModelOrder(page) {
     assert.equal(saved.providers["order-relay"].models.find((model) => model.id === "z-renamed").contextWindow, 123456);
     assert.deepEqual(saved.providers["order-other"], initial.providers["order-other"]);
     assert.deepEqual(resync.modelRenames, [{ from: "order-relay/z-id", to: "order-relay/z-renamed" }]);
+    // A provider id typed but not applied is renamed by Save; its models stay listed though another provider is selected by then.
+    await backToList();
+    await relayRow.click();
+    await field(/^Provider ID$/).fill("order-moved");
+    await backToList();
+    await other.locator(".models-sidebar-provider-item").click();
+    const renamed = page.waitForResponse((response) => response.url().endsWith("/api/models-config") && response.request().method() === "PUT");
+    await settings.getByRole("button", { name: "Save", exact: true }).click();
+    await renamed;
+    await backToList();
+    await settings.locator(".models-sidebar-provider-item").filter({ hasText: "order-moved" }).waitFor();
+    assert.equal((await labels()).includes("Aardvark"), true);
     await settings.getByRole("button", { name: "Close", exact: true }).click();
-    console.log("PASS: model drag and Alt+arrow moves, keyboard focus, one-shot A–Z, append order and rename-safe Save");
+    console.log("PASS: folded providers, model drag and Alt+arrow moves, keyboard focus, one-shot A–Z, append order and rename-safe Save");
   } finally {
     for (const route of routes) await page.unroute(route);
   }
