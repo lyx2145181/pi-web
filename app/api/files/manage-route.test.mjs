@@ -175,7 +175,8 @@ test("unregistered clone, linked worktree and bare repo folders cannot be moved 
   fs.mkdirSync(container);
   const clone = path.join(container, "clone");
   const worktree = path.join(container, "checkout");
-  const bare = path.join(container, "store");
+  // Keep the two refusal reasons independent of directory enumeration order.
+  const bare = path.join(root, "store");
   git(container, "clone", "--quiet", origin, clone);
   git(origin, "worktree", "add", "--quiet", "--detach", worktree);
   git(container, "clone", "--quiet", "--bare", origin, bare);
