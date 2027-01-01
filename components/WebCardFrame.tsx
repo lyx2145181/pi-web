@@ -69,7 +69,7 @@ function useAppTheme() {
 
 export type WebCardDismissHandler = (reason: WebCardDismissReason) => void;
 
-export function WebCardFrame({ title, loadModule, tool, props, requestId, fill = false, onDismissReady, onAnswer, onMessage, onFallBack, onFailed }: {
+export function WebCardFrame({ title, loadModule, tool, props, requestId, fill = false, onDismissReady, onAnswer, onMessage, onConnect, onFallBack, onFailed }: {
   /** The frame's accessible name: the tool's or the command card's. */
   title: string;
   /** Fetches the module; a new function loads it again. */
@@ -83,6 +83,8 @@ export function WebCardFrame({ title, loadModule, tool, props, requestId, fill =
   onDismissReady?: (handler: WebCardDismissHandler | null) => void;
   onAnswer: (requestId: string, value: unknown) => void;
   onMessage?: (requestId: string, message: unknown) => void;
+  /** The card opens its binary channel, whose end this port is; returns how to close it. */
+  onConnect?: (requestId: string, port: MessagePort) => () => void;
   onFallBack: (requestId: string) => void;
   /** The card could not run: its host shows what it would without it. */
   onFailed: () => void;
@@ -97,6 +99,7 @@ export function WebCardFrame({ title, loadModule, tool, props, requestId, fill =
   const [frameLoaded, setFrameLoaded] = useState(false);
   const failedRef = useRef(false);
   const initSentRef = useRef(false);
+  const closeChannelRef = useRef<(() => void) | null>(null);
   const shell = useMemo(() => webCardShellHtml({ fill }), [fill]);
 
   const snapshot: WebCardSnapshot = useMemo(() => ({
@@ -115,6 +118,8 @@ export function WebCardFrame({ title, loadModule, tool, props, requestId, fill =
   const fail = useCallback((reason: string) => {
     if (failedRef.current) return;
     failedRef.current = true;
+    closeChannelRef.current?.();
+    closeChannelRef.current = null;
     console.warn(`[pi-web] web card ${title} failed: ${reason}`);
     if (requestIdRef.current) onFallBack(requestIdRef.current);
     onFailed();
@@ -173,11 +178,31 @@ export function WebCardFrame({ title, loadModule, tool, props, requestId, fill =
           if (id) onMessage?.(id, message.message);
           break;
         }
+        case "pi-web-card:connect": {
+          const id = requestIdRef.current;
+          const port = event.ports[0];
+          if (!port) break;
+          // One at a time: each holds a connection of the few a browser opens to a host.
+          closeChannelRef.current?.();
+          closeChannelRef.current = null;
+          if (id && onConnect && !failedRef.current) closeChannelRef.current = onConnect(id, port);
+          else {
+            port.postMessage("close");
+            port.close();
+          }
+          break;
+        }
       }
     };
     window.addEventListener("message", onFrameMessage);
     return () => window.removeEventListener("message", onFrameMessage);
-  }, [fail, onAnswer, onMessage]);
+  }, [fail, onAnswer, onConnect, onMessage]);
+
+  // The frame goes with this component, and nothing in it can say so.
+  useEffect(() => () => {
+    closeChannelRef.current?.();
+    closeChannelRef.current = null;
+  }, []);
 
   useEffect(() => {
     if (ready) post({ type: "pi-web-card:update", card: snapshot });

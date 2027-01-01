@@ -12,6 +12,7 @@ const jiti = createJiti(import.meta.url, { tsconfigPaths: true, alias: { react: 
 const { renderHook } = await import(pathToFileURL(shimPath).href);
 const { useAgentSession } = await jiti.import("./useAgentSession.ts");
 const { deleteSessionViewSnapshot, getSessionViewSnapshot, setSessionViewSnapshot } = await jiti.import("@/lib/session-view-cache");
+const { prefetchSessionView } = await jiti.import("@/lib/session-view-prefetch");
 
 globalThis.document ??= Object.assign(new EventTarget(), { visibilityState: "visible" });
 globalThis.window ??= new EventTarget();
@@ -41,6 +42,8 @@ function setup() {
     leafId: null,
     hold: null,
     held: [],
+    /** The revision each read of the session said is on screen. */
+    reads: [],
   };
 
   const context = (slice, hasMore, turnsBefore) => ({
@@ -86,13 +89,16 @@ function setup() {
       const entries = branch(leafId);
       const start = Math.max(0, entries.length - 2);
       const ids = entries.map(([id]) => id).join(",");
-      return reply("session", {
-        sessionId: "A",
+      const known = url.searchParams.get("known");
+      server.reads.push(known);
+      if (known === `r:${ids}`) return reply("session", { sessionId: "A", unchanged: true, filePath: "/A.jsonl", leafId, snapshotRevision: known, toolNames: ["read"] });
+      return reply("session", {        sessionId: "A",
         filePath: "/A.jsonl",
         leafId,
         tree: [],
         treeFormat: "summary",
         snapshotRevision: `r:${ids}`,
+        branchBook: { routes: [], current: entries === server.branchEntries ? "branch" : "root", trunk: "root", previous: null, marks: [] },
         context: context(entries.slice(start), start > 0, start > 0 ? 1 : 0),
       });
     }
@@ -478,6 +484,68 @@ test("a late complete history read cannot overwrite the newly selected branch", 
   } finally {
     releaseBody?.();
     globalThis.fetch = serverFetch;
+    mounted?.hook.unmount();
+    env.cleanup();
+  }
+});
+
+test("coming back to a session names what is on screen, and is not sent it again", async () => {
+  const env = setup();
+  let first;
+  let second;
+  let third;
+  try {
+    first = await env.mount();
+    await pageOlder(first);
+    await first.flush();
+    first.hook.unmount();
+
+    second = await env.mount();
+    assert.deepEqual(env.server.reads, [null, "r:e1,e2,e3,e4"]);
+    assert.deepEqual(env.texts(second.hook), ["one", "two", "three", "four"]);
+    assert.deepEqual(second.hook.result.entryIds, ["e1", "e2", "e3", "e4"]);
+    assert.equal(second.hook.result.sessionStats?.sessionFile, "/A.jsonl", "what the cache does not hold comes with the short answer");
+    assert.equal(second.hook.result.data?.branchBook?.current, "root");
+    assert.equal(getSessionViewSnapshot("A")?.branchBook?.current, "root");
+    second.hook.unmount();
+
+    // A run went on elsewhere: the answer is whole again.
+    env.server.entries.push(["e5", user("five")]);
+    third = await env.mount();
+    assert.deepEqual(env.server.reads.slice(2), ["r:e1,e2,e3,e4"]);
+    assert.deepEqual(env.texts(third.hook), ["four", "five"]);
+  } finally {
+    third?.hook.unmount();
+    env.cleanup();
+  }
+});
+
+test("a late unchanged reply cannot restore the branch that was on screen at mount", async () => {
+  const env = setup();
+  let mounted;
+  try {
+    await prefetchSessionView("A");
+    assert.equal(getSessionViewSnapshot("A")?.branchBook?.current, "root");
+    env.server.hold = "session";
+    mounted = await env.mount();
+    assert.deepEqual(env.server.reads, [null, "r:e1,e2,e3,e4"]);
+    assert.equal(mounted.hook.result.data?.branchBook?.current, "root");
+
+    assert.equal(await mounted.hook.result.handleNavigate("b2"), true);
+    await mounted.flush();
+    const snapshot = getSessionViewSnapshot("A");
+    const window = mounted.hook.result.historyWindowRef.current;
+    assert.equal(snapshot?.branchBook?.current, "branch");
+    assert.equal(env.server.reads.at(-1), null, "navigation confirms with an authoritative full read");
+
+    env.release();
+    await mounted.flush();
+    assert.equal(mounted.hook.result.activeLeafId, "b2");
+    assert.equal(mounted.hook.result.data?.branchBook?.current, "branch");
+    assert.deepEqual(mounted.hook.result.entryIds, ["b1", "b2"]);
+    assert.equal(mounted.hook.result.historyWindowRef.current, window);
+    assert.deepEqual(getSessionViewSnapshot("A"), snapshot);
+  } finally {
     mounted?.hook.unmount();
     env.cleanup();
   }

@@ -17,7 +17,7 @@ export class FileManageError extends Error {
 }
 
 /** Check every filesystem component, not just those below a browsing grant. */
-function refuseGitPath(target: string): void {
+export function refuseGitPath(target: string): void {
   const absolute = path.resolve(target);
   // Use native filesystem rules. A drive or UNC server/share on Windows is
   // the volume root, not a directory entry.

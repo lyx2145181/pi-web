@@ -1,6 +1,6 @@
 # Pi Web
 
-[English](../README.md) | [日本語](./README.ja.md) | [Русский](./README.ru.md)
+[English](../README.md) | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [Русский](./README.ru.md)
 
 [pi 编程智能体](https://github.com/earendil-works/pi)的本地浏览器界面。Pi Web 与 pi 共用本机配置和会话文件，可在浏览器中查找和继续对话、运行智能体、配置模型与资源，并查看项目文件。
 
@@ -18,19 +18,16 @@
 - **项目文件工具**：浏览和上传文件、查看 Git Diff，并预览源码、Markdown、图片、音频、PDF 和 DOCX；文件变化后会自动刷新。
 - **Git worktree**：从侧边栏切换 checkout，同时把同一仓库不同 worktree 的会话归在一起。
 - **网页配置**：无需离开 Pi Web，即可管理 Provider 登录和 API Key、模型、模型测试、插件包及技能。
-- **英文、简体中文、繁体中文、韩文和俄文界面**：Pi Web 首次打开时跟随浏览器语言，也可在「设置 → 常规 → 语言」中切换语言。
+- **英文、简体中文、繁体中文、韩文、俄文、阿拉伯文和法文界面**：Pi Web 首次打开时跟随浏览器语言，也可在「设置 → 常规 → 语言」中切换语言。
 
 ## 快速开始
 
 ### 桌面版
 
-| | 下载 | 系统要求 |
-| --- | --- | --- |
-| **Mac** | [Apple 芯片](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-macos-arm64.zip) · [Intel](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-macos-x64.zip) | macOS 13.5 或更高 |
-| **Windows** | [x64](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-windows-x64.zip) · [Arm64](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-windows-arm64.zip) | Windows 10 或 11 |
-
-- **Mac**：打开 zip，把 **Pi Web** 拖进“应用程序”后打开。第一次打开时，到 系统设置 → 隐私与安全性 点一次**仍要打开**。详见 [Mac 版 Pi Web](./macos-app.zh-CN.md)。
-- **Windows**：把 zip 解压到一个长期存放的文件夹（不要放在 Program Files），运行 **Pi Web.exe**。如果 SmartScreen 提示“Windows 已保护你的电脑”，点**更多信息**，再点**仍要运行**，只需一次。详见 [Windows 版 Pi Web](./windows-app.zh-CN.md)。
+| | 下载 | 系统要求 | 注意事项 |
+| --- | --- | --- | --- |
+| **Mac** | [Apple 芯片](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-macos-arm64.zip) · [Intel](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-macos-x64.zip) | macOS 13.5 或更高 | 拖进“应用程序”再打开。首次打开被拦下时，到 系统设置 → 隐私与安全性 点**仍要打开**，或在终端运行 `xattr -dr com.apple.quarantine "/Applications/Pi Web.app"`。[详细说明](./macos-app.zh-CN.md) |
+| **Windows** | [x64](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-windows-x64.zip) · [Arm64](https://github.com/agegr/pi-web/releases/latest/download/Pi-Web-windows-arm64.zip) | Windows 10 或 11 | 解压到长期存放的文件夹，不要放在 Program Files。SmartScreen 提示时，点**更多信息** → **仍要运行**。[详细说明](./windows-app.zh-CN.md) |
 
 ### 通过 npm
 
@@ -98,7 +95,7 @@ PI_WEB_PASSWORD='足够长的随机密码' pi-web --hostname 0.0.0.0
 
 密码不会加密连接。要通过互联网访问，可以用桌面版的**手机远程访问**（测试版，[Mac](./macos-app.zh-CN.md#手机远程访问)、[Windows](./windows-app.zh-CN.md#手机远程访问)），或者用反向代理提供 HTTPS，或者用 VPN；使用反向代理时把代理的主机名加入 `PI_WEB_ALLOWED_HOSTS`。
 
-明文 HTTP 下浏览器最多只开六个连接，同时开着很多会话、终端或预览时请求会排队；见 [Serving Pi Web over HTTP/2](./http2.md)。
+在不支持 Shared Worker 的浏览器里（部分 Android 浏览器），明文 HTTP 下同时开着很多会话、终端或预览时请求会排队；见 [Serving Pi Web over HTTP/2](./http2.md)。
 
 ### Docker
 
@@ -131,16 +128,20 @@ npx @agegr/pi-web@latest
 - **和 pi 共用**：Pi Web 使用 pi 的 `~/.pi/agent`（或 `PI_CODING_AGENT_DIR`），会话、模型、设置和登录状态两边都一样。要共用会话，就把 Pi Web 运行在 pi 所在的地方：同一台机器、容器或 WSL。
 - **文件访问**：文件浏览器只显示 Pi Web 已知的项目文件夹，不能浏览整个磁盘。
 - **Git worktree**：见 [Pi Web 里的 Worktree](./worktrees.zh-CN.md)。
-- **扩展的网页卡片**：pi 扩展可以把它的工具调用和命令画成聊天里或侧边标签页里的卡片，在 pi CLI 里仍是原来的 TUI。装上两个示例，再开一个新会话，它会提示你试什么：
-
-  ```bash
-  pi install npm:@agegr/pi-ask-user
-  pi install npm:@agegr/pi-tic-tac-toe
-  ```
-
-  `/ask-user-demo` 让 agent 用卡片问你几道选择题；`/tic-tac-toe` 打开一个和 agent 对弈的棋盘。自己写一个：见 [Integration Hooks](./integrations.md#web-cards-for-extension-tools-and-commands)。
-- **pi 插件**：为 pi CLI 写的插件可以直接用。怎么安装、显示在哪里、和终端有什么区别，见 [在 Pi Web 里使用 pi 插件](./extensions.zh-CN.md)。
 - **集成接口**：嵌入 Pi Web 的应用可以替换会话行的右键菜单，服务端的 pi 扩展可以让会话不因空闲被关闭；见 [Integration Hooks](./integrations.md)。
+
+## 插件
+
+Pi Web 可以直接使用 [pi 的插件](./extensions.zh-CN.md)。除此之外，插件在这里还能做到比终端更多的事：在聊天里或侧边标签页里显示可以操作的[网页卡片](./integrations.md#web-cards-for-extension-tools-and-commands)。下面这些 Pi Web 自己的插件，展示了卡片能做什么：
+
+| 额外的能力 | 示例插件 | 功能 |
+| --- | --- | --- |
+| 工具调用变成聊天里可以操作的卡片 | [`npm:@agegr/pi-ask-user`](../examples/pi-ask-user/README.md) | AI 向你提选择题，可以先试 `/ask-user-demo` |
+| 你和 AI 在聊天旁边操作同一张卡片 | [`npm:@agegr/pi-tic-tac-toe`](../examples/pi-tic-tac-toe/README.md) | `/tic-tac-toe`：和 AI 下井字棋 |
+| 侧边标签页里的 3D 画面，实时跟随 AI 的状态 | [`npm:@agegr/pi-buddy`](../examples/pi-buddy/README.md) | `/buddy`：会对 AI 状态作出反应的 3D 机器人 |
+| 卡片里可以有实时画面、声音和触控操作 | [`npm:@agegr/pi-remote-desktop`](../examples/pi-remote-desktop/README.md) | `/desktop`：用手机查看和控制运行 Pi Web 的电脑（Mac 或 Windows） |
+
+安装时，在 **设置 › 插件** 里填表中的名称，或运行 `pi install <名称>`，再开一个新会话。
 
 ## 开发
 
@@ -157,7 +158,7 @@ node_modules/.bin/tsc --noEmit
 npm run lint
 ```
 
-日常开发时不要运行 `next build` 或 `npm run build`。它们会写入 `.next/`，可能干扰开发服务器；仅在发布流程中执行构建。
+`npm run build` 会替换 `.next/` 里的正式构建。如果这个目录里正运行着 `npm start` 的服务，不要执行它。
 
 开始做新功能之前，请先阅读[参与贡献](./CONTRIBUTING.zh-CN.md)，了解哪些改动在范围内以及提交 PR 前的检查项。
 

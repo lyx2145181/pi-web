@@ -73,7 +73,7 @@ test("the desktop bar's labels give way to their icons when the bar itself is to
   assert.match(css, /@container \(max-width: 879px\) \{\s*\.top-bar-label \{\s*display: none;\s*\}\s*\}/);
   assert.match(
     source,
-    /<div className="top-bar-actions" style=\{\{ flex: 1, minWidth: 0, height: "100%", display: "flex", alignItems: "stretch" \}\}>\s*\{renderProjectTrustWarning\(false\)\}\s*\{renderChatToolbarActions\(false\)\}\s*\{renderTopBarSessionTitle\(\)\}\s*\{renderDebugButton\(false\)\}\s*\{renderSessionStatsButton\(false\)\}\s*<\/div>/,
+    /<div className="top-bar-actions" style=\{\{ flex: 1, minWidth: 0, height: "100%", display: "flex", alignItems: "stretch" \}\}>\s*\{renderProjectTrustWarning\(false\)\}\s*\{renderChatToolbarActions\(false\)\}\s*\{renderTopBarSessionTitle\(\)\}\s*\{renderDebugButton\(false\)\}\s*<ToolbarStateView feed=\{toolbarFeed\}>\{\(state\) => renderSessionStatsButton\(false, state\)\}<\/ToolbarStateView>\s*<\/div>/,
   );
   // Every text label of a desktop button goes; the name stays in aria-label and title.
   const actions = body("renderChatToolbarActions", "const renderSessionStatsButton");
@@ -89,13 +89,17 @@ test("the desktop bar's labels give way to their icons when the bar itself is to
 
 test("the size container holds none of the bar's fixed panels, so they open where they did", () => {
   // A size container is the containing block of its `position: fixed` descendants. The branch
-  // panel is the BranchNavigator after the group, in both layouts; the group draws only its button.
+  // navigator and the personal branch panel both live after the group; it draws only the button.
   const actions = body("renderChatToolbarActions", "const renderSessionStatsButton");
-  assert.doesNotMatch(actions, /<BranchNavigator/);
-  assert.doesNotMatch(actions, /position: "fixed"/);
-  const group = source.slice(source.indexOf('<div className="top-bar-actions"'), source.indexOf("</div>", source.indexOf('<div className="top-bar-actions"')));
-  assert.doesNotMatch(group, /BranchNavigator|position: "fixed"/);
-  assert.match(source, /<\/div>\s*\)\}\s*\{!isMobile && renderMainFileToggle\(false\)\}\s*\{sessionHasBranches && \(\s*<BranchNavigator[^>]*containerRef=\{topBarRef\}/);
+  assert.doesNotMatch(actions, /<Branch(?:Navigator|Panel)|position: "fixed"/);
+  const groupStart = source.indexOf('<div className="top-bar-actions"');
+  const afterGroup = source.indexOf('</div>', groupStart);
+  assert.ok(groupStart >= 0 && afterGroup > groupStart);
+  assert.doesNotMatch(source.slice(groupStart, afterGroup), /BranchNavigator|BranchPanel|position: "fixed"/);
+  const panels = source.slice(afterGroup, source.indexOf('/* Top panel dropdown', afterGroup));
+  assert.match(panels, /^<\/div>\s*\)\}\s*\{!isMobile && renderMainFileToggle\(false\)\}\s*\{sessionHasBranches && \(\s*<ToolbarStateView feed=\{toolbarFeed\}>/);
+  assert.match(panels, /<BranchNavigator[^>]*containerRef=\{topBarRef\}/);
+  assert.match(panels, /className="branch-panel-host [^"]+" style=\{\{\s*position: "fixed", top: topPanelPos\.top, left: topPanelPos\.left,[\s\S]*?<BranchPanel\b/);
 });
 
 test("the desktop's usage figures give way whole, the context use last", () => {

@@ -30,6 +30,24 @@ export function readImageFile(file: Blob, mimeType: string): Promise<{ data: str
   });
 }
 
+/** Reads each file on its own, in order: one that cannot be read is named in `failed`, the others stay. */
+export async function readImageFiles(files: readonly File[], read = readImageFile): Promise<{
+  images: { file: File; data: string; mimeType: string }[];
+  failed: string[];
+}> {
+  const results = await Promise.all(files.map(async (file) => {
+    try {
+      return { file, ...await read(file, file.type) };
+    } catch {
+      return null;
+    }
+  }));
+  return {
+    images: results.filter((image) => image !== null),
+    failed: files.filter((_, index) => results[index] === null).map((file) => file.name),
+  };
+}
+
 export function imageToDraftImage(image: AttachedImage): ChatDraftImage {
   return { data: image.data, mimeType: image.mimeType };
 }
@@ -112,15 +130,15 @@ export interface DraftImageFiles {
   attachedImages: () => readonly AttachedImage[];
   isCurrentDraft: (draft: DraftImageBatch) => boolean;
   appendImages: (images: AttachedImage[]) => void;
+  onProgress: (pending: number, failed?: string[]) => void;
   read?: (file: Blob, mimeType: string) => Promise<{ data: string; mimeType: string }>;
   createPreviewUrl?: (file: Blob) => string;
 }
 
 /**
  * Reads image files for one draft and appends them only if that draft object
- * is still current. A read settling after a draft switch or unmount drops its
- * images and revokes their object URLs; its pending count belongs to the
- * captured draft object, never the current one.
+ * is still current. Stale reads do not create preview URLs or change the
+ * current draft's progress or failures.
  */
 export async function processDraftImageFiles({
   files,
@@ -129,6 +147,7 @@ export async function processDraftImageFiles({
   attachedImages,
   isCurrentDraft,
   appendImages,
+  onProgress,
   read = readImageFile,
   createPreviewUrl = (file) => URL.createObjectURL(file),
 }: DraftImageFiles): Promise<void> {
@@ -142,30 +161,19 @@ export async function processDraftImageFiles({
     .slice(0, remaining);
   if (!imageFiles.length) return;
   draft.pending += imageFiles.length;
+  onProgress(draft.pending);
+  let failed: string[] | undefined;
   try {
-    const results = await Promise.allSettled(imageFiles.map(async (file) => ({
-      ...await read(file, file.type),
-      previewUrl: createPreviewUrl(file),
-    })));
-    const loaded: AttachedImage[] = [];
-    let failure: { reason: unknown } | null = null;
-    for (const result of results) {
-      if (result.status === "fulfilled") loaded.push(result.value);
-      else if (!failure) failure = { reason: result.reason };
-    }
-    if (failure) {
-      loaded.forEach(revokeImagePreview);
-      throw failure.reason;
-    }
-    if (!isCurrentDraft(draft)) {
-      loaded.forEach(revokeImagePreview);
-      return;
-    }
-    const accepted = loaded.slice(0, Math.max(0, MAX_ATTACHED_IMAGES - attachedImages().length));
-    loaded.slice(accepted.length).forEach(revokeImagePreview);
+    const result = await readImageFiles(imageFiles, read);
+    if (!isCurrentDraft(draft)) return;
+    failed = result.failed;
+    const accepted = result.images
+      .slice(0, Math.max(0, MAX_ATTACHED_IMAGES - attachedImages().length))
+      .map(({ file, ...image }) => ({ ...image, previewUrl: createPreviewUrl(file) }));
     if (accepted.length) appendImages(accepted);
   } finally {
     draft.pending -= imageFiles.length;
+    if (isCurrentDraft(draft)) onProgress(draft.pending, failed);
   }
 }
 

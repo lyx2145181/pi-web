@@ -5,10 +5,12 @@ import { subagentExtensionFileKey, subagentExtensionOwner } from "@/lib/subagent
 import { addExplicitResources, readSubagentResourceCatalog } from "@/lib/subagent-resource-catalog";
 import { existsSync } from "fs";
 import { getAllowedFileRoots, isExistingFilePathAllowed } from "@/lib/file-access";
+import { getProjectTrustStatus } from "@/lib/project-trust";
 import {
   deleteSubagentProfile,
   listSubagentProfileSources,
   saveSubagentProfile,
+  setSubagentProfileEnabled,
   type SubagentProfile,
   type SubagentWritableScope,
 } from "@/lib/subagents";
@@ -38,7 +40,10 @@ function validateToggleScope(scope: unknown): SubagentWritableScope | "builtin" 
 export async function GET(req: Request) {
   try {
     const cwd = await validateCwd(new URL(req.url).searchParams.get("cwd"));
-    return NextResponse.json({ profiles: listSubagentProfileSources(cwd) });
+    return NextResponse.json({
+      profiles: listSubagentProfileSources(cwd),
+      projectResourcesLoaded: getProjectTrustStatus(cwd, getAgentDir()).trusted,
+    });
   } catch (error) {
     const message = errorMessage(error);
     return NextResponse.json({ error: message }, { status: message === "Access denied" ? 403 : 400 });
@@ -110,10 +115,7 @@ export async function PATCH(req: Request) {
       writeDisabledBuiltInSubagent(source.name, !body.enabled);
       return NextResponse.json({ profile: { ...source, enabled: body.enabled } });
     }
-    // The writer derives its target from cwd/scope/name, never from source.filePath.
-    // `source` already carries the local role capabilities (codeMode/loadMcp/mcpServers/
-    // skills/extensions/allowParentModelOverride), so a partial PATCH must not drop them.
-    return NextResponse.json({ profile: saveSubagentProfile(cwd, scope, { ...source, enabled: body.enabled }) });
+    return NextResponse.json({ profile: setSubagentProfileEnabled(cwd, scope, source, body.enabled) });
   } catch (error) {
     const message = errorMessage(error);
     return NextResponse.json({ error: message }, { status: message === "Access denied" ? 403 : 400 });

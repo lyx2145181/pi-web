@@ -281,7 +281,10 @@ test("live detail and state routes work without a persisted JSONL file", async (
   const sessionManager = {
     getHeader: () => ({ type: "session", id, cwd: "/tmp", timestamp }),
     getEntries: () => [entry],
+    getEntryCount: () => 1,
+    getEntry: (entryId) => (entryId === entry.id ? entry : undefined),
     getLeafId: () => entry.id,
+    getLeafEntry: () => entry,
     getTree: () => [],
     getSessionName: () => undefined,
     getSessionFile: () => `/tmp/pi-web-live-route-not-persisted-${process.pid}.jsonl`,
@@ -339,7 +342,10 @@ test("context route pages down through a search hit on the branch, and answers n
   const sessionManager = {
     getHeader: () => ({ type: "session", id, cwd: "/tmp", timestamp }),
     getEntries: () => entries,
+    getEntryCount: () => entries.length,
+    getEntry: (entryId) => entries.find((entry) => entry.id === entryId),
     getLeafId: () => "e1199",
+    getLeafEntry: () => entries[1199],
     getSessionFile: () => `/tmp/pi-web-live-route-not-persisted-${process.pid}.jsonl`,
   };
   globalThis.__piSessions = new Map([[id, {
@@ -359,14 +365,20 @@ test("context route pages down through a search hit on the branch, and answers n
       { params: Promise.resolve({ id }) },
     );
     assert.equal(response.status, 200);
-    return (await response.json()).context;
+    return response.json();
   };
 
-  const page = await read("before=e1150&through=e4");
+  const { context: page } = await read("before=e1150&through=e4");
   assert.ok(page.entryIds.includes("e4"));
   assert.equal(page.entryIds.at(-1), "e1149");
   assert.equal(page.messages.length, page.entryIds.length);
-  assert.equal(await read("before=e1150&through=elsewhere"), null);
+  assert.equal((await read("before=e1150&through=elsewhere")).context, null);
+
+  const entriesRead = t.mock.method(sessionManager, "getEntries");
+  assert.deepEqual(await read("leafId=e100&ancestor=e98"), { leafId: "e100", hasAncestor: true });
+  assert.deepEqual(await read("leafId=e100&ancestor=e101"), { leafId: "e100", hasAncestor: false });
+  assert.deepEqual(await read("leafId=elsewhere&ancestor=e98&before=e100"), { leafId: "elsewhere", hasAncestor: false });
+  assert.equal(entriesRead.mock.callCount(), 0, "ancestry does not build a page or read the whole tree");
 });
 
 test("session detail sends the first prompt as the title the list has, not whole", async (t) => {
@@ -407,7 +419,10 @@ test("session detail leaves compression to Next when the client accepts gzip", a
   const sessionManager = {
     getHeader: () => ({ type: "session", id, cwd: "/tmp", timestamp }),
     getEntries: () => [entry],
+    getEntryCount: () => 1,
+    getEntry: (entryId) => (entryId === entry.id ? entry : undefined),
     getLeafId: () => entry.id,
+    getLeafEntry: () => entry,
     getTree: () => [],
     getSessionName: () => undefined,
     getSessionFile: () => `/tmp/pi-web-live-route-encoding-${process.pid}.jsonl`,

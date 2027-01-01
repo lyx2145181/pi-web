@@ -1,7 +1,7 @@
 import { execFile } from "child_process";
 import { existsSync, mkdirSync, readFileSync, realpath, realpathSync } from "fs";
 import { access, lstat } from "fs/promises";
-import { basename, dirname, join, resolve } from "path";
+import { basename, dirname, join, normalize, resolve, sep } from "path";
 import { promisify } from "util";
 import { allowFileRoot } from "./allowed-roots";
 import { projectGitEnvironment } from "./git-environment";
@@ -45,9 +45,39 @@ declare global {
   var __piProjectCache: Map<string, { info: ProjectInfo; expiresAt: number }> | undefined;
   var __piProjectRefresh: Map<string, Promise<ProjectInfo>> | undefined;
   var __piProjectCacheGeneration: number | undefined;
+  var __piProjectResolveSlots: ProjectResolveSlots | undefined;
 }
 
 const PROJECT_CACHE_TTL_MS = 60_000;
+
+/**
+ * At most this many cwds resolve (run git) at once. A session list fans out
+ * over every project cwd and they all expire in the same minute: 59 cwds
+ * spawning git in one tick held the event loop over 100 ms (about 2 ms of
+ * synchronous spawn each). A lookup someone awaits (a cold cwd) takes the next
+ * free slot before the stale refreshes nobody waits for.
+ */
+const MAX_CONCURRENT_PROJECT_RESOLVES = 6;
+
+interface ProjectResolveSlots {
+  active: number;
+  awaited: Array<() => void>;
+  background: Array<() => void>;
+}
+
+async function withProjectResolveSlot<T>(awaited: boolean, run: () => Promise<T>): Promise<T> {
+  const slots = (globalThis.__piProjectResolveSlots ??= { active: 0, awaited: [], background: [] });
+  if (slots.active < MAX_CONCURRENT_PROJECT_RESOLVES) slots.active += 1;
+  else await new Promise<void>((start) => (awaited ? slots.awaited : slots.background).push(start));
+  try {
+    return await run();
+  } finally {
+    // The slot passes straight to the next waiter, so `active` counts it throughout.
+    const next = slots.awaited.shift() ?? slots.background.shift();
+    if (next) next();
+    else slots.active -= 1;
+  }
+}
 
 function getProjectCache(): Map<string, { info: ProjectInfo; expiresAt: number }> {
   if (!globalThis.__piProjectCache) globalThis.__piProjectCache = new Map();
@@ -190,12 +220,27 @@ async function inferRemovedWorktreeAsync(cwd: string): Promise<ProjectInfo | nul
   return projectRoot ? { projectRoot, branch: basename(cwd), isWorktree: true, isTopLevel: true } : null;
 }
 
-function removedWorktreeRepo(cwd: string): string | null {
-  const suffix = siblingWorktreeBaseSuffix();
-  if (!suffix) return null;
+function removedWorktreeRepo(cwd: string, suffix = siblingWorktreeBaseSuffix()): string | null {
+  if (suffix === null) return null;
   const parent = dirname(cwd);
-  if (!parent.endsWith(suffix)) return null;
-  return parent.slice(0, -suffix.length) || null;
+  // An empty normalized suffix means the checkout base is the repository
+  // itself, not that the configured layout is unavailable.
+  const repo = parent.slice(0, parent.length - suffix.length);
+  return repo && samePath(resolveWorktreeBaseDir(repo), parent) ? repo : null;
+}
+
+function hasRepositoryMarker(repoRoot: string): boolean {
+  // A bare clone has no `.git`; git takes HEAD, objects/ and refs/ for a git dir.
+  return existsSync(join(repoRoot, ".git"))
+    || ["HEAD", "objects", "refs"].every((name) => existsSync(join(repoRoot, name)));
+}
+
+/** A missing checkout slot must not be taken by a moved-project link, even
+ * when a nested layout is too ambiguous to infer a project for display. */
+export function isReservedWorktreePath(cwd: string): boolean {
+  const suffix = normalize(worktreeBaseSuffix());
+  const repo = removedWorktreeRepo(cwd, suffix.endsWith(sep) ? suffix.slice(0, -1) : suffix);
+  return repo !== null && hasRepositoryMarker(repo);
 }
 
 /**
@@ -218,11 +263,7 @@ function removedWorktreeRepo(cwd: string): string | null {
  */
 export function inferRemovedWorktree(cwd: string): ProjectInfo | null {
   const repoRoot = removedWorktreeRepo(cwd);
-  if (!repoRoot) return null;
-  // A bare clone has no `.git`; git takes HEAD, objects/ and refs/ for a git dir.
-  const isRepo = existsSync(join(repoRoot, ".git"))
-    || ["HEAD", "objects", "refs"].every((name) => existsSync(join(repoRoot, name)));
-  if (!isRepo) return null;
+  if (!repoRoot || !hasRepositoryMarker(repoRoot)) return null;
   return { projectRoot: realPathOrSelf(repoRoot), branch: basename(cwd), isWorktree: true, isTopLevel: true };
 }
 
@@ -233,7 +274,8 @@ export function inferRemovedWorktree(cwd: string): ProjectInfo | null {
  * that the stale value is still returned immediately while a background
  * refresh re-runs git; callers (chiefly the session list, which fans out over
  * every project cwd) therefore never wait on git subprocesses once a cwd has
- * been resolved once. Concurrent lookups for the same cwd, cold or stale, share one promise.
+ * been resolved once. Concurrent lookups for the same cwd, cold or stale, share one promise,
+ * and at most MAX_CONCURRENT_PROJECT_RESOLVES cwds run git at once.
  * add/removeWorktree invalidate eagerly via invalidateProjectCache().
  *
  * Transient git failures are the exception: the caller gets a cwd-only
@@ -246,7 +288,8 @@ export async function resolveProject(cwd: string, { fresh = false } = {}): Promi
   const now = Date.now();
   if (cached && cached.expiresAt > now) return cached.info;
 
-  const task = refreshProject(cwd);
+  const awaited = fresh || !cached;
+  const task = refreshProject(cwd, awaited);
   // File authorization must not reuse expired Git proof from display metadata.
   if (cached && !fresh) {
     void task.catch(() => undefined);
@@ -262,12 +305,12 @@ export async function resolveProject(cwd: string, { fresh = false } = {}): Promi
   }
 }
 
-function refreshProject(cwd: string): Promise<ProjectInfo> {
+function refreshProject(cwd: string, awaited: boolean): Promise<ProjectInfo> {
   const inflight = (globalThis.__piProjectRefresh ??= new Map<string, Promise<ProjectInfo>>());
   const current = inflight.get(cwd);
   if (current) return current;
   const generation = globalThis.__piProjectCacheGeneration ?? 0;
-  const task = resolveProjectUncached(cwd)
+  const task = withProjectResolveSlot(awaited, () => resolveProjectUncached(cwd))
     .then((info) => {
       if ((globalThis.__piProjectCacheGeneration ?? 0) === generation) {
         getProjectCache().set(cwd, { info, expiresAt: Date.now() + PROJECT_CACHE_TTL_MS });

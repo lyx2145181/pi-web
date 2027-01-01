@@ -131,7 +131,7 @@ test("a link is deleted itself, not its target", async () => {
   const root = fixture();
   const outside = fs.mkdtempSync(path.join(base, "outside-"));
   fs.writeFileSync(path.join(outside, "keep.txt"), "keep");
-  fs.symlinkSync(outside, path.join(root, "link"));
+  fs.symlinkSync(outside, path.join(root, "link"), "junction");
   assert.equal((await call(path.join(root, "link"), "delete")).status, 200);
   assert.equal(fs.existsSync(path.join(root, "link")), false);
   assert.equal(fs.readFileSync(path.join(outside, "keep.txt"), "utf8"), "keep");
@@ -175,7 +175,8 @@ test("unregistered clone, linked worktree and bare repo folders cannot be moved 
   fs.mkdirSync(container);
   const clone = path.join(container, "clone");
   const worktree = path.join(container, "checkout");
-  const bare = path.join(container, "store");
+  // Keep the two refusal reasons independent of directory enumeration order.
+  const bare = path.join(root, "store");
   git(container, "clone", "--quiet", origin, clone);
   git(origin, "worktree", "add", "--quiet", "--detach", worktree);
   git(container, "clone", "--quiet", "--bare", origin, bare);

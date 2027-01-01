@@ -99,13 +99,15 @@ test("profile PUT and PATCH keep local skill/extension selection and foreign fie
   t.after(() => rm(cwd, { recursive: true, force: true }));
   await mkdir(join(cwd, ".pi", "agents"), { recursive: true });
   const file = join(cwd, ".pi", "agents", "api-test-agent.md");
-  await writeFile(file, `---\nskills: review, audit\nload_skills: false\nextensions: custom-extension\nforeign: retain-me\n---\nPrompt`);
+  const original = "---\nskills: review, audit # dormant\nload_skills: false\nextensions: custom-extension\ntools: [read, ext:custom-extension/check]\nforeign: retain-me\nenabled: false # keep\n---\nPrompt";
+  await writeFile(file, original);
   // `load_skills: false` closes skills even with an authored list; PATCH must not widen it.
   let response = await PATCH(jsonRequest("PATCH", { cwd, scope: "project", name: "api-test-agent", enabled: true }));
   assert.equal(response.status, 200);
   let saved = (await response.json()).profile;
   assert.equal(saved.loadSkills, false);
   assert.deepEqual(saved.extensions, ["custom-extension"]);
+  assert.equal(await readFile(file, "utf8"), original.replace("enabled: false", "enabled: true"));
   // A save keeps the foreign key and the authored extensions list, and leaves the off switch.
   response = await PUT(jsonRequest("PUT", { cwd, scope: "project", profile: { ...saved, description: "Unrelated edit" } }));
   assert.equal(response.status, 200);
@@ -123,7 +125,7 @@ test("explicit owner edits merge without replacing dormant grants, legacy rules 
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const path = join(cwd, ".pi", "agents", "api-test-agent.md");
   await mkdir(join(cwd, ".pi", "agents"), { recursive: true });
-  await writeFile(path, "---\ntools: none, ext:plugin/old_tool\ndisallowed_tools: ext:plugin/denied\nextensions: plugin\nforeign: keep\n---\nPrompt");
+  await writeFile(path, "---\nname: api-test-agent\ntools: none, ext:plugin/old_tool\ndisallowed_tools: ext:plugin/denied\nextensions: plugin\nforeign: keep\nversion: 1.10 # external config\n---\nPrompt");
   const all = { owner: JSON.stringify(["file", join(cwd, "owner-1.ts")]), tools: "all" };
   const empty = { owner: JSON.stringify(["file", join(cwd, "owner-2.ts")]), tools: [] };
   const put = (extra = {}, overrides = {}) => PUT(jsonRequest("PUT", { cwd, scope: "project", profile: profile(overrides), ...extra }));
@@ -140,6 +142,8 @@ test("explicit owner edits merge without replacing dormant grants, legacy rules 
   assert.deepEqual((await list("grant-copy")).extensionToolGrants, [all, empty]);
   const copyFile = await readFile(join(cwd, ".pi", "agents", "grant-copy.md"), "utf8");
   assert.doesNotMatch(copyFile, /deleted_rule/);
+  assert.match(copyFile, /^name: grant-copy$/m);
+  assert.match(copyFile, /^version: 1\.10 # external config$/m);
   assert.equal((await put({}, stale)).status, 200);
   assert.doesNotMatch(await readFile(path, "utf8"), /deleted_rule/);
   assert.equal((await put({ extensionGrantEdits: [{ ...all, tools: ["old_tool"] }] })).status, 200);
@@ -254,14 +258,15 @@ test("profile PATCH retains codemode when toggling global and project profiles",
           assert.equal(saved.codeMode, expected);
           assert.equal(saved.enabled, enabled);
           const { data, rest } = parseFrontmatter(await readFile(file, "utf8"));
-          assert.equal(data.code_mode, expected);
+          assert.equal(data.code_mode, authored);
           assert.equal(data.enabled, enabled);
           assert.equal(data.foreign, "retain-me");
           assert.equal(data.isolation, "worktree");
           assert.equal(data.color, "teal");
           assert.equal(data.persist_session, true);
           assert.ok(String(data.tools).includes("ext:codegraph/search"));
-          assert.equal(data.extensions, true);
+          assert.equal(data.extensions, "all");
+          assert.equal(saved.extensions, true);
           assert.equal(rest.trim(), "Original prompt");
 
           const listed = await GET(new Request(`http://localhost/api/subagents/profiles?cwd=${encodeURIComponent(cwd)}`));
@@ -479,4 +484,29 @@ test("profiles route rejects missing paths, malformed profiles, and unsafe names
   response = await PATCH(jsonRequest("PATCH", { cwd, scope: "project", name: "api-test-agent" }));
   assert.equal(response.status, 400);
   assert.deepEqual(await response.json(), { error: "enabled required" });
+});
+
+test("profiles route reports whether project resources load for the folder's trust", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-web-subagent-route-trust-"));
+  allowFileRoot(cwd);
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  await mkdir(join(cwd, ".pi", "agents"), { recursive: true });
+  await writeFile(join(cwd, ".pi", "settings.json"), "{}");
+  await writeFile(join(cwd, ".pi", "agents", "explore.md"), "---\nname: Explore\ndescription: Project explorer\n---\nPrompt\n");
+
+  const { ProjectTrustStore } = await jiti.import("@earendil-works/pi-coding-agent");
+  const trustStore = new ProjectTrustStore(testAgentDir);
+
+  let response = await GET(new Request(`http://localhost/api/subagents/profiles?cwd=${encodeURIComponent(cwd)}`));
+  assert.equal(response.status, 200);
+  let body = await response.json();
+  assert.equal(body.projectResourcesLoaded, false);
+  assert.equal(body.profiles.some((item) => item.scope === "project" && item.name === "Explore"), true);
+
+  trustStore.set(cwd, true);
+  response = await GET(new Request(`http://localhost/api/subagents/profiles?cwd=${encodeURIComponent(cwd)}`));
+  assert.equal(response.status, 200);
+  body = await response.json();
+  assert.equal(body.projectResourcesLoaded, true);
 });

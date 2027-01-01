@@ -1,21 +1,9 @@
 import type { SessionTreeNode } from "./types";
 
-export const VISIBLE_PAGE_SIZE = 50;
+/** The user and assistant messages a read of the history's end holds (the session routes' own default). */
+export const HISTORY_PAGE_SIZE = 50;
 export const CHAT_SCROLL_TAIL_TOLERANCE = 8;
 export const CHAT_SCROLL_REATTACH_TOLERANCE = 96;
-
-export function getVisibleRenderWindow(totalCount: number, visibleCount: number): {
-  startIndex: number;
-  hasMore: boolean;
-} {
-  const clampedVisibleCount = Math.min(Math.max(visibleCount, 0), Math.max(totalCount, 0));
-  const startIndex = Math.max(0, totalCount - clampedVisibleCount);
-  return { startIndex, hasMore: startIndex > 0 };
-}
-
-export function getNextVisibleCount(currentVisibleCount: number, pageSize = VISIBLE_PAGE_SIZE): number {
-  return currentVisibleCount + pageSize;
-}
 
 export function captureScrollDistance(scrollHeight: number, scrollTop: number): number {
   return scrollHeight - scrollTop;
@@ -23,6 +11,42 @@ export function captureScrollDistance(scrollHeight: number, scrollTop: number): 
 
 export function restoreScrollTop(scrollHeight: number, savedDistance: number): number {
   return Math.max(0, scrollHeight - savedDistance);
+}
+
+/** A stretch of steps inside a running turn, whose rows are one level down (`components/TranscriptRows.tsx`). */
+export const TRANSCRIPT_STEPS_CLASS = "transcript-steps";
+
+/**
+ * The transcript's rows in order, those inside a stretch of steps with the rest.
+ * With `viewportTop`, a stretch that ends above the view is left out: measuring
+ * a row inside one that is skipped off screen lays the whole stretch out.
+ */
+function* transcriptRowElements(rows: Element, viewportTop = -Infinity): Generator<HTMLElement> {
+  for (const row of Array.from(rows.children) as HTMLElement[]) {
+    if (!row.classList.contains(TRANSCRIPT_STEPS_CLASS)) yield row;
+    else if (viewportTop === -Infinity || row.getBoundingClientRect().bottom > viewportTop + 1) yield* Array.from(row.children) as HTMLElement[];
+  }
+}
+
+/** The row of an entry, if it is on the page and not folded into its turn. */
+export function transcriptEntryRow(rows: Element, entryId: string): HTMLElement | undefined {
+  for (const row of transcriptRowElements(rows)) {
+    if (row.dataset.entryId === entryId) return row;
+  }
+  return undefined;
+}
+
+/** The entry rows and where they are, down to the first below the view's top: what a scroll position is read from. */
+export function transcriptScrollCandidates(rows: Element, viewportTop: number): { entryId: string; top: number; bottom: number }[] {
+  const candidates = [];
+  for (const row of transcriptRowElements(rows, viewportTop)) {
+    const { entryId } = row.dataset;
+    if (!entryId) continue;
+    const { top, bottom } = row.getBoundingClientRect();
+    candidates.push({ entryId, top, bottom });
+    if (top > viewportTop) break;
+  }
+  return candidates;
 }
 
 /**
@@ -47,21 +71,19 @@ export function captureScrollAnchor(container: ScrollContainer, rows: Element): 
   const fromTheBottom = { entryId: null, offset: 0, distance };
   if (isScrollAtTail(scrollTop, clientHeight, scrollHeight)) return fromTheBottom;
   const viewportTop = container.getBoundingClientRect().top;
-  for (const row of Array.from(rows.children)) {
-    const entryId = (row as HTMLElement).dataset.entryId;
-    if (!entryId) continue;
+  for (const row of transcriptRowElements(rows, viewportTop)) {
     const rect = row.getBoundingClientRect();
     if (rect.top >= viewportTop + clientHeight) break;
-    if (rect.bottom > viewportTop + 1) return { entryId, offset: rect.top - viewportTop, distance };
+    if (rect.bottom <= viewportTop + 1) continue;
+    const { entryId } = row.dataset;
+    if (entryId) return { entryId, offset: rect.top - viewportTop, distance };
   }
   return fromTheBottom;
 }
 
 /** Puts the reader back where they were: their entry row, else by the distance from the bottom. */
 export function restoreScrollAnchor(container: ScrollContainer, rows: Element, anchor: ScrollAnchor): void {
-  const row = anchor.entryId
-    ? Array.from(rows.children).find((child) => (child as HTMLElement).dataset.entryId === anchor.entryId)
-    : undefined;
+  const row = anchor.entryId ? transcriptEntryRow(rows, anchor.entryId) : undefined;
   if (row) {
     container.scrollTop = Math.max(
       0,
@@ -152,6 +174,26 @@ export function fromLoadedStart<W extends HistoryWindow>(read: W, loaded: Pick<W
   };
 }
 
+/** How many messages an older page put above the ones `shown`; 0 when anything else changed too. */
+export function messagesAddedAbove(
+  shown: Pick<HistoryWindow, "messages" | "entryIds">,
+  now: Pick<HistoryWindow, "messages" | "entryIds">,
+): number {
+  const added = now.entryIds.indexOf(shown.entryIds[0]);
+  return added > 0 && now.messages.length === added + shown.messages.length && now.messages.at(-1) === shown.messages.at(-1) ? added : 0;
+}
+
+/** Compare the committed slice, not the data waiting in a deferred render. */
+export function rowsArrivedAbove(
+  prev: { from: number; cursor: string | null; entryIds: readonly string[] },
+  next: { from: number; cursor: string | null; entryIds: readonly string[] },
+): boolean {
+  if (prev.entryIds.length <= prev.from) return false;
+  if (prev.cursor === next.cursor) return next.from < prev.from;
+  const previousFirst = prev.entryIds[prev.from];
+  return Boolean(previousFirst && next.entryIds.indexOf(previousFirst) > next.from);
+}
+
 interface SearchHistoryPosition {
   sid: string;
   leafId: string | null;
@@ -179,6 +221,20 @@ function descendsFrom(tree: readonly SessionTreeNode[], leaf: string, ancestor: 
   return false;
 }
 
+// A summary can omit the previous leaf's ID. Ask for ancestry only, not the
+// full tree or a display page that could reach far back just to prove it.
+async function confirmAncestor(sid: string, leafId: string, ancestor: string, signal: AbortSignal): Promise<boolean> {
+  try {
+    const query = new URLSearchParams({ leafId, ancestor });
+    const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/context?${query}`, { signal });
+    if (!response.ok) return false;
+    const proof = await response.json() as { leafId?: string; hasAncestor?: boolean };
+    return proof?.leafId === leafId && proof.hasAncestor === true;
+  } catch {
+    return false;
+  }
+}
+
 /** Undefined means invalidated, not a miss. Only a replacement on the same branch gets one retry. */
 export async function locateHistoryEntry(
   sid: string,
@@ -186,49 +242,48 @@ export async function locateHistoryEntry(
   readPosition: () => SearchHistoryPosition | undefined,
   load: (position: SearchHistoryPosition, before: string) => Promise<{ entryIds: readonly string[] } | undefined>,
   signal: AbortSignal,
-): Promise<{ window: number; entries: number } | null | undefined> {
+): Promise<{ window: number } | null | undefined> {
   const original = readPosition();
   if (!original || original.sid !== sid) return;
   let position = original;
   for (let attempt = 0; attempt < 2 && !signal.aborted; attempt++) {
-    if (position.entryIds.includes(entryId)) return { window: position.window, entries: position.entryIds.length };
+    if (position.entryIds.includes(entryId)) return { window: position.window };
     if (!position.before || !position.hasMore) return null;
     const page = await load(position, position.before);
-    const current = readPosition();
+    let current = readPosition();
     if (signal.aborted || !current || current.sid !== sid || current.navigation !== original.navigation) return;
-    if (current.leafId !== position.leafId) {
-      // A changed leaf is safe only when the new authoritative path extends
-      // the old leaf. Overlapping visible history alone can be a sibling fork.
-      if (current.window === position.window || !current.leafId || !position.leafId
-        || !current.tree || !descendsFrom(current.tree, current.leafId, position.leafId)) return;
-    }
     if (current.window === position.window) {
+      if (current.leafId !== position.leafId) return;
       return page?.entryIds.includes(entryId) || current.entryIds.includes(entryId)
-        ? { window: current.window, entries: current.entryIds.length }
+        ? { window: current.window }
         : null;
+    }
+    if (attempt !== 0) return;
+    const { leafId, window } = current;
+    const oldLeaf = position.leafId;
+    if (leafId !== oldLeaf) {
+      if (!leafId || !oldLeaf) return;
+      // The old leaf itself, not any shared prefix entry, establishes descent.
+      if (!current.entryIds.includes(oldLeaf) && !(current.tree && descendsFrom(current.tree, leafId, oldLeaf))) {
+        if (!await confirmAncestor(sid, leafId, oldLeaf, signal)) return;
+        current = readPosition();
+        if (signal.aborted || !current || current.sid !== sid || current.navigation !== original.navigation
+          || current.window !== window || current.leafId !== leafId) return;
+      }
     }
     position = current;
   }
 }
 
 type ScrollContainer = Pick<Element, "scrollHeight" | "scrollTop" | "clientHeight" | "getBoundingClientRect">;
-type RestoreAfter = { firstMessage: object } | { visibleCount: number } | { sideExpanded: true };
-type OwnedScrollAnchor = {
-  window: number;
-  container: ScrollContainer;
-  position: ScrollAnchor;
-  after: RestoreAfter | null;
-};
-
-/** Cursor, in-flight lock and scroll anchor all belong to the hook's history window. */
+/** The in-flight lock and cursor belong to the hook's history window. */
 export class ChatHistoryPaging {
   private loading: { window: number } | null = null;
   private requested: { window: number; before: string } | null = null;
-  private anchor: OwnedScrollAnchor | null = null;
 
-  readonly getWindow: () => number;
+  readonly getWindow: () => number | undefined;
 
-  constructor(getWindow: () => number) {
+  constructor(getWindow: () => number | undefined) {
     this.getWindow = getWindow;
   }
 
@@ -255,106 +310,37 @@ export class ChatHistoryPaging {
     if (this.requested?.window === window && this.requested.before !== cursor) this.requested = null;
   }
 
-  async loadPage<T>(
-    window: number,
-    before: string,
-    load: (onPrepend: (firstMessage: object) => void) => Promise<T>,
-    container?: ScrollContainer | null,
-    rows?: Element | null,
-  ): Promise<T | undefined> {
+  async loadPage<T>(window: number, before: string, load: () => Promise<T>): Promise<T | undefined> {
     if (!this.isCurrent(window)) return;
     const request = this.requested = { window, before };
-    const anchor = container ? this.capture(window, container, rows, null) : null;
     let context: T | undefined;
     try {
-      context = await load((firstMessage) => {
-        // The hook calls this only for an accepted, nonempty prepend, before scheduling its render.
-        if (anchor && this.anchor === anchor && this.requested === request && this.isCurrent(window)) {
-          anchor.after = { firstMessage };
-        }
-      });
+      context = await load();
       return context;
     } finally {
-      // Nothing landed: permit a retry, but do not clear a newer request for the same cursor.
+      // Nothing landed: permit a retry without clearing a newer request for the same cursor.
       if (!context && this.requested === request) this.requested = null;
-      if (anchor && this.anchor === anchor && (!context || !anchor.after || !this.isCurrent(window))) this.anchor = null;
     }
-  }
-
-  widen(window: number, container: ScrollContainer, visibleCount: number, rows?: Element | null): void {
-    this.capture(window, container, rows, { visibleCount });
-  }
-
-  revealSideHistory(window: number, container: ScrollContainer, rows: Element | null): void {
-    this.capture(window, container, rows, { sideExpanded: true });
-  }
-
-  private capture(window: number, container: ScrollContainer, rows: Element | null | undefined, after: RestoreAfter | null): OwnedScrollAnchor {
-    return this.anchor = { window, container, after, position: this.capturePosition(container, rows) };
-  }
-
-  private capturePosition(container: ScrollContainer, rows?: Element | null): ScrollAnchor {
-    return rows ? captureScrollAnchor(container, rows) : {
-      entryId: null, offset: 0, distance: captureScrollDistance(container.scrollHeight, container.scrollTop),
-    };
-  }
-
-  cancelAnchor(window: number): void {
-    if (this.anchor?.window === window) this.anchor = null;
-  }
-
-  track(container: ScrollContainer, rows?: Element | null): void {
-    const anchor = this.anchor;
-    if (anchor?.container === container && this.isCurrent(anchor.window) && !anchor.after) {
-      anchor.position = this.capturePosition(container, rows);
-    }
-  }
-
-  restore(container: ScrollContainer | null, visibleCount: number, messages: readonly object[], rows?: Element | null, sideExpanded = false): void {
-    const anchor = this.anchor;
-    if (!anchor) return;
-    if (anchor.container !== container || !this.isCurrent(anchor.window)) {
-      this.anchor = null;
-      return;
-    }
-    const after = anchor.after;
-    if (!after) return;
-    // Match the exact applied prepend, not an unrelated change in row count.
-    if ("firstMessage" in after) {
-      if (messages[0] !== after.firstMessage || visibleCount < messages.length) return;
-    } else if ("visibleCount" in after ? visibleCount < after.visibleCount : !sideExpanded) return;
-    this.anchor = null;
-    if (rows) restoreScrollAnchor(container, rows, anchor.position);
-    else container.scrollTop = restoreScrollTop(container.scrollHeight, anchor.position.distance);
   }
 }
 
 /** What the sentinel at the top of the message list acts on when it comes into view. */
 export interface HistorySentinelState {
-  container: ScrollContainer;
-  rows?: Element | null;
   paging: ChatHistoryPaging;
   window: number;
-  visibleCount: number;
   hasEarlierMessages: boolean;
   historyCursor: string | null | undefined;
   /** Read when the sentinel shows. */
   sessionId: () => string | null | undefined;
-  setVisibleCount: (update: (current: number) => number) => void;
   loadOlderPage: (sessionId: string, before: string) => Promise<unknown>;
 }
 
-/** The sentinel's IntersectionObserver report: widen the window, or load the next page of older messages. */
+/** The sentinel's IntersectionObserver report: load the next page of older messages. */
 export function onHistorySentinel(entries: readonly { isIntersecting: boolean }[], state: HistorySentinelState): void {
-  const { container, paging, window } = state;
-  if (!entries[0]?.isIntersecting || !paging.isCurrent(window) || paging.isLoading(window)) return;
-  if (!state.hasEarlierMessages) {
-    // Loaded messages can render as multiple rows. Widen the window, then
-    // renew the observer in case the sentinel stays in view.
-    paging.widen(window, container, getNextVisibleCount(state.visibleCount), state.rows);
-    state.setVisibleCount(getNextVisibleCount);
-    return;
-  }
+  const { paging, window } = state;
+  // A callback can carry several reports, oldest first. Only the last says
+  // whether the sentinel is in view now.
+  if (!entries[entries.length - 1]?.isIntersecting || !state.hasEarlierMessages || !paging.isCurrent(window)) return;
   const oldestId = state.historyCursor;
   if (!oldestId || paging.alreadyRequested(window, oldestId)) return;
   const sid = state.sessionId();

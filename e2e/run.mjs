@@ -21,6 +21,7 @@ import {
   largeStorageFixture,
 } from "./file-panel.mjs";
 import { cardModuleSource, checkExtensionDialogSizing, checkExtensionDialogs, extensionSource } from "./extension-dialog.mjs";
+import { checkEditorSuggestion, suggestionExtensionSource } from "./editor-suggestion.mjs";
 import { checkChatAppearance } from "./chat-appearance.mjs";
 import { checkChatBidi } from "./chat-bidi.mjs";
 import { checkComposerFastTyping, checkComposerFocus, checkComposerPageKeys } from "./composer-focus.mjs";
@@ -40,8 +41,11 @@ import { checkSessionSwipe } from "./session-swipe.mjs";
 import { checkProjectNavigation, checkWorktreeFileReading, createProjectNavigationFixtures } from "./project-navigation.mjs";
 import { checkDirectoryPicker, createDirectoryPickerFixtures } from "./directory-picker.mjs";
 import { checkMissingCwdFork, createMissingCwdForkFixtures } from "./missing-cwd-fork.mjs";
+import { checkCopyToProject } from "./copy-to-project.mjs";
+import { checkMissingCwdLink, createMissingCwdLinkFixtures } from "./missing-cwd-link.mjs";
 import { checkMissingCwdNewSession, createMissingCwdNewSessionFixtures } from "./missing-cwd-new-session.mjs";
 import { checkThemes } from "./themes.mjs";
+import { checkManyTabs } from "./many-tabs.mjs";
 import { checkBackButton } from "./back-button.mjs";
 import { checkPublishedPreviewId } from "./proxy-bypass.mjs";
 import { checkQuoteFilePreview, checkQuoteSelection } from "./quote-selection.mjs";
@@ -115,6 +119,7 @@ try {
   }));
   mkdirSync(join(agentDir, "extensions"));
   writeFileSync(join(agentDir, "extensions", "e2e-dialog.js"), extensionSource);
+  writeFileSync(join(agentDir, "extensions", "e2e-suggestion.js"), suggestionExtensionSource);
   mkdirSync(join(agentDir, "extensions", "e2e-web"));
   writeFileSync(join(agentDir, "extensions", "e2e-web", "card.js"), cardModuleSource);
   const longEntries = Array.from({ length: 5000 }, (_, i) =>
@@ -124,8 +129,11 @@ try {
   // Turns of user, assistant tool call, tool result, assistant answer: the
   // 50-entry tail starts at an assistant tool call, so the loaded page begins
   // with a Process details group that the landing merges into its turn.
-  const shapeEntries = [];
-  let shapeParent = null;
+  // Otherwise SDK startup appends missing settings and races the leaf check.
+  const shapeEntries = [
+    { type: "thinking_level_change", id: "shape-thinking", parentId: null, timestamp, thinkingLevel: "off" },
+  ];
+  let shapeParent = shapeEntries[0].id;
   let shapeId = 0;
   const shapeMessage = (role, content, extra = {}) => {
     const id = `sh${shapeId++}`;
@@ -144,6 +152,10 @@ try {
     });
     shapeMessage("assistant", [{ type: "text", text: shapeAnswer(i) }]);
   }
+  shapeEntries.push({
+    type: "custom", customType: "pi-web:branch:v1", id: "saved-shape", parentId: shapeParent, timestamp,
+    data: { kind: "mark", entryId: "sh11", name: "Early answer" },
+  });
   writeSession(SHAPE, shapeEntries);
   writeSession(LONG_CARDS, longCardsEntries(timestamp));
   writeSession(BRANCH, [
@@ -230,6 +242,7 @@ try {
   const projectNavigation = createProjectNavigationFixtures({ agentDir, sessionDir, timestamp });
   const directoryPicker = createDirectoryPickerFixtures(agentDir);
   const missingCwdFork = createMissingCwdForkFixtures({ agentDir, sessionDir, timestamp });
+  const missingCwdLink = createMissingCwdLinkFixtures({ agentDir, sessionDir, timestamp });
   const missingCwdNewSession = createMissingCwdNewSessionFixtures({ agentDir, sessionDir, timestamp });
 
   const probe = createServer();
@@ -279,7 +292,7 @@ try {
     const response = await fetch(`${base}/api/sessions`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
     if (response?.ok) {
       const { sessions } = await response.json();
-      assert.deepEqual(sessions.map((session) => session.id).sort(), [LONG, SHAPE, LONG_CARDS, BRANCH, RICH, COMPACTED, APPEND, CODE_BACKGROUND, projectNavigation.id, missingCwdFork.id, missingCwdFork.worktreeId, missingCwdFork.repoChatId, ...missingCwdNewSession.ids].sort());
+      assert.deepEqual(sessions.map((session) => session.id).sort(), [LONG, SHAPE, LONG_CARDS, BRANCH, RICH, COMPACTED, APPEND, CODE_BACKGROUND, projectNavigation.id, missingCwdFork.id, missingCwdFork.worktreeId, missingCwdFork.repoChatId, ...missingCwdLink.ids, ...missingCwdNewSession.ids].sort());
       break;
     }
     assert.ok(Date.now() < deadline, "Server readiness timed out; see server.log");
@@ -556,6 +569,31 @@ try {
     await page.screenshot({ path: join(artifacts, `history-${viewport.width}.png`) });
 
     if (viewport.width > 600) {
+      // A direct jump commits the wider page immediately. Clearing its target must
+      // not briefly put the deferred tail back and scroll the answer out of view.
+      await page.goto(`${base}/?session=${SHAPE}`, { waitUntil: "domcontentloaded" });
+      await page.getByText(shapeAnswer(39), { exact: true }).waitFor();
+      const answer = page.locator('[data-entry-id="sh11"] .branch-answer-body').first();
+      assert.equal(await answer.count(), 0);
+      const leaf = async () => (await api(`/api/sessions/${SHAPE}?tree=summary`)).leafId;
+      const originalLeaf = await leaf();
+      assert.equal(originalLeaf, "saved-shape");
+      await page.locator('[data-top-panel-button="branches"]:visible').click();
+      await page.locator('[data-node="mark:sh11"] .bp-name').dblclick();
+      await page.locator(".branch-location-hint").waitFor();
+      await answer.evaluate(async (body) => {
+        for (let frame = 0; frame < 12; frame++) {
+          await new Promise(requestAnimationFrame);
+          const rect = body.getBoundingClientRect();
+          const bottom = body.closest(".scrollbar-subtle")?.getBoundingClientRect().bottom;
+          const panel = document.querySelector(".branch-panel-host")?.getBoundingClientRect();
+          if (!body.isConnected || !bottom || rect.top < (panel?.bottom ?? 0) || rect.top >= bottom) {
+            throw new Error(`Located answer left the reading area at frame ${frame}: ${rect.top}`);
+          }
+        }
+      });
+      assert.equal(await leaf(), originalLeaf, "Locating a saved answer must not rewind the branch");
+      console.log("PASS: a saved answer outside the tail stays in view after the branch jump");
       await checkMinimapPreviewOpensAtReadingTurn(page, { url: `${base}/?session=${SHAPE}`, lastAnswer: shapeAnswer(39) });
     }
 
@@ -742,9 +780,19 @@ try {
     assert.equal(processText.split("E2E final reasoning").length - 1, 1);
     assert.ok(!(await finalMessage.last().innerText()).includes("E2E final reasoning"));
     await checkFoldsFromAnywhere(page, thinking.last(), { block: "[data-thinking]", what: "long thinking" });
-    // The only fence in there; its text is gone once folded.
+    // The only fence in there. Folded, it keeps its first three lines (#2244).
     const longFence = page.locator("[data-process-details] .markdown-code-block");
+    const longFenceLines = longFence.locator(".markdown-code-line");
+    const firstLineLeft = () => longFenceLines.first().locator(".markdown-code-line-text").evaluate((line) => line.getBoundingClientRect().left);
+    const openLeft = await firstLineLeft();
     await checkFoldsFromAnywhere(page, longFence.locator(".markdown-code-fold"), { block: ".markdown-code-block", what: "a long code block" });
+    assert.equal(await longFenceLines.count(), 3, "A folded code block must keep its first three lines");
+    assert.equal(await firstLineLeft(), openLeft, "Folding a code block must not move its text sideways");
+    const foldedFence = await longFence.evaluate((block) => ({
+      bottom: block.querySelector("pre").getBoundingClientRect().bottom,
+      lastLine: block.querySelector(".markdown-code-line:last-child").getBoundingClientRect().bottom,
+    }));
+    assert.ok(Math.abs(foldedFence.bottom - foldedFence.lastLine) <= 1, `A folded code block must end at its third line, got ${JSON.stringify(foldedFence)}`);
     await checkLongCards(page, { url: `${base}/?session=${LONG_CARDS}` });
     await page.goto(`${base}/?session=${RICH}`, { waitUntil: "domcontentloaded" });
     await page.getByRole("button", { name: /^Process details/ }).click();
@@ -877,6 +925,7 @@ try {
     await checkComposerFocus(page, { base, sessionId: RICH });
     await checkComposerFastTyping(page, { base, sessionId: RICH });
     await checkComposerPageKeys(page, { base, sessionId: LONG });
+    await checkEditorSuggestion(page, { base, sessionId: RICH });
     if (viewport.width > 600) {
       await page.goto(`${base}/?session=${RICH}`, { waitUntil: "domcontentloaded" });
       await page.locator(".markdown-code-block pre").waitFor();
@@ -935,10 +984,13 @@ try {
   await checkSessionSwipe({ browser, base, session: BRANCH });
   await checkDirectoryPicker({ browser, base, fixture: directoryPicker });
   await checkMissingCwdFork({ browser, base, artifacts, fixture: missingCwdFork, api, deleteSession });
+  await checkCopyToProject({ browser, base, artifacts, source: missingCwdFork.repoChatId, sourceCwd: missingCwdFork.repo, project, target: missingCwdFork.moved, api, deleteSession });
+  await checkMissingCwdLink({ browser, base, artifacts, fixture: missingCwdLink });
   await checkMissingCwdNewSession({ browser, base, artifacts, fixture: missingCwdNewSession, api });
   await checkPanelSizes({ browser, base, project });
   await checkRowButtonFocus({ browser, base, session: BRANCH });
   await checkSavedLayout({ browser, base, project, session: { id: BRANCH, text: "Active branch answer" } });
+  await checkManyTabs({ browser, base, session: { id: BRANCH, text: "Active branch answer" } });
   await checkThemes({ browser, base, artifacts });
   await checkQuoteSelection({ browser, base, session: { id: BRANCH, text: "Active branch answer" } });
   await checkQuoteFilePreview({ browser, base, project, sessionId: BRANCH });
