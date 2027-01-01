@@ -7,6 +7,8 @@ export interface BranchLayoutRow {
   entryLabels?: string[];
   kind: "shared" | "branch" | "tail" | "mark";
   depth: number;
+  parentRow?: number;
+  outgoing?: string;
   forks?: number;
   automatic?: boolean;
   handoff?: string;
@@ -147,19 +149,16 @@ export function layoutBranches(book: BranchBook, options: {
 export function timeline(visible: BranchLayoutRow[], book: BranchBook) {
   const points = new Map(visible.flatMap(row => row.mark ? [[row.mark.entryId, row] as const] : []));
   const events: { order: number; row: BranchLayoutRow; turn?: boolean }[] = [];
-  const lanes = new Map<string, number>();
   const byRoute = new Map<string, BranchLayoutRow[]>();
   for (const row of visible) {
     if (row.mark) continue;
     if (!byRoute.has(row.route.id)) byRoute.set(row.route.id, []);
     byRoute.get(row.route.id)!.push(row);
   }
-  if (byRoute.has(book.trunk)) lanes.set(book.trunk, 0);
   let fallback = 0;
   for (const route of book.routes) {
     const segments = byRoute.get(route.id);
     if (!segments) continue;
-    if (!lanes.has(route.id)) lanes.set(route.id, lanes.size);
     const start = route.startOrder ?? fallback;
     fallback += route.turns.length + 2;
     // A promoted trunk splits visibility, not history. Keep one route header
@@ -207,51 +206,188 @@ export function timeline(visible: BranchLayoutRow[], book: BranchBook) {
       if (!prev.handoff || !prev.entryId) prev.entryId = row.entryId;
       continue;
     }
-    rows.push({ ...row, depth: lanes.get(row.route.id)!, count: turn ? 1 : row.count });
+    if (row.handoff && prev?.route.id === row.handoff && !prev.hiddenBy && !row.hiddenBy) {
+      rows.push({ key: "sent:" + row.key, route: prev.route, outgoing: row.route.id, entryId: row.entryId, kind: "branch",
+        hiddenBy: null, depth: 0, count: 0, resumed: true, expandable: false, expanded: false });
+    }
+    rows.push({ ...row, depth: 0, count: turn ? 1 : row.count });
+  }
+  // Depth describes ancestry, not identity. Delayed forks travel between
+  // tracks, so even many siblings sharing a base can use the same lane.
+  const anchors = new Map<string, number>();
+  const headers = new Map<string, number>();
+  for (const [i, row] of rows.entries()) {
+    const { id, parentId, forkId } = row.route;
+    const first = headers.get(id);
+    if (first !== undefined) {
+      row.depth = rows[first].depth;
+    } else {
+      const parent = (forkId ? anchors.get(forkId) : undefined) ?? (parentId ? headers.get(parentId) : undefined);
+      row.parentRow = parent;
+      row.depth = id === book.trunk ? 0 : parent === undefined ? 1 : rows[parent].depth + 1;
+      headers.set(id, i);
+    }
+    if (row.mark) anchors.set(row.mark.entryId, i);
   }
   return rows;
 }
 
-export function branchWires(rows: readonly BranchLayoutRow[], selected: string) {
-  const last = new Map<string, number>();
-  const anchors = new Map<string, number>();
-  const forks = new Set<number>();
-  const paths: { lane: number; d: string; active: boolean; faint: boolean }[] = [];
-  const arrows: string[] = [];
-  // SVG units: 24 per track, 40 per row. CSS scales the whole graph, not
-  // individual offsets, to keep junctions aligned on narrow panels.
-  const x = (i: number) => 14 + rows[i].depth * 24;
-  const y = (i: number) => i * 40 + 20;
-  function line(i: number, d: string, faint = false) {
-    paths.push({ lane: rows[i].depth, d, active: rows[i].route.id === selected, faint });
-  }
-  for (const [i,row] of rows.entries()) {
-    const { id, forkId, parentId } = row.route;
-    const before = last.get(id);
-    if (before !== undefined) {
-      line(i, `M${x(i)} ${y(before)}V${y(i)}`, i > before + 1);
-    } else if (parentId) {
-      const p = forkId ? anchors.get(forkId) : undefined;
-      const parent = p ?? anchors.get("branch:" + parentId);
-      if (parent !== undefined) {
-        forks.add(parent);
-        const a = x(parent), b = x(i), v = y(parent) + 16, r = Math.sign(b-a)*7;
-        line(i, `M${a} ${v-7}Q${a} ${v} ${a+r} ${v}H${b-r}Q${b} ${v} ${b} ${v+7}V${y(i)}`);
+// A group consists of consecutive returns from *before* its first row.
+// Returning again starts a new group: its paths must not move prior arrivals.
+function routeReturns(rows: readonly BranchLayoutRow[]) {
+  const previous = new Map<string, number>();
+  const nodes = rows.map((row, i) => {
+    const before = previous.get(row.route.id);
+    previous.set(row.route.id, i);
+    return { lane: row.depth, y: 0, gap: 0, before, from: undefined as number | undefined, outer: 0, group: i };
+  });
+  const occupiedUntil: number[] = [];
+  for (let i = 0; i < nodes.length;) {
+    const group: { from: number; to: number }[] = [];
+    const first = i;
+    while (i < nodes.length) {
+      const from = nodes[i].before;
+      if (from === undefined || from >= first) break;
+      // A previously displaced parent also needs a bend back, even
+      // when all intervening activities belong to deeper children.
+      let interrupted = nodes[from].lane !== nodes[i].lane;
+      for (let j = from + 1; !interrupted && j < i; j++) {
+        interrupted = nodes[j].lane <= nodes[i].lane;
       }
+      if (!interrupted) break;
+      nodes[i].from = from;
+      group.push({ from, to: i++ });
+    }
+    if (!group.length) { i++; continue; }
+    // Later departures run inside. A route can reuse an inner landing
+    // only after its owner has arrived. Reserve the whole bend at its
+    // entrance, not along the already returned rows.
+    group.sort((a,b) => b.from - a.from);
+    let outer = 0;
+    const release = new Map<number, number>();
+    for (const [index, { from, to }] of group.entries()) {
+      const node = nodes[to];
+      for (let j = 0; j < index; j++) {
+        const inner = group[j].to;
+        if (inner <= to) continue;
+        // An inner route waiting for a vacant landing still occupies its
+        // outside lane, not its eventual destination (e.g. A B D C).
+        const occupied = (release.get(inner) ?? -1) >= to ? nodes[inner].outer : nodes[inner].lane;
+        node.lane = Math.max(node.lane, occupied + 1);
+      }
+      for (let j = 0; j < index; j++) {
+        const inner = group[j].to;
+        if (inner < to && nodes[inner].lane >= node.lane) release.set(to, Math.max(release.get(to) ?? -1, inner));
+      }
+      outer = Math.max(outer, nodes[from].lane, node.lane);
+      for (let j = from + 1; j < first; j++) outer = Math.max(outer, nodes[j].lane);
+      // A staggered interval can leave free tracks inside another bend.
+      while (occupiedUntil[outer + 1] > from) outer++;
+      node.group = first;
+      node.outer = ++outer;
+      occupiedUntil[outer] = to;
+    }
+  }
+  return nodes;
+}
+
+export function branchWires(rows: readonly BranchLayoutRow[]) {
+  const nodes = routeReturns(rows);
+  const paths: { id: string; d: string }[] = [];
+  const arrows: string[] = [];
+  const last = new Map<string, number>();
+  const forks = new Set<number>();
+  const buses = new Map<number, number>();
+  const busStarts: number[] = [];
+  const busSpans = new Map<number, { from: number; to: number }[]>();
+  const transferEnds: number[] = [];
+  // Children of one answer share a stem. Allocate half-lanes backwards
+  // from the last child to avoid merging unrelated historical forks.
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const p = rows[i].parentRow;
+    if (p === undefined || i === p + 1 || buses.has(p)) continue;
+    let slot = rows[p].depth;
+    while (busStarts[slot] < i) slot++;
+    busStarts[slot] = p;
+    if (!busSpans.has(slot)) busSpans.set(slot, []);
+    busSpans.get(slot)!.push({ from: p, to: i });
+    buses.set(p, slot + .5);
+  }
+  const x = (lane: number) => 16 + lane * 32;
+  const point = (i: number) => `${x(nodes[i].lane)} ${nodes[i].y}`;
+  let groupTop = 0;
+  let height = 0;
+  let depth = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const node = nodes[i];
+    const row = rows[i];
+    const id = row.route.id;
+    const before = last.get(id);
+    if (node.from !== undefined) {
+      if (node.group === i) groupTop = height - 4;
+      depth = Math.max(depth, node.outer);
+      const start = nodes[node.from];
+      const a = x(node.lane), b = x(node.outer);
+      // All slopes are parallel. Delay only enough to clear earlier
+      // arrivals on the same lane or further out, including mixed depths.
+      let top = Math.max(start.y + 44, groupTop + (node.outer - 1) * 5);
+      for (let j = node.group; j < i; j++) {
+        const prior = nodes[j];
+        if (prior.outer < node.outer && prior.lane >= node.lane) top = Math.max(top, prior.y + 16 - (b - x(prior.lane)));
+      }
+      const bottom = top + b - a;
+      node.gap = Math.max(0, bottom + 14 - (height + 20));
+      const leave = `M${point(node.from)} C${x(start.lane)} ${start.y+22} ${b} ${start.y+12} ${b} ${start.y+34}`;
+      const bend = `V${top-7} Q${b} ${top} ${b-7} ${top+7} L${a+7} ${bottom-7} Q${a} ${bottom} ${a} ${bottom+7}`;
+      paths.push({ id, d: `${leave} ${bend} V${height+node.gap+20}` });
+    } else if (before !== undefined) {
+      paths.push({ id, d: `M${point(before)} V${height+20}` });
+    }
+    depth = Math.max(depth, node.lane);
+    node.y = height + node.gap + 20;
+    height = node.y + 20;
+    const a = x(node.lane);
+    if (row.parentRow !== undefined) {
+      const p = nodes[row.parentRow];
+      forks.add(row.parentRow);
+      const b = x(p.lane), v = p.y + 15;
+      const bus = buses.get(row.parentRow);
+      const stem = bus === undefined ? a : x(bus);
+      const r = Math.sign(stem-b)*5;
+      let d = `M${b} ${v-9} Q${b} ${v} ${b+r} ${v} H${stem-r} Q${stem} ${v} ${stem} ${v+6}`;
+      if (bus !== undefined) {
+        depth = Math.max(depth, Math.ceil(bus));
+        const w = node.y-13, s = Math.sign(a-stem)*5;
+        d += ` V${w-6} Q${stem} ${w} ${stem+s} ${w} H${a-s} Q${a} ${w} ${a} ${w+5}`;
+      }
+      paths.push({ id, d: d + ` V${node.y}` });
     }
     const source = row.handoff ? last.get(row.handoff) : undefined;
     if (source !== undefined && !rows[source].hiddenBy && !row.hiddenBy) {
-      const a = x(source), b = x(i), v = y(i), dir = Math.sign(a-b);
-      arrows.push(`M${a} ${y(source)}C${a} ${v-15} ${b+dir*16} ${v-15} ${b+dir*6} ${v-5}m0 -7v7h${dir*7}`);
+      const origin = nodes[source];
+      const b = x(origin.lane);
+      if (source + 1 === i && a !== b) {
+        arrows.push(`M${point(source)} C${b} ${origin.y+24} ${a} ${node.y-24} ${a} ${node.y}`);
+      } else {
+        // A reused lane can contain unrelated siblings. Carry delayed
+        // transfers around the intervening nodes, not down their centres.
+        let lane = node.lane;
+        for (let j = source; j < i; j++) lane = Math.max(lane, nodes[j].lane);
+        while (transferEnds[lane] > source || busSpans.get(lane)?.some(span => span.from < i && span.to > source)) lane++;
+        transferEnds[lane] = i;
+        const side = x(lane + .5);
+        depth = Math.max(depth, lane + 1);
+        const r = Math.min(18, (node.y - origin.y) / 3);
+        arrows.push(`M${point(source)} C${b} ${origin.y+r} ${side} ${origin.y+6} ${side} ${origin.y+r} V${node.y-r} C${side} ${node.y-6} ${a} ${node.y-r} ${a} ${node.y}`);
+      }
     }
-    if (!last.has(id)) anchors.set("branch:" + id, i);
     last.set(id, i);
-    if (row.mark) anchors.set(row.mark.entryId, i);
   }
   for (const i of forks) {
-    if (last.get(rows[i].route.id) === i) line(i, `M${x(i)} ${y(i)}v28`);
+    const id = rows[i].route.id;
+    if (last.get(id) === i) paths.push({ id, d: `M${point(i)}v28` });
   }
-  return { paths: paths.sort((a, b) => Number(a.active)-Number(b.active)), arrows };
+  return { nodes, depth, height, paths, arrows };
 }
 
 export function branchMenuPosition(

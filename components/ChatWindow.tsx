@@ -508,19 +508,22 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
   const currentRoute = branchBook?.current;
   const branchSessionId = session?.id;
   const branchOpenRequest = useRef(0);
+  const reportBranchLocation = useCallback((entryId: string | null) => {
+    toolbarFeed.set({ branchLocatedEntry: entryId });
+  }, [toolbarFeed]);
   const locateNonce = useRef(0);
   const [branchLocation, setBranchLocation] = useState<BranchLocation | null>(null);
   const clearBranchLocation = useCallback(() => setBranchLocation(null), []);
-  const runBranchAction = useCallback(async (action: BranchAction) => {
+  const runBranchAction = useCallback(async (action: BranchAction, requestPanel: boolean) => {
     const ok = await handleBranchAction(action);
-    if (ok && (action.kind === "create" || action.kind === "switch")) {
+    if (requestPanel && ok && (action.kind === "create" || action.kind === "switch")) {
       toolbarFeed.set({ branchOpenRequest: ++branchOpenRequest.current });
     }
     return ok;
   }, [handleBranchAction, toolbarFeed]);
-  const actOnBranch = useCallback((action: BranchAction) => {
+  const actOnBranch = useCallback((action: BranchAction, requestPanel = true) => {
     if (action.kind === "create" || action.kind === "switch") clearBranchLocation();
-    return runBranchAction(action);
+    return runBranchAction(action, requestPanel);
   }, [clearBranchLocation, runBranchAction]);
   const locateBranchMark = useCallback((entryId: string) => {
     if (!branchBook || !branchSessionId) return;
@@ -539,7 +542,7 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
     setPendingScrollRestore(null);
     setBranchLocation({ sessionId: branchSessionId, routeId, entryId, nonce, confirmed: sameRoute });
     if (!sameRoute) {
-      void runBranchAction({ kind: "switch", id: routeId }).then((ok) => {
+      void runBranchAction({ kind: "switch", id: routeId }, false).then((ok) => {
         setBranchLocation((current) => current?.nonce === nonce ? (ok ? { ...current, confirmed: true } : null) : current);
       });
     }
@@ -573,8 +576,10 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
     };
   }, [branchBook, branchLabels, defaultNamesInChinese, branchChanging, branchSwitchLocked, actOnBranch, locateBranchMark, suggestBranchTitle]);
   useEffect(() => {
-    toolbarFeed.set({ branchControls });
-  }, [branchControls, toolbarFeed]);
+    // The toolbar actions already came from the panel. A slow branch write must not reopen
+    // it after the user dismissed it, or displace a different top panel opened meanwhile.
+    toolbarFeed.set({ branchControls: branchControls && { ...branchControls, act: (action) => actOnBranch(action, false) } });
+  }, [actOnBranch, branchControls, toolbarFeed]);
 
   const previousRoute = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
@@ -1368,7 +1373,7 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
   }
 
   return (
-    <BranchActionsProvider controls={branchControls} target={renderedBranchTarget} onClear={clearRenderedBranchTarget}>
+    <BranchActionsProvider controls={branchControls} target={renderedBranchTarget} onLocated={reportBranchLocation} onClear={clearRenderedBranchTarget}>
     <WebCardContext.Provider value={webCardContext}>
     <div
       ref={chatRootRef}

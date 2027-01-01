@@ -10,6 +10,7 @@ import { EntryLabelIcon } from "./EntryLabel";
 const icons = {
   branch: "M6 3v12M18 9a9 9 0 0 1-9 9M15 6a3 3 0 1 0 6 0 3 3 0 1 0-6 0M3 18a3 3 0 1 0 6 0 3 3 0 1 0-6 0",
   search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6", close: "M5 5l14 14M5 19 19 5",
+  pin: "M8 3h8l-1 6 3 3v2H6v-2l3-3-1-6zM12 14v7",
   mark: "M6 3h12v18l-6-4-6 4z", unmark: "M6 3h12v18l-6-4-6 4zM3 12h18",
   eye: "M2 12Q12 -3 22 12Q12 27 2 12Z M9 12a3 3 0 1 0 6 0 3 3 0 0 0-6 0",
   blind: "M3 3l18 18M4 7l-2 5q6 9 14 6M8 6q8-4 14 6l-3 4M9 9a4 4 0 0 0 6 6",
@@ -28,7 +29,13 @@ interface OpenActions { key: string; anchor: HTMLButtonElement }
 type HideAction = { kind: "hide"; id: string; value: boolean; after?: string };
 interface Undo { action: HideAction; name: string }
 
-export function BranchPanel({ controls, onClose }: { controls: BranchControls; onClose: () => void }) {
+export function BranchPanel({ controls, located, pinned, onTogglePin, onClose }: {
+  controls: BranchControls;
+  located?: string | null;
+  pinned: boolean;
+  onTogglePin: () => void;
+  onClose: () => void;
+}) {
   const { locale, t } = useI18n();
   const copy = branchPanelCopy(locale);
   const { book } = controls;
@@ -39,10 +46,11 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
   const [showHidden, setShowHidden] = useState(false);
   const [showRounds, setShowRounds] = useState(true);
   const [selection, setSelection] = useState<{ key: string; current: string } | null>(null);
+  const [preview, setPreview] = useState<string | null>(null);
+  const [lockedKey, setLockedKey] = useState<string | null>(null);
   const [fold, setFold] = useState<{ current: string; keys: ReadonlySet<string> }>(() => ({ current: book.current, keys: new Set() }));
   const [editor, setEditor] = useState<Editor | null>(null);
   const [actions, setActions] = useState<OpenActions | null>(null);
-  const [located, setLocated] = useState<string | null>(null);
   const [reflowed, setReflowed] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [undo, setUndo] = useState<Undo | null>(null);
@@ -51,6 +59,7 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
   const showLocked = controls.locked && !controls.changing && !pending;
   const panel = useRef<HTMLDivElement>(null);
   const tree = useRef<HTMLDivElement>(null);
+  const openingScroll = useRef<number | null>(null);
   const popup = useRef<HTMLDivElement>(null);
   const editorInput = useRef<HTMLInputElement>(null);
   const editOrigin = useRef<{ key: string; selector: string } | null>(null);
@@ -68,10 +77,18 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
   const picked = selection?.current === book.current ? rows.find(row => row.key === selection.key) : undefined;
   const selected = picked?.route.id ?? book.current;
   const displayedName = (row: BranchLayoutRow) => !showMarks && row.mark ? row.route.name : label(row);
-  const { paths, arrows } = useMemo(() => branchWires(rows, selected), [rows, selected]);
-  const depth = rows.reduce((max, row) => Math.max(max, row.depth), 0);
-  const graphWidth = 28 + depth * 24;
-  const color = (lane: number) => `var(--bp-c${lane % 6})`;
+  const { paths, arrows, nodes, depth, height } = useMemo(() => branchWires(rows), [rows]);
+  const routes = useMemo(() => new Map(book.routes.map((route, index) => [route.id, {
+    ...route, color: `var(--bp-c${index % 16})`,
+  }])), [book]);
+  const locateId = picked?.mark?.entryId ?? (picked?.route.id === book.current ? picked.entryId : undefined);
+  const actionName = picked?.outgoing && locateId ? routes.get(picked.outgoing)?.name : picked?.route.name;
+  const locked = !!picked && lockedKey === picked.key;
+  const focus = !locked && preview && rows.some(row => row.route.id === preview) ? preview : selected;
+  const chain = [];
+  for (let item = routes.get(focus); item; item = item.parentId ? routes.get(item.parentId) : undefined) chain.unshift(item);
+  const ancestry = new Set(chain.map(item => item.id));
+  const graphWidth = 32 * (depth + 1);
   const previous = book.routes.find(({ id }) => id === book.previous);
   const previousHidden = previous && hiddenBy(book, previous.id);
   const openRow = actions && rows.find((row) => row.key === actions.key);
@@ -108,7 +125,10 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
   // Subsequent switches can still reveal the active row without resetting the list.
   useLayoutEffect(() => {
     const scroll = tree.current;
-    if (scroll) scroll.scrollTop = scroll.scrollHeight;
+    if (scroll) {
+      scroll.scrollTop = scroll.scrollHeight;
+      openingScroll.current = scroll.scrollTop;
+    }
   }, []);
 
   useLayoutEffect(() => {
@@ -226,7 +246,8 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
   function switchTo(id: string) {
     if (id === book.current || blocked) return;
     setSelection(null);
-    setLocated(null);
+    setPreview(null);
+    setLockedKey(null);
     setReflowed(null);
     closeEditor();
     nextFocus.current = `current:${id}`;
@@ -236,7 +257,6 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
     if (blocked) return;
     closeActions(true);
     setReflowed(null);
-    setLocated(entryId);
     controls.locate(entryId);
   }
   async function suggest(row: BranchLayoutRow, initial?: string) {
@@ -262,6 +282,8 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
     else { suggestVersion.current++; setEditor({ key: row.key, value, busy: false }); }
   }
   function nameAction(row: BranchLayoutRow) {
+    setLockedKey(locked && picked === row ? null : row.key);
+    setPreview(null);
     setSelection({ key: row.key, current: book.current });
   }
 
@@ -277,7 +299,7 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
       {command("search", copy.locate, () => locate(mark.entryId))}
       {command("branch", copy.create, async () => {
         closeActions(true);
-        if (await act({ kind: "create", entryId: mark.entryId })) { setQuery(""); setLocated(null); closeEditor(); }
+        if (await act({ kind: "create", entryId: mark.entryId })) { setQuery(""); closeEditor(); }
       })}
       {command("pencil", row.automatic ? copy.add : copy.rename, () => begin(row, anchor))}
       {!row.automatic && command("magic", copy.suggestMark, () => begin(row, anchor, true))}
@@ -306,7 +328,7 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
     </>;
   }
 
-  return <div ref={panel} className="branch-panel" role="region" aria-labelledby={titleId} onKeyDown={(event) => {
+  return <div ref={panel} className="branch-panel" data-locating={located ? "" : undefined} role="region" aria-labelledby={titleId} onKeyDown={(event) => {
     if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing) return;
     event.preventDefault();
     event.stopPropagation();
@@ -320,21 +342,54 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
       <button type="button" className="bp-switch" aria-pressed={showRounds} aria-label={showRounds ? copy.hideRounds : copy.showRounds} title={showRounds ? copy.hideRounds : copy.showRounds} onClick={() => setShowRounds(!showRounds)}>#</button>
       <button type="button" className="bp-switch" aria-pressed={showMarks} aria-label={showMarks ? copy.hidePins : copy.showPins} title={showMarks ? copy.hidePins : copy.showPins} onClick={() => { closeEditor(); setShowMarks(!showMarks); }}><Icon name="mark" />{markCount}</button>
       <button type="button" className="bp-switch" aria-pressed={showHidden} aria-label={showHidden ? copy.hideHidden : copy.showHidden} title={showHidden ? copy.hideHidden : copy.showHidden} onClick={() => { closeEditor(); setShowHidden(!showHidden); }}><Icon name={showHidden ? "eye" : "blind"} />{hiddenCount}</button>
+      <button type="button" className="bp-panel-pin" aria-pressed={pinned} aria-label={copy.pinPanel}
+        title={pinned ? copy.unpinPanel : copy.pinPanel} onClick={onTogglePin}><Icon name="pin" /></button>
       <button type="button" title={copy.close} aria-label={copy.close} onClick={onClose}><Icon name="close" /></button>
     </div>
     <label className="bp-search"><Icon name="search" /><input type="search" value={query} aria-label={showMarks ? copy.searchMarks : copy.search} placeholder={showMarks ? copy.searchMarks : copy.search}
       onChange={(event) => { closeEditor(); closeActions(); setQuery(event.currentTarget.value); }} /></label>
     {error && <div className="bp-notice" role="status">{error}</div>}
-    <div className="bp-tree" ref={tree} onScroll={() => closeActions()}>
+    <div className="bp-trail" onPointerLeave={() => setPreview(null)}>
+      <span>{locked ? copy.lockedPath : copy.browse}</span>
+      {chain.map(item => <button type="button" key={item.id} title={item.name} onClick={() => {
+        const index = rows.findIndex(row => row.route.id === item.id);
+        const scroll = tree.current;
+        if (index < 0 || !scroll) return;
+        const row = rows[index];
+        setSelection({ key: row.key, current: book.current });
+        setLockedKey(row.key);
+        setPreview(null);
+        const target = scroll.querySelectorAll<HTMLElement>(".bp-row")[index];
+        scroll.scrollTop = target.offsetTop - scroll.clientHeight * .38;
+      }}><span className="bp-cut">{item.name}</span></button>)}
+    </div>
+    <div className="bp-tree" ref={tree} onPointerLeave={event => {
+      if (!(event.relatedTarget instanceof Element && event.relatedTarget.closest(".bp-trail"))) setPreview(null);
+    }} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setPreview(null); }}
+      onScroll={event => {
+        closeActions();
+        if (locked || !nodes.length) return;
+        const scroll = event.currentTarget;
+        const initial = openingScroll.current;
+        openingScroll.current = null;
+        if (initial === scroll.scrollTop) return;
+        const mid = (scroll.scrollTop + scroll.clientHeight * .45) * height / scroll.scrollHeight;
+        const index = nodes.findIndex(node => node.y >= mid);
+        setPreview((rows[index] ?? rows.at(-1))?.route.id ?? null);
+      }}>
       {rows.length === 0 ? <div className="bp-notice">{copy.empty}</div> : <div className="bp-routes" style={{ "--bp-depth": depth } as CSSProperties}>
-        <svg className="bp-wires" viewBox={`0 0 ${graphWidth} ${rows.length * 40}`} preserveAspectRatio="none" aria-hidden="true">
-          {paths.map(({ lane, d, active, faint }, i) =>
-            <path key={i} stroke={color(lane)} className={active ? "bp-wire-active" : faint ? "bp-faint" : "bp-wire"} d={d} />)}
+        <svg className="bp-wires" viewBox={`0 0 ${graphWidth} ${height}`} preserveAspectRatio="none" aria-hidden="true">
+          {[...paths].sort((a, b) => Number(a.id === focus) - Number(b.id === focus)).map(({ id, d }, i) =>
+            <path key={i} stroke={routes.get(id)?.color} className={id === focus ? "bp-wire-active" : ancestry.has(id) ? "bp-wire" : "bp-faint"} d={d} />)}
           {arrows.map((d,i) => <path key={i} className="bp-handoff" d={d} />)}
         </svg>
-        {rows.map((row) => {
+        {rows.map((row, index) => {
           const { route, mark, kind, key } = row;
+          const node = nodes[index];
           const name = displayedName(row);
+          const caption = row.outgoing ? `${copy.sent} ${routes.get(row.outgoing)?.name}`
+            : row.handoff ? `${name} · ${copy.received} ${routes.get(row.handoff)?.name}`
+            : row.resumed ? `${copy.resume} · ${name}` : name;
           const shared = kind === "shared";
           const active = key === activeKey;
           const ghost = !!row.hiddenBy;
@@ -345,8 +400,13 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
           const renameLabel = `${row.automatic ? copy.add : copy.rename}: ${name}`;
           const manage = `${copy.manage}: ${name}`;
           const isEditing = editing?.key === key;
-          return <div key={key} data-node={key} style={{ "--bp-d": row.depth, "--bp-color": color(row.depth) } as CSSProperties}
-            className={["bp-row", shared && "bp-shared", active && "bp-active", mark && "bp-point", row.forks && "bp-fork", picked === row && "bp-picked", ghost && "bp-ghost", mark?.entryId === located && mark && "bp-located", reflowed === route.id && !shared && !mark && "bp-reflowed"].filter(Boolean).join(" ")}
+          return <div key={key} data-node={key} style={{ "--bp-d": node.lane, "--bp-color": routes.get(route.id)?.color,
+              marginTop: node.gap ? `calc(var(--bp-height) * ${node.gap / 40})` : undefined } as CSSProperties}
+            onPointerEnter={event => { if (!locked && event.pointerType === "mouse") setPreview(route.id); }}
+            onFocus={event => { if (!locked && event.target.matches(":focus-visible")) setPreview(route.id); }}
+            className={["bp-row", route.id === focus && "bp-focus",
+              !active && !ancestry.has(route.id) && route.parentId !== focus && row.handoff !== focus && row.outgoing !== focus && "bp-muted",
+              row.outgoing && "bp-out", !mark && !row.outgoing && !row.handoff && (row.resumed ? "bp-resume" : "bp-start"), shared && "bp-shared", active && "bp-active", mark && "bp-point", row.forks && "bp-fork", picked === row && "bp-picked", ghost && "bp-ghost", mark?.entryId === located && mark && "bp-located", reflowed === route.id && !shared && !mark && "bp-reflowed"].filter(Boolean).join(" ")}
             onDoubleClick={(event) => {
               if (isEditing || readOnly) return;
               if (event.target instanceof Element && event.target.closest("button:not(.bp-name),input,form")) return;
@@ -367,11 +427,10 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
               <button type="submit" aria-label={copy.save} title={copy.save} disabled={blocked || !editing.value.trim()}><Icon name="yes" /></button>
               <button type="button" aria-label={copy.cancel} title={copy.cancel} disabled={pending} onClick={() => closeEditor(true)}><Icon name="close" /></button>
             </form> : <>
-              <button type="button" className="bp-name" disabled={readOnly} title={ghost ? copy.restoreFirst : name}
+              <button type="button" className="bp-name" disabled={readOnly} title={ghost ? copy.restoreFirst : caption}
                 aria-pressed={picked === row} aria-current={active ? "true" : undefined} onClick={() => nameAction(row)}>
-                <span className="bp-cut">{name}</span>
+                <span className="bp-cut">{caption}</span>
                 {row.forks && <small>{copy.fork}{row.forks > 1 && ` ×${row.forks}`}</small>}
-                {row.handoff && <small className="bp-gift">{copy.handoff}</small>}
               </button>
               {!!row.entryLabels?.length && <span className="bp-entry-labels" data-entry-label="">
                 {row.entryLabels.map((text, index) => <span key={index} className="bp-entry-label" title={t("chat.entryLabel", { label: text })}>
@@ -386,7 +445,7 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
               {!shared && !mark && !row.resumed && route.id === book.trunk && <span className="bp-spine">{copy.trunk}</span>}
               {active && <span className="bp-badge">{copy.current}</span>}
               {!shared && !ghost && !row.resumed && <button type="button" className="bp-pencil" aria-label={renameLabel} title={renameLabel} disabled={blocked} onClick={(event) => begin(row, event.currentTarget)}><Icon name="pencil" /></button>}
-              {!shared && !(mark && ghost) && <button type="button" className="bp-dots" aria-label={manage} title={manage} aria-expanded={openRow?.key === key}
+              {!shared && !row.outgoing && !(mark && ghost) && <button type="button" className="bp-dots" aria-label={manage} title={manage} aria-expanded={openRow?.key === key}
                 aria-controls={openRow?.key === key ? actionsId : undefined} disabled={blocked} onClick={(event) => setActions(openRow?.key === key ? null : { key, anchor: event.currentTarget })}>···</button>}
             </>}
           </div>;
@@ -397,12 +456,12 @@ export function BranchPanel({ controls, onClose }: { controls: BranchControls; o
       <button type="button" disabled={blocked || !previous || previous.id === book.current || !!previousHidden} onClick={() => { if (previous) switchTo(previous.id); }}>
       <Icon name="back" />{copy.previous}<span className="bp-cut">{previousHidden ? copy.hidden : previous?.name ?? copy.none}</span>
       </button>
-      {picked && !picked.hiddenBy && (picked.mark || !hiddenBy(book, picked.route.id)) && !blocked && <button type="button" className="bp-go" title={picked.route.name} onClick={() => {
-        if (picked.mark) locate(picked.mark.entryId);
+      {picked && !picked.hiddenBy && (picked.mark || !hiddenBy(book, picked.route.id)) && !blocked && <button type="button" className="bp-go" title={actionName} onClick={() => {
+        if (locateId) locate(locateId);
         else switchTo(picked.route.id);
-      }} disabled={!picked.mark && picked.route.id === book.current}>
-        {picked.mark ? copy.locate : picked.route.id === book.current ? copy.current : copy.go}
-        <span dir="auto">{picked.route.name}</span>
+      }} disabled={!picked.entryId && picked.route.id === book.current}>
+        {locateId ? copy.locate : picked.route.id === book.current ? copy.current : copy.go}
+        <span dir="auto">{actionName}</span>
       </button>}
       {showLocked && <span className="bp-lock-status bp-cut" role="status" title={copy.locked}>{copy.locked}</span>}
     </div>

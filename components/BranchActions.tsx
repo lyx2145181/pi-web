@@ -1,10 +1,10 @@
-import { createContext, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { hiddenBy, type BranchControls, type BranchRoute } from "@/lib/branch-routes";
 import { scrollParent } from "@/lib/scroll-parent";
 
 type Target = { entryId: string; nonce: number };
-type Location = { scroller: HTMLElement; routeId: string; latestTurn: string | undefined; locked: boolean; release: () => void };
+type Location = { entryId: string; scroller: HTMLElement; routeId: string; latestTurn: string | undefined; locked: boolean; release: () => void };
 
 const BranchContext = createContext<{
   controls: BranchControls;
@@ -17,10 +17,11 @@ const BranchContext = createContext<{
   setLocation: (location: Location | null) => void;
 } | null>(null);
 
-export function BranchActionsProvider({ controls, target, onClear, children }: {
+export function BranchActionsProvider({ controls, target, onClear, onLocated, children }: {
   controls: BranchControls | null;
   target: Target | null;
   onClear: () => void;
+  onLocated: (entryId: string | null) => void;
   children: ReactNode;
 }) {
   const [location, setLocation] = useState<Location | null>(null);
@@ -30,6 +31,9 @@ export function BranchActionsProvider({ controls, target, onClear, children }: {
   const activeLocation = location && location.routeId === routeId && location.latestTurn === latestTurn
     && (!controls?.locked || controls.changing || location.locked) ? location : null;
   if (location && !activeLocation) setLocation(null);
+  // Expose the reading area before the answer measures the panel in the next frame.
+  const located = target?.entryId ?? activeLocation?.entryId ?? null;
+  useLayoutEffect(() => { onLocated(located); }, [located, onLocated]);
   useEffect(() => () => activeLocation?.release(), [activeLocation]);
   const index = useMemo(() => {
     const owner = new Map<string, BranchRoute>();
@@ -114,7 +118,7 @@ export function BranchAnswerBody({ entryId, children }: { entryId?: string; chil
   const nonce = target?.nonce;
   useEffect(() => {
     const body = ref.current;
-    if (nonce === undefined || !body || !routeId) return;
+    if (nonce === undefined || !entryId || !body || !routeId) return;
     const scroller = scrollParent(body);
     if (!scroller) return;
     const frame = requestAnimationFrame(() => {
@@ -152,11 +156,11 @@ export function BranchAnswerBody({ entryId, children }: { entryId?: string; chil
       const current = latest.current;
       if (!current) { release(); return; }
       const latestTurn = current.controls.book.routes.find((route) => route.id === routeId)?.turns.at(-1);
-      current.setLocation({ scroller, routeId, latestTurn, locked: current.controls.locked, release });
+      current.setLocation({ entryId, scroller, routeId, latestTurn, locked: current.controls.locked, release });
       current.onClear();
     });
     return () => cancelAnimationFrame(frame);
-  }, [nonce, routeId]);
+  }, [entryId, nonce, routeId]);
   return <div ref={ref} className="branch-answer-body">{children}</div>;
 }
 

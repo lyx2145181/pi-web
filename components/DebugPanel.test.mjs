@@ -748,7 +748,7 @@ test("the Debug button only toggles its panel, left of the session stats", () =>
 
 test("Escape with focus in the panel gives it back to the panel's button, after the panel left the page", () => {
   assert.doesNotMatch(panelSource, /"keydown"/, "the top bar listens for all its panels");
-  const dismiss = between(shellSource, "if (!activeTopPanel) return;\n    const close", "}, [activeTopPanel]);");
+  const dismiss = between(shellSource, "if (!activeTopPanel) return;\n    const close", "const handlePointerDown =");
   assert.match(dismiss, /requestAnimationFrame\(\(\) => focusIfLost\(/);
   assert.match(dismiss, /data-top-panel-button="\$\{activeTopPanel\}"/);
 
