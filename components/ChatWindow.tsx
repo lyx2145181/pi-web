@@ -27,7 +27,7 @@ import type { DroppedItem } from "@/lib/file-upload-client";
 import { attachFilesToChat, dropIntoChat, type ChatDropTarget } from "@/lib/chat-drop";
 import type { SessionReferenceTarget } from "@/lib/session-reference-target";
 import { MessageView, type OpenSubagent } from "./MessageView";
-import { BranchActionsProvider, BranchTranscriptPaths } from "./BranchActions";
+import { BranchActionsProvider, BranchReturnToLatestButton, BranchTranscriptPaths } from "./BranchActions";
 import { hiddenBy, type BranchAction, type BranchControls } from "@/lib/branch-routes";
 import { MarkdownBody } from "./MarkdownBody";
 import { ChatInput, type ChatInputHandle } from "./ChatInput";
@@ -508,19 +508,22 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
   const currentRoute = branchBook?.current;
   const branchSessionId = session?.id;
   const branchOpenRequest = useRef(0);
+  const reportBranchLocation = useCallback((entryId: string | null) => {
+    toolbarFeed.set({ branchLocatedEntry: entryId });
+  }, [toolbarFeed]);
   const locateNonce = useRef(0);
   const [branchLocation, setBranchLocation] = useState<BranchLocation | null>(null);
   const clearBranchLocation = useCallback(() => setBranchLocation(null), []);
-  const runBranchAction = useCallback(async (action: BranchAction) => {
+  const runBranchAction = useCallback(async (action: BranchAction, requestPanel: boolean) => {
     const ok = await handleBranchAction(action);
-    if (ok && (action.kind === "create" || action.kind === "switch")) {
+    if (requestPanel && ok && (action.kind === "create" || action.kind === "switch")) {
       toolbarFeed.set({ branchOpenRequest: ++branchOpenRequest.current });
     }
     return ok;
   }, [handleBranchAction, toolbarFeed]);
-  const actOnBranch = useCallback((action: BranchAction) => {
+  const actOnBranch = useCallback((action: BranchAction, requestPanel = true) => {
     if (action.kind === "create" || action.kind === "switch") clearBranchLocation();
-    return runBranchAction(action);
+    return runBranchAction(action, requestPanel);
   }, [clearBranchLocation, runBranchAction]);
   const locateBranchMark = useCallback((entryId: string) => {
     if (!branchBook || !branchSessionId) return;
@@ -539,7 +542,7 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
     setPendingScrollRestore(null);
     setBranchLocation({ sessionId: branchSessionId, routeId, entryId, nonce, confirmed: sameRoute });
     if (!sameRoute) {
-      void runBranchAction({ kind: "switch", id: routeId }).then((ok) => {
+      void runBranchAction({ kind: "switch", id: routeId }, false).then((ok) => {
         setBranchLocation((current) => current?.nonce === nonce ? (ok ? { ...current, confirmed: true } : null) : current);
       });
     }
@@ -573,8 +576,10 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
     };
   }, [branchBook, branchLabels, defaultNamesInChinese, branchChanging, branchSwitchLocked, actOnBranch, locateBranchMark, suggestBranchTitle]);
   useEffect(() => {
-    toolbarFeed.set({ branchControls });
-  }, [branchControls, toolbarFeed]);
+    // The toolbar actions already came from the panel. A slow branch write must not reopen
+    // it after the user dismissed it, or displace a different top panel opened meanwhile.
+    toolbarFeed.set({ branchControls: branchControls && { ...branchControls, act: (action) => actOnBranch(action, false) } });
+  }, [actOnBranch, branchControls, toolbarFeed]);
 
   const previousRoute = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
@@ -1368,7 +1373,7 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
   }
 
   return (
-    <BranchActionsProvider controls={branchControls} target={renderedBranchTarget} onClear={clearRenderedBranchTarget}>
+    <BranchActionsProvider controls={branchControls} target={renderedBranchTarget} onLocated={reportBranchLocation} onClear={clearRenderedBranchTarget}>
     <WebCardContext.Provider value={webCardContext}>
     <div
       ref={chatRootRef}
@@ -1567,7 +1572,7 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
               zIndex: 20,
             }}
           >
-            <button
+            <BranchReturnToLatestButton
               type="button"
               className={`chat-scroll-to-bottom${showScrollToBottom && !pendingScrollRestore ? " is-visible" : ""}`}
               title={t("chat.scrollToLatest")}
@@ -1577,7 +1582,7 @@ function ChatWindowView({ session, searchTarget, onSearchTargetHandled, initialS
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M12 5v14M5 12l7 7 7-7" />
               </svg>
-            </button>
+            </BranchReturnToLatestButton>
           </div>
         )}
         {/* The brand (the logo, "Pi Web" and its versions line), then the

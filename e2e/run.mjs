@@ -28,6 +28,7 @@ import { checkComposerFastTyping, checkComposerFocus, checkComposerPageKeys } fr
 import { checkCodeBackground } from "./code-background.mjs";
 import { checkFoldsFromAnywhere } from "./fold-in-place.mjs";
 import { checkMinimapPreviewOpensAtReadingTurn } from "./minimap-preview.mjs";
+import { checkBranchPanelTouchEdge } from "./branch-panel.mjs";
 import { checkLongCards, longCardsEntries } from "./long-cards.mjs";
 import { checkStreamingMetrics } from "./streaming-metrics.mjs";
 import { checkModelDiscovery } from "./model-discovery.mjs";
@@ -579,7 +580,21 @@ try {
       const originalLeaf = await leaf();
       assert.equal(originalLeaf, "saved-shape");
       await page.locator('[data-top-panel-button="branches"]:visible').click();
-      await page.locator('[data-node="mark:sh11"] .bp-name').dblclick();
+      const pin = page.locator(".bp-panel-pin");
+      assert.equal(await pin.getAttribute("aria-pressed"), "false");
+      await pin.click();
+      const mark = page.locator('[data-node="mark:sh11"] .bp-name');
+      const branchPanel = page.locator(".branch-panel");
+      const transcript = page.locator("[data-chat-scroll]");
+      const composer = page.locator(".chat-input-shell textarea").first();
+      const panelHeight = () => branchPanel.evaluate((element) => element.offsetHeight);
+      const padding = () => transcript.evaluate((element) => element.style.paddingTop);
+      const restingHeight = await panelHeight();
+      const restingPadding = await padding();
+      await mark.click();
+      assert.equal(await mark.getAttribute("aria-pressed"), "true");
+      assert.equal(await leaf(), originalLeaf, "Selection must not move the working leaf");
+      await mark.dblclick();
       await page.locator(".branch-location-hint").waitFor();
       await answer.evaluate(async (body) => {
         for (let frame = 0; frame < 12; frame++) {
@@ -593,6 +608,38 @@ try {
         }
       });
       assert.equal(await leaf(), originalLeaf, "Locating a saved answer must not rewind the branch");
+      assert.equal(await pin.getAttribute("aria-pressed"), "true");
+      await answer.click();
+      assert.equal(await pin.isVisible(), true, "A pinned panel must survive a press in the transcript");
+      const draft = "Keep this draft on return to latest";
+      await composer.fill(draft);
+      const assertReturned = async () => {
+        await page.locator(".branch-location-hint").waitFor({ state: "hidden" });
+        await page.waitForFunction(() => {
+          const chat = document.querySelector("[data-chat-scroll]");
+          return chat.scrollHeight - chat.clientHeight - chat.scrollTop <= 2;
+        });
+        assert.equal(await panelHeight(), restingHeight);
+        assert.equal(await padding(), restingPadding);
+        assert.equal(await composer.inputValue(), draft);
+        assert.equal(await leaf(), originalLeaf, "Returning to latest must not change the working leaf");
+      };
+      await page.locator(".branch-location-hint button").click();
+      await page.locator(".branch-panel:not([data-locating])").waitFor();
+      assert.equal(await pin.getAttribute("aria-pressed"), "true");
+      await assertReturned();
+      await mark.dblclick();
+      await page.locator(".branch-location-hint").waitFor();
+      await page.locator(".chat-scroll-to-bottom.is-visible").click();
+      await assertReturned();
+      assert.equal(await pin.getAttribute("aria-pressed"), "true");
+      await composer.fill("");
+      await pin.click();
+      assert.equal(await pin.getAttribute("aria-pressed"), "false");
+      await mark.dblclick();
+      await page.locator(".branch-location-hint").waitFor();
+      await answer.click();
+      await pin.waitFor({ state: "hidden" });
       console.log("PASS: a saved answer outside the tail stays in view after the branch jump");
       await checkMinimapPreviewOpensAtReadingTurn(page, { url: `${base}/?session=${SHAPE}`, lastAnswer: shapeAnswer(39) });
     }
@@ -966,6 +1013,7 @@ try {
     context = undefined;
     page = undefined;
   }
+  await checkBranchPanelTouchEdge({ browser, base, sessionId: SHAPE, lastAnswer: shapeAnswer(39) });
   // One session more would push the ones below out of the sidebar's first rows.
   await deleteSession(LONG_CARDS);
   // Last, in its own context and tabs, so the checks above run as before. It

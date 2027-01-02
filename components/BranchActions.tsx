@@ -1,10 +1,10 @@
-import { createContext, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { hiddenBy, type BranchControls, type BranchRoute } from "@/lib/branch-routes";
 import { scrollParent } from "@/lib/scroll-parent";
 
 type Target = { entryId: string; nonce: number };
-type Location = { scroller: HTMLElement; routeId: string; latestTurn: string | undefined; locked: boolean; release: () => void };
+type Location = { entryId: string; scroller: HTMLElement; routeId: string; latestTurn: string | undefined; locked: boolean; release: () => void };
 
 const BranchContext = createContext<{
   controls: BranchControls;
@@ -17,10 +17,11 @@ const BranchContext = createContext<{
   setLocation: (location: Location | null) => void;
 } | null>(null);
 
-export function BranchActionsProvider({ controls, target, onClear, children }: {
+export function BranchActionsProvider({ controls, target, onClear, onLocated, children }: {
   controls: BranchControls | null;
   target: Target | null;
   onClear: () => void;
+  onLocated: (entryId: string | null) => void;
   children: ReactNode;
 }) {
   const [location, setLocation] = useState<Location | null>(null);
@@ -30,6 +31,9 @@ export function BranchActionsProvider({ controls, target, onClear, children }: {
   const activeLocation = location && location.routeId === routeId && location.latestTurn === latestTurn
     && (!controls?.locked || controls.changing || location.locked) ? location : null;
   if (location && !activeLocation) setLocation(null);
+  // Expose the reading area before the answer measures the panel in the next frame.
+  const located = target?.entryId ?? activeLocation?.entryId ?? null;
+  useLayoutEffect(() => { onLocated(located); }, [located, onLocated]);
   useEffect(() => () => activeLocation?.release(), [activeLocation]);
   const index = useMemo(() => {
     const owner = new Map<string, BranchRoute>();
@@ -88,19 +92,29 @@ export function ComposerBranchButton() {
   </button>;
 }
 
+// Both tail controls leave the saved-position view before measuring the scroll destination.
+export function BranchReturnToLatestButton({ onClick, ...props }: ComponentPropsWithoutRef<"button">) {
+  const ctx = useContext(BranchContext);
+  return <button {...props} onClick={(event) => {
+    if (ctx?.location) {
+      ctx.location.release();
+      ctx.setLocation(null);
+    }
+    onClick?.(event);
+  }} />;
+}
+
 export function BranchLocationHint() {
   const ctx = useContext(BranchContext);
   const text = useBranchText();
   const current = ctx?.controls.book.routes.find((route) => route.id === ctx.controls.book.current);
   if (!ctx?.location || !current || ctx.location.routeId !== current.id || !ctx.location.scroller.isConnected) return null;
-  const { scroller, release } = ctx.location;
+  const { scroller } = ctx.location;
   return <div className="branch-location-hint">
     <span className="branch-action-cut">{text("Send to:", "发送到：")} {current.name} · {text("Latest", "最新位置")}</span>
-    <button type="button" className="branch-action" onClick={() => {
-      release();
+    <BranchReturnToLatestButton type="button" className="branch-action" onClick={() => {
       scroller.scrollTop = scroller.scrollHeight;
-      ctx.setLocation(null);
-    }}>{text("Back to latest ↓", "回到末尾 ↓")}</button>
+    }}>{text("Back to latest ↓", "回到末尾 ↓")}</BranchReturnToLatestButton>
   </div>;
 }
 
@@ -114,7 +128,7 @@ export function BranchAnswerBody({ entryId, children }: { entryId?: string; chil
   const nonce = target?.nonce;
   useEffect(() => {
     const body = ref.current;
-    if (nonce === undefined || !body || !routeId) return;
+    if (nonce === undefined || !entryId || !body || !routeId) return;
     const scroller = scrollParent(body);
     if (!scroller) return;
     const frame = requestAnimationFrame(() => {
@@ -152,11 +166,11 @@ export function BranchAnswerBody({ entryId, children }: { entryId?: string; chil
       const current = latest.current;
       if (!current) { release(); return; }
       const latestTurn = current.controls.book.routes.find((route) => route.id === routeId)?.turns.at(-1);
-      current.setLocation({ scroller, routeId, latestTurn, locked: current.controls.locked, release });
+      current.setLocation({ entryId, scroller, routeId, latestTurn, locked: current.controls.locked, release });
       current.onClear();
     });
     return () => cancelAnimationFrame(frame);
-  }, [nonce, routeId]);
+  }, [entryId, nonce, routeId]);
   return <div ref={ref} className="branch-answer-body">{children}</div>;
 }
 
@@ -164,6 +178,7 @@ export function BranchAnswerActions({ entryId, answer }: { entryId: string; answ
   const ctx = useContext(BranchContext);
   const text = useBranchText();
   const details = useRef<HTMLDetailsElement>(null);
+  const blockedWritePress = useRef<HTMLButtonElement | null>(null);
   const inputId = useId();
   const [draft, setDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -185,6 +200,17 @@ export function BranchAnswerActions({ entryId, answer }: { entryId: string; answ
     const chars = Array.from(answer.trim().replace(/\s+/g, " "));
     return chars.length > 36 ? `${chars.slice(0, 36).join("")}…` : chars.join("") || text("Saved point", "保存点");
   };
+  const guardedWrite = (commit: () => void) => ({
+    "data-transcript-branch-write": "",
+    onPointerDown: (event: PointerEvent<HTMLButtonElement>) => {
+      blockedWritePress.current = event.defaultPrevented ? event.currentTarget : null;
+    },
+    onClick: (event: MouseEvent<HTMLButtonElement>) => {
+      const blocked = blockedWritePress.current === event.currentTarget;
+      blockedWritePress.current = null;
+      if (event.detail === 0 || !blocked) commit(); // Keep keyboard activation.
+    },
+  });
   const fork = () => { void act({ kind: "create", entryId }); };
   const close = () => { if (details.current) details.current.open = false; };
   const save = async (name: string | null) => {
@@ -246,7 +272,7 @@ export function BranchAnswerActions({ entryId, answer }: { entryId: string; answ
         <summary className="branch-action" aria-label={text("Manage saved point", "管理保存点")}>···</summary>
         <div className="branch-mark-menu">
           <button type="button" className="branch-action" onClick={() => { close(); locate(entryId); }}>{text("Locate original message", "定位原对话")}</button>
-          <button type="button" className="branch-action" disabled={locked} onClick={() => { close(); fork(); }}>{text("Branch from here", "从此处分支")}</button>
+          <button type="button" className="branch-action" disabled={locked} {...guardedWrite(() => { close(); fork(); })}>{text("Branch from here", "从此处分支")}</button>
           <button type="button" className="branch-action" disabled={locked} onClick={() => { close(); setDraft(mark.name); }}>{text("Rename", "重命名")}</button>
           <button type="button" className="branch-action" disabled={locked || busy} onClick={() => {
             close();
@@ -258,8 +284,8 @@ export function BranchAnswerActions({ entryId, answer }: { entryId: string; answ
       </details>
     </div>)}
     <div className="branch-answer-actions">
-      {!mark && <button type="button" className="branch-action" disabled={locked || busy} onClick={() => { void save(fallback()); }}><Icon mark /><span>{text("Mark position", "标记位置")}</span></button>}
-      <button type="button" className="branch-action" disabled={locked} onClick={fork}><Icon /><span>{text("Branch from here", "从此处分支")}</span></button>
+      {!mark && <button type="button" className="branch-action" disabled={locked || busy} {...guardedWrite(() => { void save(fallback()); })}><Icon mark /><span>{text("Mark position", "标记位置")}</span></button>}
+      <button type="button" className="branch-action" disabled={locked} {...guardedWrite(fork)}><Icon /><span>{text("Branch from here", "从此处分支")}</span></button>
     </div>
   </>;
 }

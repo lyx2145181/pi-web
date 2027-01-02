@@ -12,9 +12,9 @@ const root = { id: "root", name: "Original", parentId: null, forkId: null, tipId
 const branch = { ...root, id: "route", name: "Offline", parentId: "root", forkId: "a", tipId: "b", turns: ["b"], star: true };
 const mark = { entryId: "a", routeId: "root", name: "Initial scope" };
 const book = { routes: [root, branch], current: branch.id, previous: root.id, trunk: root.id, marks: [mark] };
-function render(locked = false, changing = false, data = book) {
+function render(locked = false, changing = false, data = book, pinned = false) {
   const unsupported = () => { throw new Error("Rendering must not issue commands"); };
-  return renderToStaticMarkup(h(I18nProvider, null, h(BranchPanel, { controls: { book: data, locked, changing, act: unsupported, locate: unsupported, suggest: unsupported }, onClose: unsupported })));
+  return renderToStaticMarkup(h(I18nProvider, null, h(BranchPanel, { controls: { book: data, locked, changing, act: unsupported, locate: unsupported, suggest: unsupported }, pinned, onTogglePin: unsupported, onClose: unsupported })));
 }
 
 test("panel renders save points, current and previous branches, switches and real SVG link paths", () => {
@@ -26,6 +26,13 @@ test("panel renders save points, current and previous branches, switches and rea
   assert.match(html, /Previous branch<span class="bp-cut">Original/);
   assert.match(html, /Initial scope/);
   assert.match(html, /aria-label="Remove star: Offline"/);
+});
+
+test("pin is a toggle beside Close with a stable accessible name", () => {
+  assert.match(render(), /class="bp-panel-pin" aria-pressed="false" aria-label="Pin branch panel" title="Pin branch panel"/);
+  assert.match(render(true, false, book, true), /class="bp-panel-pin" aria-pressed="true" aria-label="Pin branch panel" title="Unpin branch panel"[^>]*>.*?<\/button><button[^>]*aria-label="Close"/);
+  assert.equal(branchPanelCopy("zh-CN").pinPanel, "固定分支面板");
+  assert.equal(branchPanelCopy("zh-CN").unpinPanel, "取消固定分支面板");
 });
 
 test("running sessions still render search but disable navigation and management", () => {

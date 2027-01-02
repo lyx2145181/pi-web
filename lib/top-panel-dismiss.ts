@@ -1,6 +1,6 @@
 /**
  * How the top bar's panels (agents, branches, system prompt, tools, session info, debug) close
- * without their button: Escape for each of them, a press outside the bar for all but Debug.
+ * without their button: Escape for each of them, or a press outside for light-dismiss panels.
  * Client-safe: the document and the bar are passed in, so tests can hand over stand-ins.
  */
 
@@ -8,15 +8,28 @@ export type TopPanel = "agents" | "branches" | "system" | "tools" | "session" | 
 
 /**
  * Whether a press outside the top bar closes the panel. The Debug panel is there to watch the chat
- * while it is used (it stays open across a session switch too), so only its button or Escape closes it.
+ * while it is used (it stays open across a session switch too). Branches can opt out during one opening.
  */
-export function closesOnOutsidePress(panel: TopPanel): boolean {
-  return panel !== "debug";
+export function closesOnOutsidePress(panel: TopPanel, branchPanelPinned = false): boolean {
+  return panel !== "debug" && !(panel === "branches" && branchPanelPinned);
 }
 
 /** Whether a press landed outside the top bar, whose DOM holds its buttons and the open panel. */
 export function isPressOutside(event: Pick<Event, "composedPath">, topBar: EventTarget | null): boolean {
   return topBar !== null && !event.composedPath().includes(topBar);
+}
+
+/** Touch adjustment can pick a clipped transcript action from nearby blank space. */
+export function rejectOccludedBranchPress(event: PointerEvent, topBar: Element | null): void {
+  if (event.pointerType !== "touch" || !(event.target instanceof Element)) return;
+  const button = event.target.closest("button[data-transcript-branch-write]");
+  const panel = button && topBar?.querySelector(".branch-panel");
+  if (!button || !panel) return;
+  const hit = button.ownerDocument.elementFromPoint(event.clientX, event.clientY);
+  const action = button.getBoundingClientRect();
+  const edge = panel.getBoundingClientRect();
+  if (!button.contains(hit) || (action.left < edge.right && action.right > edge.left
+    && action.top < edge.bottom && action.bottom > edge.top)) event.preventDefault();
 }
 
 export interface EscapeEvent {

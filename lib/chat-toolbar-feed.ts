@@ -16,6 +16,7 @@ export interface ChatToolbarState {
   branchTree: SessionTreeNode[];
   branchControls?: import("./branch-routes").BranchControls | null;
   branchOpenRequest?: number;
+  branchLocatedEntry?: string | null;
   branchActiveLeafId: string | null;
   /** pi's entry labels, shown on the branch rows that hold their entries. */
   branchLabels: EntryLabels | undefined;

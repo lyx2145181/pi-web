@@ -1,7 +1,7 @@
 "use client";
 
 import type { MessageKey } from "@/lib/i18n/types";
-import { useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo, useSyncExternalStore, type ReactNode, type RefObject } from "react";
+import { useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import dynamic from "next/dynamic";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -104,7 +104,7 @@ import { sideChatHit } from "@/lib/session-search-hit";
 import { getAgentStripMembers, getAgentsBadge, getSessionFamily, isHiddenRelation, sideChatTitle } from "@/lib/session-family";
 import { getLastSettingsSection, settingsSectionRequiresProject, type ModelsSettingsTarget, type SettingsSection } from "@/lib/settings-navigation";
 import { focusIfLost } from "@/lib/stacked-dialog";
-import { closesOnOutsidePress, createTopPanelEscapeListener, isPressOutside, type TopPanel } from "@/lib/top-panel-dismiss";
+import { closesOnOutsidePress, createTopPanelEscapeListener, isPressOutside, rejectOccludedBranchPress, type TopPanel } from "@/lib/top-panel-dismiss";
 import { loadAgentStripLocked, saveAgentStripLocked } from "@/lib/agent-strip-lock";
 import { claimDoneChime } from "@/lib/done-chime";
 import { loadPagePart } from "@/lib/page-part";
@@ -516,6 +516,15 @@ export function AppShell() {
 
   // Single active panel — only one dropdown open at a time
   const [activeTopPanel, setActiveTopPanel] = useState<TopPanel | null>(null);
+  const [branchPanelPinned, setBranchPanelPinned] = useState(false);
+  useEffect(() => {
+    if (activeTopPanel !== "branches") setBranchPanelPinned(false);
+  }, [activeTopPanel]);
+
+  useEffect(() => {
+    setActiveTopPanel((panel) => panel === "branches" ? null : panel);
+  }, [selectedSession?.id]);
+
   useEffect(() => {
     if (branchOpenRequest) setActiveTopPanel("branches");
   }, [branchOpenRequest]);
@@ -553,7 +562,15 @@ export function AppShell() {
     if (isMobile && isNarrowMobile && keepMobileToolbarOpen) setMobileToolbarMoreOpen(true);
   }, [isMobile, isNarrowMobile]);
 
-  // The open panel closes on a press outside the top bar (Debug excepted) and on an Escape nothing
+  const closeBranchPanel = useCallback(() => {
+    setActiveTopPanel((panel) => panel === "branches" ? null : panel);
+    requestAnimationFrame(() => focusIfLost(document,
+      topBarRef.current?.querySelector<HTMLElement>('[data-top-panel-button="branches"]')
+        ?? topBarRef.current?.querySelector<HTMLElement>("[data-mobile-toolbar-more]") ?? null,
+    ));
+  }, []);
+
+  // The open panel closes on a press outside the top bar (except Debug and pinned Branches) and on an Escape nothing
   // nearer took, never another panel that took its place. The Escape listener is on `document`, so it
   // runs after whatever is nearer and before the window's Stop shortcut, which a handled Escape skips.
   // Focus inside the panel leaves the page with it: once the panel is gone (the next frame), its
@@ -562,6 +579,10 @@ export function AppShell() {
     if (!activeTopPanel) return;
     const close = () => setActiveTopPanel((panel) => panel === activeTopPanel ? null : panel);
     const handleKeyDown = createTopPanelEscapeListener(document, () => topBarRef.current, (restoreFocus) => {
+      if (restoreFocus && activeTopPanel === "branches") {
+        closeBranchPanel();
+        return;
+      }
       close();
       if (!restoreFocus) return;
       requestAnimationFrame(() => focusIfLost(
@@ -569,17 +590,20 @@ export function AppShell() {
         topBarRef.current?.querySelector<HTMLElement>(`[data-top-panel-button="${activeTopPanel}"]`) ?? null,
       ));
     });
+    const branchesOpen = activeTopPanel === "branches";
+    const outsidePress = closesOnOutsidePress(activeTopPanel, branchPanelPinned);
     const handlePointerDown = (event: PointerEvent) => {
-      if (isPressOutside(event, topBarRef.current)) close();
+      // Check the original touch before outside dismissal can remove the panel.
+      if (branchesOpen) rejectOccludedBranchPress(event, topBarRef.current);
+      if (outsidePress && isPressOutside(event, topBarRef.current)) close();
     };
-    const outsidePress = closesOnOutsidePress(activeTopPanel);
     document.addEventListener("keydown", handleKeyDown);
-    if (outsidePress) document.addEventListener("pointerdown", handlePointerDown, true);
+    if (outsidePress || branchesOpen) document.addEventListener("pointerdown", handlePointerDown, true);
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
-      if (outsidePress) document.removeEventListener("pointerdown", handlePointerDown, true);
+      if (outsidePress || branchesOpen) document.removeEventListener("pointerdown", handlePointerDown, true);
     };
-  }, [activeTopPanel]);
+  }, [activeTopPanel, branchPanelPinned, closeBranchPanel]);
 
   const handleSystemInfoToggle = useCallback((
     panel: "system" | "tools",
@@ -666,6 +690,8 @@ export function AppShell() {
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      // Let the branch panel handle its menu/editor first, even when More is still visible.
+      if (event.target instanceof Element && event.target.closest(".branch-panel")) return;
       event.preventDefault();
       event.stopPropagation();
       setMobileToolbarMoreOpen(false);
@@ -3061,9 +3087,11 @@ export function AppShell() {
                     <div className="branch-panel-host motion-open-down" style={{
                       position: "fixed", top: topPanelPos.top, left: topPanelPos.left,
                       maxWidth: topPanelPos.width, width: "max-content", zIndex: 500,
-                    }}>
+                      "--bp-top": `${topPanelPos.top}px`,
+                    } as CSSProperties}>
                       <DebugPanelBoundary fallback={translate("i18n.failed")}>
-                        <BranchPanel controls={controls} onClose={() => setActiveTopPanel(null)} />
+                        <BranchPanel controls={controls} located={state.branchLocatedEntry} pinned={branchPanelPinned}
+                          onTogglePin={() => setBranchPanelPinned((pinned) => !pinned)} onClose={closeBranchPanel} />
                       </DebugPanelBoundary>
                     </div>
                   );
